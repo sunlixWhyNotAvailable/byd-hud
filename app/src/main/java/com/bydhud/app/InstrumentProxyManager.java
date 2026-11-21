@@ -111,6 +111,9 @@ final class InstrumentProxyManager {
     private PendingTerminalGuidanceClear deferredTerminalClear;
     private PendingTrafficLight pendingTrafficLight;
     private PendingTrafficLight deferredTrafficLight;
+    private boolean liveLightClearPending;
+    private ResultCallback liveLightClearCallback;
+    private long liveLightWriteGeneration = -1L;
     private boolean trafficLightScheduled;
     private boolean trafficLightBarrierActive;
     private long trafficLightBarrierToken;
@@ -890,16 +893,109 @@ final class InstrumentProxyManager {
             sendTrafficLightClear(reason, callback);
             return;
         }
+        enqueueTrafficLight(new PendingTrafficLight(sampleIndex, null, -1L,
+                preserveText(reason), callback));
+    }
+
+    boolean sendLiveManeuverLight(int state, int direction, int digits, ResultCallback callback) {
+        final long expectedGeneration;
+        synchronized (lock) {
+            if (!trafficLightCapabilityAvailable()) return false;
+            expectedGeneration = generation;
+        }
+        enqueueTrafficLight(new PendingTrafficLight(0, new int[]{state, direction, digits},
+                expectedGeneration, "live-maneuver", callback));
+        return true;
+    }
+
+    void clearLiveManeuverLight(ResultCallback callback) {
+        final boolean ready;
+        synchronized (lock) {
+            ready = trafficLightCapabilityAvailable();
+        }
+        final ExecutorService executor;
+        final long epoch;
+        synchronized (callLock) {
+            if (pendingTrafficLight != null && pendingTrafficLight.live != null) {
+                pendingTrafficLight = null;
+            }
+            if (deferredTrafficLight != null && deferredTrafficLight.live != null) {
+                deferredTrafficLight = null;
+            }
+            if (!ready) {
+                deliver(callback, Result.unavailable("live maneuver traffic-light helper not ready"));
+                return;
+            }
+            if (liveLightClearPending) {
+                deliver(callback, Result.unavailable("live maneuver traffic-light clear already pending"));
+                return;
+            }
+            executor = calls;
+            epoch = callEpoch;
+            if (executor == null) {
+                deliver(callback, Result.unavailable("proxy call worker unavailable"));
+                return;
+            }
+            liveLightClearPending = true;
+            liveLightClearCallback = callback;
+        }
+        if (!enqueueCall(executor, () -> {
+            synchronized (callLock) {
+                if (epoch != callEpoch || !liveLightClearPending) return;
+            }
+            executeCall("traffic_light_clear:live-maneuver",
+                    result -> finishLiveManeuverLightClear(epoch, callback, result),
+                    this::clearDispatchedManeuverLight);
+        })) {
+            finishLiveManeuverLightClear(epoch, callback,
+                    Result.unavailable("proxy call worker unavailable"));
+        }
+    }
+
+    private Bundle clearDispatchedManeuverLight(IInstrumentNavigationProxy current,
+            long currentGeneration) throws RemoteException {
+        synchronized (lock) {
+            if (liveLightWriteGeneration < 0) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(), "");
+            }
+            if (currentGeneration != liveLightWriteGeneration) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                        "cleanup of retired traffic-light ownership is unconfirmed",
+                        true, "retired_live_light_generation");
+            }
+        }
+        Bundle cleared = current.sendLiveManeuverLight(currentGeneration, 0, 0, 0);
+        if (cleared != null && InstrumentProxyContract.error(cleared).isEmpty()
+                && !InstrumentProxyContract.intentionallySkipped(cleared)) {
+            synchronized (lock) {
+                if (liveLightWriteGeneration == currentGeneration) liveLightWriteGeneration = -1;
+            }
+        }
+        return cleared;
+    }
+
+    private void finishLiveManeuverLightClear(long epoch, ResultCallback callback, Result result) {
+        synchronized (callLock) {
+            if (epoch != callEpoch || !liveLightClearPending) return;
+            liveLightClearPending = false;
+            liveLightClearCallback = null;
+        }
+        deliver(callback, result);
+    }
+
+    private void enqueueTrafficLight(PendingTrafficLight next) {
         if (!trafficLightCapabilityAvailable()) {
-            deliver(callback, Result.unavailable("traffic-light capability unavailable"));
+            deliver(next.callback, Result.unavailable("traffic-light capability unavailable"));
             return;
         }
         PendingTrafficLight superseded;
         ExecutorService executor = null;
         boolean deferredPath;
         synchronized (callLock) {
-            PendingTrafficLight next = new PendingTrafficLight(sampleIndex,
-                    preserveText(reason), callback);
+            if (next.live != null && liveLightClearPending) {
+                deliver(next.callback, Result.unavailable("waiting for live traffic-light clear"));
+                return;
+            }
             deferredPath = trafficLightBarrierActive;
             if (deferredPath) {
                 superseded = deferredTrafficLight;
@@ -1019,8 +1115,33 @@ final class InstrumentProxyManager {
         }
         if (request == null) return;
         executeCall("traffic_light:" + request.reason, request.callback,
-                (current, currentGeneration) -> current.sendHudCheckTrafficLight(
-                        currentGeneration, request.sampleIndex));
+                (current, currentGeneration) -> request.live == null
+                        ? current.sendHudCheckTrafficLight(currentGeneration, request.sampleIndex)
+                        : dispatchLiveManeuverLight(current, currentGeneration, request));
+    }
+
+    private Bundle dispatchLiveManeuverLight(IInstrumentNavigationProxy current,
+            long currentGeneration, PendingTrafficLight request) throws RemoteException {
+        final long previousOwnership;
+        synchronized (lock) {
+            if (request.generation != currentGeneration || proxy != current || generation != currentGeneration) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                        "", true, "stale_live_light_generation");
+            }
+            previousOwnership = liveLightWriteGeneration;
+            liveLightWriteGeneration = currentGeneration;
+        }
+        Bundle result = current.sendLiveManeuverLight(currentGeneration,
+                request.live[0], request.live[1], request.live[2]);
+        if (result != null && InstrumentProxyContract.operations(result).isEmpty()) {
+            // A rejection before Bodywork does not replace an earlier, possibly dirty generation.
+            synchronized (lock) {
+                if (liveLightWriteGeneration == currentGeneration) {
+                    liveLightWriteGeneration = previousOwnership;
+                }
+            }
+        }
+        return result;
     }
 
     private void failPendingTrafficLight(String reason) {
@@ -1537,6 +1658,7 @@ final class InstrumentProxyManager {
         ExecutorService previous;
         ResultCallback activeCallback;
         ResultCallback powerCallback;
+        ResultCallback liveLightCallback;
         PendingGuidance pending;
         PendingGuidance deferred;
         PendingTrafficLight trafficPending;
@@ -1595,6 +1717,9 @@ final class InstrumentProxyManager {
             trafficPending = pendingTrafficLight;
             pendingTrafficLight = null;
             trafficLightScheduled = false;
+            liveLightClearPending = false;
+            liveLightCallback = liveLightClearCallback;
+            liveLightClearCallback = null;
             if (trafficLightBarrierActive) {
                 resetTrafficLightCallbacks = new ArrayList<>(trafficLightClearCallbacks);
                 trafficLightClearCallbacks.clear();
@@ -1610,6 +1735,9 @@ final class InstrumentProxyManager {
         // Generic queued work is discarded by shutdownNow even before it becomes active.
         if (powerCallback != null) {
             deliver(powerCallback, Result.unavailable("vehicle power read cancelled: " + safe(reason)));
+        }
+        if (liveLightCallback != null) {
+            deliver(liveLightCallback, Result.unavailable("live traffic-light clear cancelled: " + safe(reason)));
         }
         if (activeCallback != null && !activeTerminal) {
             deliver(activeCallback, Result.unavailable("proxy reset: " + safe(reason)));
@@ -2772,11 +2900,16 @@ final class InstrumentProxyManager {
 
     private static final class PendingTrafficLight {
         final int sampleIndex;
+        final int[] live;
+        final long generation;
         final String reason;
         final ResultCallback callback;
 
-        PendingTrafficLight(int sampleIndex, String reason, ResultCallback callback) {
+        PendingTrafficLight(int sampleIndex, int[] live, long generation,
+                String reason, ResultCallback callback) {
             this.sampleIndex = sampleIndex;
+            this.live = live;
+            this.generation = generation;
             this.reason = reason == null ? "" : reason;
             this.callback = callback;
         }

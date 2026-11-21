@@ -11,8 +11,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -91,6 +94,19 @@ private fun DrawScope.drawHudHelpScene(
     drawSeparateWarning(scene, language, presentation)
     drawAddedSpeedSign(scene, atlas)
     drawMap(scene.map, mapArtwork)
+    scene.maneuverLightDigits?.let { drawManeuverLight(it, Color(scene.maneuverLightColor)) }
+}
+
+private fun DrawScope.drawManeuverLight(digits: Int, color: Color) {
+    drawRoundRect(Color(0xFF00D8E7), Offset(344f, 184f), Size(474f, 144f),
+        CornerRadius(16f), style = Stroke(4f))
+    val elbow = Offset(546f, 244f)
+    val tip = Offset(504f, 244f)
+    drawLine(color, Offset(546f, 290f), elbow, 9f, StrokeCap.Round)
+    drawLine(color, elbow, tip, 9f, StrokeCap.Round)
+    drawLine(color, tip, Offset(521f, 228f), 9f, StrokeCap.Round)
+    drawLine(color, tip, Offset(521f, 260f), 9f, StrokeCap.Round)
+    drawCenteredBoxText(digits.toString(), RectF(571f, 202f, 681f, 312f), 52f, color, bold = true)
 }
 
 private fun DrawScope.drawStandardHud(scene: HudHelpScene, atlas: ImageBitmap) {
@@ -132,7 +148,7 @@ private fun DrawScope.drawWarningSprite(warning: HudHelpWarning, artwork: ImageB
 
 private fun DrawScope.drawDistance(scene: HudHelpScene) {
     val text = if (scene.warning == HudHelpWarning.Maneuver) "120" else when (scene.distance) {
-        HudHelpDistance.Normal -> "350"
+        HudHelpDistance.Normal -> if (scene.maneuverLightDigits != null) "30" else "350"
         HudHelpDistance.Clamped -> "11"
         HudHelpDistance.Native -> null
     }

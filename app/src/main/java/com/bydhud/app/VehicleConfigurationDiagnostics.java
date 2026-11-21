@@ -204,6 +204,7 @@ final class VehicleConfigurationDiagnostics {
                 .put("etaOutputMode", HudPrefs.etaOutputMode(context))
                 .put("routeMetricsMode", metrics)
                 .put("etaOutputField", HudPrefs.etaOutputField(context))
+                .put("maneuverTrafficLight", HudPrefs.maneuverLightSettings(context).encode())
                 .put("etaStreetFormat", HudPrefs.getEtaStreetFormat(context))
                 .put("etaWaitForFullText", HudPrefs.isEtaWaitForFullTextEnabled(context))
                 .put("etaArrivalColor", HudPrefs.getEtaArrivalColor(context))

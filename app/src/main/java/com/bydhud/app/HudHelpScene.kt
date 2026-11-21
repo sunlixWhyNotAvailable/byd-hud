@@ -20,7 +20,9 @@ internal data class HudHelpScene(
     val nativeSignVisible: Boolean = true,
     val signSize: Float? = null,
     val warning: HudHelpWarning = HudHelpWarning.None,
-    val map: HudHelpMap = HudHelpMap.None
+    val map: HudHelpMap = HudHelpMap.None,
+    val maneuverLightDigits: Int? = null,
+    val maneuverLightColor: Long = 0xFFFF524F
 )
 
 internal enum class HudHelpEtaMetric { Arrival, Duration, Distance }

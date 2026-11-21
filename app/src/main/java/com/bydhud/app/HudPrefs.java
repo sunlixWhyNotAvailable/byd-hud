@@ -25,6 +25,7 @@ final class HudPrefs {
     private static final String KEY_WHOLE_ROUTE_METRICS = "whole_route_metrics";
     private static final String KEY_ROUTE_METRICS_MODE = "route_metrics_mode";
     private static final String KEY_ETA_OUTPUT_MODE = "eta_output_mode";
+    static final String KEY_MANEUVER_TRAFFIC_LIGHT = "maneuver_traffic_light";
     private static final String KEY_ETA_OUTPUT_FIELD = "eta_output_field";
     private static final String KEY_ETA_STREET_FORMAT = "eta_street_format";
     private static final String KEY_ETA_WAIT_FOR_FULL_TEXT = "eta_wait_for_full_text";
@@ -836,6 +837,16 @@ final class HudPrefs {
 
     static int outputOptionsRevision() {
         return outputOptionsRevision;
+    }
+
+    static ManeuverTrafficLight.Settings maneuverLightSettings(Context context) {
+        return ManeuverTrafficLight.Settings.decode(
+                prefs(context).getString(KEY_MANEUVER_TRAFFIC_LIGHT, null));
+    }
+
+    static void setManeuverLightSettings(Context context, ManeuverTrafficLight.Settings settings) {
+        prefs(context).edit().putString(KEY_MANEUVER_TRAFFIC_LIGHT, settings.encode()).apply();
+        markOutputOptionChanged(KEY_MANEUVER_TRAFFIC_LIGHT);
     }
 
     private static void markOutputOptionChanged(String key) {

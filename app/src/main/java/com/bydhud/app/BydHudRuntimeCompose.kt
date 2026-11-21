@@ -3009,6 +3009,13 @@ private fun OptionsTab(
                 ) { hudColorTarget = HudTextColorSlot.Remaining }
             }
         }
+        optionsSection("maneuver-traffic-light",
+            language.choose("Поле світлофору", "Traffic-light field", "Поле светофора"),
+            R.drawable.ic_options_schedule) {
+            row("maneuver-traffic-light-controls") {
+                ManeuverTrafficLightSettings(language, palette)
+            }
+        }
         optionsSection("speed-limit", language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
             row("speed-limit-mode") {
                 val title = language.choose("Режим виводу обмеження швидкості", "Speed limit output mode", "Режим вывода ограничения скорости")
@@ -10888,7 +10895,7 @@ private fun Divider(palette: Palette) {
 
 @Composable
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun HudButton(
+internal fun HudButton(
     text: String,
     palette: Palette,
     primary: Boolean = false,

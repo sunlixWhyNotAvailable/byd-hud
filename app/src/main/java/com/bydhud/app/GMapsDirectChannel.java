@@ -157,6 +157,14 @@ final class GMapsDirectChannel {
         inbound = new Messenger(handler);
     }
 
+    private boolean maneuverLightSupported;
+    private ManeuverTrafficLight.Reading lastManeuverReading;
+    private int lastLightStepIndex = -1;
+    private int lastLightManeuver = -1;
+    private String lastLightRoad;
+    private String lastLightCue;
+    private String lastLightQualifier;
+
     void start(String reason) {
         handler.post(() -> {
             sessionGeneration++;
@@ -889,13 +897,50 @@ final class GMapsDirectChannel {
             long distanceValue = longValue(summary.get("distanceMeters"), -1L);
             boolean distanceAvailable = distanceValue >= 0L
                     && distanceValue <= Integer.MAX_VALUE;
-            if (!distanceAvailable && !sameInstruction) {
+            long frameAtMs = data.getLong("sourceElapsedMs", -1L);
+            long seconds = data.getInt("maneuverSeconds", -1);
+            long timeAtMs = data.getLong("maneuverTimeElapsedMs", -1L);
+            int lightStep = stepIndexPresent && stepIndex != null ? stepIndex : -1;
+            boolean lightTextChanged = (roadTextPresent && lastLightRoad != null && !road.equals(lastLightRoad))
+                    || (summary.containsKey("contentDescription") && lastLightCue != null
+                            && !cue.equals(lastLightCue))
+                    || (summary.containsKey("maneuverQualifierText") && lastLightQualifier != null
+                            && !maneuverQualifierText.equals(lastLightQualifier));
+            boolean sameLightStep = lightStep >= 0 && lightStep == lastLightStepIndex
+                    && lastManeuverReading != null && !lightTextChanged
+                    && (!maneuverPresent || wireValue == lastLightManeuver);
+            if (maneuverAvailable || sameLightStep) {
+                int direction = maneuverAvailable ? lightDirection(mapping)
+                        : lastManeuverReading.direction;
+                long lightMeters = distanceAvailable ? distanceValue
+                        : sameLightStep ? lastManeuverReading.meters : -1L;
+                long distanceAt = distanceAvailable ? frameAtMs
+                        : sameLightStep ? lastManeuverReading.distanceAtMs : -1L;
+                boolean newTime = seconds >= 0 && timeAtMs >= 0 && timeAtMs <= frameAtMs;
+                lastManeuverReading = new ManeuverTrafficLight.Reading(direction, lightMeters,
+                        distanceAt, newTime ? seconds
+                                : sameLightStep ? lastManeuverReading.seconds : -1L,
+                        newTime ? timeAtMs
+                                : sameLightStep ? lastManeuverReading.timeAtMs : -1L);
+                lastLightStepIndex = lightStep;
+                if (maneuverAvailable) lastLightManeuver = wireValue;
+                if (roadTextPresent || !sameLightStep) lastLightRoad = roadTextPresent ? road : null;
+                if (summary.containsKey("contentDescription") || !sameLightStep) {
+                    lastLightCue = summary.containsKey("contentDescription") ? cue : null;
+                }
+                if (summary.containsKey("maneuverQualifierText") || !sameLightStep) {
+                    lastLightQualifier = summary.containsKey("maneuverQualifierText")
+                            ? maneuverQualifierText : null;
+                }
+                emitManeuverReading(sequence, lastManeuverReading);
+            }
+            if (maneuverAvailable && !distanceAvailable && !sameInstruction) {
                 clearGuidance(sequence, "distance-unavailable");
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
             if (!maneuverAvailable) {
-                clearGuidance(sequence, "maneuver-unavailable");
+                clearGuidance(sequence, sameLightStep ? "partial-maneuver" : "maneuver-unavailable");
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
@@ -912,8 +957,7 @@ final class GMapsDirectChannel {
                     || (summary.containsKey("maneuverQualifierText")
                     && !maneuverQualifierText.equals(currentManeuverQualifierText));
             if (instructionChanged) instructionStartSequence = sequence;
-            long frameAtMs = data.getLong(
-                    "sourceElapsedMs", SystemClock.elapsedRealtime());
+            frameAtMs = frameAtMs < 0L ? SystemClock.elapsedRealtime() : frameAtMs;
             DirectTbtFrame.SourceDistance sourceDistance = distanceAvailable && frameAtMs >= 0L
                     ? new DirectTbtFrame.SourceDistance((int) distanceValue, frameAtMs)
                     : sameInstruction ? currentFrame.getSourceDistance() : null;
@@ -1003,6 +1047,10 @@ final class GMapsDirectChannel {
     }
 
     private void clearGuidance(long sequence, String reason) {
+        if (!"distance-unavailable".equals(reason) && !"partial-maneuver".equals(reason)) {
+            resetManeuverReading();
+            emitManeuverReading(sequence, null);
+        }
         currentFrame = currentFrame == null ? null : currentFrame.withoutGuidance();
         currentManeuver = "";
         currentFallbackPng = new byte[0];
@@ -1178,6 +1226,7 @@ final class GMapsDirectChannel {
     }
 
     private void resetSession() {
+        resetManeuverReading();
         lastSequence = -1L;
         currentStructuredFrameAtMs = 0L;
         currentManeuver = "";
@@ -1214,13 +1263,36 @@ final class GMapsDirectChannel {
     }
 
     private String producerInstall() {
+        maneuverLightSupported = false;
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(PACKAGE_NAME, 0);
+            maneuverLightSupported = "26.30.09.950492155".equals(info.versionName);
             return info.applicationInfo.uid + ":" + info.versionCode + ":" + info.lastUpdateTime;
         } catch (Exception error) {
             listener.onLog("ready capability lookup failed error=" + GMapsIdentityDiagnostics.error(error));
             return "";
         }
+    }
+
+    private void emitManeuverReading(long sequence, ManeuverTrafficLight.Reading reading) {
+        if (maneuverLightSupported) {
+            listener.onManeuverReading(OWNER_PACKAGE, sessionGeneration, sequence, reading);
+        }
+    }
+
+    private void resetManeuverReading() {
+        lastManeuverReading = null;
+        lastLightStepIndex = -1;
+        lastLightManeuver = -1;
+        lastLightRoad = null;
+        lastLightCue = null;
+        lastLightQualifier = null;
+    }
+
+    private static int lightDirection(GMapsDirectManeuverMap.Result mapping) {
+        if ("DESTINATION_LEFT".equals(mapping.maneuverName)) return HudCheckTrafficLight.DIRECTION_LEFT;
+        if ("DESTINATION_RIGHT".equals(mapping.maneuverName)) return HudCheckTrafficLight.DIRECTION_RIGHT;
+        return ManeuverTrafficLight.direction(mapping.intermediate, mapping.roundaboutExit);
     }
 
     private void rememberReadyCapability(boolean supported) {
@@ -1885,6 +1957,8 @@ final class GMapsDirectChannel {
         void onNavigationStarted(String ownerPackage, long sessionGeneration, String reason);
         void onGuidanceUnavailable(
                 String ownerPackage, long sessionGeneration, long sequence, String reason);
+        default void onManeuverReading(String ownerPackage, long sessionGeneration,
+                long sequence, ManeuverTrafficLight.Reading reading) {}
         void onFrame(String ownerPackage, long sessionGeneration,
                 DirectTbtFrame frame, String reason, BitmapSelection bitmapSelection,
                 GMapsTimingDiagnostics.Frame timing);

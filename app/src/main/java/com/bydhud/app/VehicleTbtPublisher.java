@@ -1075,6 +1075,11 @@ final class VehicleTbtPublisher {
                 && NativeEtaTransportPolicy.includesInstrumentNavigationFields(amapEndpoint);
     }
 
+    boolean permitsLiveManeuverLight() {
+        return !hudCheckTransitionPending && hudCheckOutput == null
+                && instrumentNavigationFieldsAllowed();
+    }
+
     void refreshNativeEta() {
         if (hudCheckTransitionPending) return;
         DirectTbtFrame frame = latestNativeEtaFrame;

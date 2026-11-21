@@ -202,6 +202,14 @@
             android:enabled="true"
             android:exported="false" />
 
+        <receiver
+            android:name=".WazeCameraDiagnosticsReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.bydhud.app.action.WAZE_CAMERA_DIAGNOSTICS_V1" />
+            </intent-filter>
+        </receiver>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

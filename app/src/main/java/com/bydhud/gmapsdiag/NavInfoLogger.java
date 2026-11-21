@@ -73,6 +73,12 @@ public final class NavInfoLogger {
     private static final AtomicReference<Event> PENDING_FRAME_FOR_REPLAY =
             new AtomicReference<>();
     private static final ThreadLocal<ModelToken> FRAME_MODEL = new ThreadLocal<>();
+    private static final ThreadLocal<ManeuverTime> CONVERTING_MANEUVER_TIME = new ThreadLocal<>();
+    private static final ThreadLocal<ManeuverTime> FRAME_MANEUVER_TIME = new ThreadLocal<>();
+    private static final ThreadLocal<Object> FRAME_MANEUVER_MESSAGE = new ThreadLocal<>();
+    private static final java.util.ArrayDeque<ManeuverTime> NATIVE_MANEUVER_TIMES =
+            new java.util.ArrayDeque<>();
+    private static boolean maneuverTimeErrorLogged;
 
     private static volatile Messenger client;
     private static volatile IBinder clientBinder;
@@ -298,13 +304,19 @@ public final class NavInfoLogger {
     public static void log(Object message) {
         Event replaced = null;
         long eventSequence = -1L;
+        ManeuverTime maneuverTime = null;
+        if (message != null && message == FRAME_MANEUVER_MESSAGE.get()) {
+            maneuverTime = FRAME_MANEUVER_TIME.get();
+            FRAME_MANEUVER_TIME.remove();
+            FRAME_MANEUVER_MESSAGE.remove();
+        }
         synchronized (STATE_LOCK) {
             if (!routeActive) return;
             ModelToken model = FRAME_MODEL.get();
             FRAME_MODEL.remove();
             Event event = new Event(
                     NEXT_SEQUENCE.incrementAndGet(), SystemClock.elapsedRealtime(),
-                    STATE_EPOCH.get(), message, model);
+                    STATE_EPOCH.get(), message, model, maneuverTime);
             eventSequence = event.sequence;
             // Keep the latest event for a client which registers after the producer
             // emitted it. Replay is published by the single worker only after its
@@ -336,6 +348,56 @@ public final class NavInfoLogger {
     /** Clears the model token at the 26.30 producer-frame boundary. */
     public static void beginFrameCaptureV26() {
         FRAME_MODEL.remove();
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
+    }
+
+    public static void bindFrameManeuverTimeV26(Object message) {
+        if (FRAME_MANEUVER_TIME.get() != null) FRAME_MANEUVER_MESSAGE.set(message);
+    }
+
+    public static void beginManeuverTimeV26(Object raw) {
+        CONVERTING_MANEUVER_TIME.remove();
+        try {
+            if (raw == null || (intField(raw, "b") & 0x408) != 0x408) return;
+            int seconds = intField(raw, "k");
+            if (seconds >= 0) {
+                CONVERTING_MANEUVER_TIME.set(new ManeuverTime(
+                        null, seconds, SystemClock.elapsedRealtime(), -1L));
+            }
+        } catch (Exception error) {
+            reportManeuverTimeFailure(error);
+        }
+    }
+
+    public static void attachManeuverTimeV26(Object state) {
+        ManeuverTime conversion = CONVERTING_MANEUVER_TIME.get();
+        CONVERTING_MANEUVER_TIME.remove();
+        if (state == null || conversion == null) return;
+        synchronized (NATIVE_MANEUVER_TIMES) {
+            if (NATIVE_MANEUVER_TIMES.size() == 32) NATIVE_MANEUVER_TIMES.removeFirst();
+            NATIVE_MANEUVER_TIMES.addLast(new ManeuverTime(
+                    state, conversion.seconds, conversion.observedMs, -1L));
+        }
+    }
+
+    private static void captureFrameManeuverTimeV26(Object state, RouteSnapshot snapshot) {
+        FRAME_MANEUVER_TIME.remove();
+        if (!snapshot.active || state == null) return;
+        synchronized (NATIVE_MANEUVER_TIMES) {
+            for (ManeuverTime candidate : NATIVE_MANEUVER_TIMES) {
+                if (candidate.state.get() != state) continue;
+                FRAME_MANEUVER_TIME.set(new ManeuverTime(
+                        null, candidate.seconds, candidate.observedMs, snapshot.epoch));
+                return;
+            }
+        }
+    }
+
+    private static synchronized void reportManeuverTimeFailure(Exception error) {
+        if (maneuverTimeErrorLogged) return;
+        maneuverTimeErrorLogged = true;
+        Log.w(TAG, "maneuver time capture failed", error);
     }
 
     /** Captures the background-live 26.30 step model before payload production. */
@@ -500,8 +562,15 @@ public final class NavInfoLogger {
 
     /** Maps 26.30 successor of captureSpeedLimitState. */
     public static void captureSpeedLimitStateV26(Object aggregateState) {
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
         if (aggregateState == null) return;
         RouteSnapshot snapshot = routeSnapshot();
+        try {
+            captureFrameManeuverTimeV26(invokeObject(aggregateState, "d"), snapshot);
+        } catch (Exception error) {
+            reportManeuverTimeFailure(error);
+        }
         synchronized (STATE_LOCK) {
             if (routeActive && snapshot.epoch == STATE_EPOCH.get()) {
                 com.bydhud.navexport.GoogleRouteExport.capture(aggregateState);
@@ -925,6 +994,10 @@ public final class NavInfoLogger {
         Bundle data = baseBundle(event.epoch, true);
         data.putLong("sequence", event.sequence);
         data.putLong("sourceElapsedMs", event.elapsedMs);
+        if (event.maneuverTime != null && event.maneuverTime.epoch == event.epoch) {
+            data.putInt("maneuverSeconds", event.maneuverTime.seconds);
+            data.putLong("maneuverTimeElapsedMs", event.maneuverTime.observedMs);
+        }
         data.putString("case", clean(String.valueOf(caseValue)));
         data.putString("messageClass", className(message));
         data.putString("payloadClass", className(payload));
@@ -1089,6 +1162,8 @@ public final class NavInfoLogger {
         LAST_FRAME_FOR_REPLAY.set(null);
         PENDING_FRAME_FOR_REPLAY.set(null);
         FRAME_MODEL.remove();
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
         routeActive = false;
         synchronized (BITMAP_LOCK) {
             lastManeuverName = "";
@@ -1328,13 +1403,30 @@ public final class NavInfoLogger {
         final long epoch;
         final Object message;
         final ModelToken model;
+        final ManeuverTime maneuverTime;
 
-        Event(long sequence, long elapsedMs, long epoch, Object message, ModelToken model) {
+        Event(long sequence, long elapsedMs, long epoch, Object message, ModelToken model,
+                ManeuverTime maneuverTime) {
             this.sequence = sequence;
             this.elapsedMs = elapsedMs;
             this.epoch = epoch;
             this.message = message;
             this.model = model;
+            this.maneuverTime = maneuverTime;
+        }
+    }
+
+    private static final class ManeuverTime {
+        final java.lang.ref.WeakReference<Object> state;
+        final int seconds;
+        final long observedMs;
+        final long epoch;
+
+        ManeuverTime(Object state, int seconds, long observedMs, long epoch) {
+            this.state = new java.lang.ref.WeakReference<>(state);
+            this.seconds = seconds;
+            this.observedMs = observedMs;
+            this.epoch = epoch;
         }
     }
 

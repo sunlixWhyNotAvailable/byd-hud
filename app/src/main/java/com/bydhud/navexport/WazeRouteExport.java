@@ -12,15 +12,20 @@ import java.util.Objects;
 
 /** Waze 5.25 only. Hooks run on Waze's main callbacks; native queries use its own scheduler. */
 public final class WazeRouteExport {
-    public static final int PAYLOAD_REVISION = 2;
+    public static final int PAYLOAD_REVISION = 5;
+    private static volatile String cameraRouteState = "unknown";
+    private static volatile java.lang.reflect.Method setManeuverSeconds;
+    private static boolean maneuverTimeErrorLogged;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static Context context;
+    private static volatile Context context;
     private static RouteExport output;
     private static boolean active;
     private static Object manager;
+    private static Object sourceRoute;
     private static Object geometry;
     private static RouteData.Maneuver[] maneuvers = new RouteData.Maneuver[0];
     private static boolean maneuversAvailable;
+    private static boolean maneuversComplete;
     private static boolean routePublished;
     private static String routeId = "";
     private static long generation;
@@ -41,9 +46,32 @@ public final class WazeRouteExport {
         context = value.getApplicationContext();
     }
 
+    public static void maneuverTime(Object builder, Long seconds) {
+        if (builder == null || seconds == null || seconds < 0) return;
+        try {
+            java.lang.reflect.Method setter = setManeuverSeconds;
+            if (setter == null) {
+                setter = builder.getClass().getMethod("setRemainingTimeSeconds", long.class);
+                setManeuverSeconds = setter;
+            }
+            setter.invoke(builder, seconds);
+        } catch (ReflectiveOperationException | RuntimeException error) {
+            if (!maneuverTimeErrorLogged) {
+                maneuverTimeErrorLogged = true;
+                Log.e("BYD_WAZE_MANEUVER", "current step estimate rejected", error);
+            }
+        }
+    }
+
+    public static void cameraRepository(Object update) { CameraDiagnostics.repository(update); }
+    public static void cameraStart(Object id) { CameraDiagnostics.lifecycle("start", id); }
+    public static void cameraEnd(Object id) { CameraDiagnostics.lifecycle("end", id); }
+    public static void cameraSound(Object id) { CameraDiagnostics.lifecycle("sound", id); }
+
     public static synchronized void route(Object owner, Object route) {
         try {
             manager = owner;
+            sourceRoute = route;
             if (route == null) {
                 reset("no_source_route");
                 return;
@@ -77,6 +105,7 @@ public final class WazeRouteExport {
         geometry = line;
         maneuvers = new RouteData.Maneuver[0];
         maneuversAvailable = false;
+        maneuversComplete = false;
         routePublished = false;
         generation++;
         resetRecovery();
@@ -87,6 +116,7 @@ public final class WazeRouteExport {
     }
 
     public static synchronized void navigating(Object owner, boolean value, int reason) {
+        cameraRouteState = value ? "active" : "inactive";
         try {
             manager = owner;
             if (active == value && (value || geometry == null)) return;
@@ -151,10 +181,12 @@ public final class WazeRouteExport {
         geometry = null;
         maneuvers = new RouteData.Maneuver[0];
         maneuversAvailable = false;
+        maneuversComplete = false;
         routePublished = false;
         routeId = "";
         currentSegment = nextSegment = currentInstruction = nextInstruction = -1;
         if (output != null) output.clear(reason);
+        sourceRoute = null;
     }
 
     private static void publish() throws Exception {
@@ -221,10 +253,38 @@ public final class WazeRouteExport {
                 return;
             }
             RouteData.Maneuver[] received = readManeuvers(result);
+            Object source = sourceRoute;
+            if (source == null || !geometry.equals(RouteExport.call(source, "getGeometry"))
+                    || !routeId.equals(RouteExport.call(source, "getRouteUUID")))
+                throw new IllegalArgumentException("NavigationItems has no matching full source route");
+            List<?> intervals = (List<?>) RouteExport.call(source, "getSegmentsList");
+            int[] lengths = new int[intervals.size()];
+            String[] instructions = new String[intervals.size()];
+            for (int i = 0; i < intervals.size(); i++) {
+                Object interval = intervals.get(i);
+                lengths[i] = Boolean.TRUE.equals(RouteExport.call(interval, "hasLengthMeters")) ? (int) number(interval, "getLengthMeters") : -1;
+                instructions[i] = String.valueOf(RouteExport.call(
+                        RouteExport.call(interval, "getInstruction"), "getInstructionCase"));
+            }
+            int nativeCount = received.length;
+            boolean incomplete = false;
+            try {
+                received = WazeManeuverRecovery.complete(read(geometry, received, true).points,
+                        lengths, instructions, received);
+            } catch (IllegalArgumentException error) {
+                // Preserve useful HUD anchors when native instruction coverage is incomplete.
+                incomplete = true;
+                failed("instruction_coverage", error);
+            }
+            Log.i("BYD_ROUTE_EXPORT", "waze-5.25.0.1|instruction_coverage|nativeItems=" + nativeCount
+                    + "|exportedItems=" + received.length + "|complete=" + !incomplete + "|generation=" + token);
             int missing = WazeManeuverRecovery.missingCoordinateCount(received);
             int available = received.length - missing;
-            RouteData.Maneuver[] accepted = WazeManeuverRecovery.preserveUsefulResponse(
-                    maneuvers, received);
+            RouteData.Maneuver[] accepted = incomplete && maneuversComplete ? maneuvers
+                    : WazeManeuverRecovery.preserveUsefulResponse(maneuvers, received);
+            if (accepted == received) {
+                maneuversComplete = !incomplete;
+            }
             boolean changed = !maneuversAvailable || !sameManeuvers(maneuvers, accepted);
             maneuvers = accepted;
             maneuversAvailable = true;
@@ -232,7 +292,7 @@ public final class WazeRouteExport {
                 routePublished = false;
                 publish();
             }
-            finishItemsAttempt(token, WazeManeuverRecovery.needsRetry(received),
+            finishItemsAttempt(token, incomplete || WazeManeuverRecovery.needsRetry(received),
                     received.length == 0 ? "empty_list" : "response",
                     received.length, available);
         } catch (Exception e) {
@@ -349,6 +409,198 @@ public final class WazeRouteExport {
     private static void failed(String stage, Exception e) {
         if (!failedStages.add(stage)) return;
         Log.w("BYD_ROUTE_EXPORT", "waze-5.25.0.1|source_failed|stage=" + stage
-                + "|type=" + e.getClass().getSimpleName());
+                + "|type=" + e.getClass().getSimpleName(), e);
     }
+
+
+    /** Opt-in diagnostics. All classes stay under the existing Waze payload root. */
+    public static final class CameraDiagnostics {
+        public static final String ACTION = "com.bydhud.app.action.WAZE_CAMERA_DIAGNOSTICS_V1";
+        private static final String TAG = "BYD_WAZE_CAMERA";
+        private static final long GENERATION = SystemClock.elapsedRealtime();
+        private static final int MAX_CAMERA_IDS = 64;
+        private static final java.util.LinkedHashMap<String, Camera> CAMERAS =
+                new java.util.LinkedHashMap<>(16, 0.75f, true);
+        private static final java.util.LinkedHashSet<String> OTHER_ALERTS = new java.util.LinkedHashSet<>();
+        private static final java.util.ArrayDeque<EarlyAlert> EARLY = new java.util.ArrayDeque<>();
+        private static int overflow;
+        private static int unclassified;
+        private static long sequence;
+        private static boolean flushScheduled;
+        private static boolean errorLogged;
+
+        private CameraDiagnostics() { }
+
+        static synchronized void repository(Object update) {
+            if (context == null || update == null || "active".equals(cameraRouteState)) return;
+            try {
+                for (Object descriptor : (List<?>) RouteExport.call(update, "getDescriptorsList")) {
+                    if (!present(descriptor, "hasAlertId") || !present(descriptor, "hasInfo")) continue;
+                    Object info = RouteExport.call(descriptor, "getInfo");
+                    String id = id(RouteExport.call(descriptor, "getAlertId"));
+                    if (id.isEmpty()) continue;
+                    if (number(info, "getTypeValue") != 10) {
+                        CAMERAS.remove(id);
+                        if (OTHER_ALERTS.add(id) && OTHER_ALERTS.size() > MAX_CAMERA_IDS) {
+                            OTHER_ALERTS.remove(OTHER_ALERTS.iterator().next());
+                        }
+                        EARLY.removeIf(alert -> alert.id.equals(id));
+                        continue;
+                    }
+                    OTHER_ALERTS.remove(id);
+                    Object result = present(info, "hasValidationResult")
+                            ? RouteExport.call(info, "getValidationResult") : null;
+                    Camera camera = CAMERAS.get(id);
+                    if (camera == null) {
+                        if (CAMERAS.size() >= MAX_CAMERA_IDS) {
+                            String oldest = CAMERAS.keySet().iterator().next();
+                            if (CAMERAS.remove(oldest).pending != null) overflow++;
+                        }
+                        camera = new Camera();
+                        CAMERAS.put(id, camera);
+                    }
+                    java.util.Iterator<EarlyAlert> early = EARLY.iterator();
+                    while (early.hasNext()) {
+                        EarlyAlert alert = early.next();
+                        if (!alert.id.equals(id)) continue;
+                        send(alert.event, id, true, alert.data);
+                        early.remove();
+                    }
+                    camera.pending = new Bundle();
+                    camera.pending.putBoolean("validity_present", result != null);
+                    if (result != null) {
+                        camera.pending.putBoolean("valid", present(result, "getIsValid"));
+                        if (present(result, "hasDistanceMeters")) {
+                            camera.pending.putInt("distance_m", (int) number(result, "getDistanceMeters"));
+                        }
+                        if (present(result, "hasTimeToAlertSec")) {
+                            camera.pending.putInt("time_s", (int) number(result, "getTimeToAlertSec"));
+                        }
+                    }
+                    camera.pending.putLong("source_elapsed_ms", SystemClock.elapsedRealtime());
+                    camera.pending.putString("route_state", cameraRouteState);
+                    camera.updates++;
+                }
+                if (CAMERAS.values().stream().anyMatch(camera -> camera.pending != null)) scheduleFlush();
+            } catch (Exception error) {
+                logError("repository", error);
+            }
+        }
+
+        static synchronized void lifecycle(String event, Object value) {
+            if (context == null || value == null || "active".equals(cameraRouteState)) return;
+            try {
+                String id = id(value);
+                if (id.isEmpty() || OTHER_ALERTS.contains(id)) return;
+                Camera camera = CAMERAS.get(id);
+                Bundle data = new Bundle();
+                data.putLong("source_elapsed_ms", SystemClock.elapsedRealtime());
+                data.putString("route_state", cameraRouteState);
+                if (camera != null) send(event, id, true, data);
+                else {
+                    if (EARLY.size() == MAX_CAMERA_IDS) {
+                        EARLY.removeFirst();
+                        unclassified++;
+                    }
+                    EARLY.addLast(new EarlyAlert(id, event, data));
+                    scheduleFlush();
+                }
+            } catch (Exception error) {
+                logError(event, error);
+            }
+        }
+
+        private static synchronized void flushRepository() {
+            flushScheduled = false;
+            CAMERAS.forEach(CameraDiagnostics::flush);
+            long now = SystemClock.elapsedRealtime();
+            while (!EARLY.isEmpty()
+                    && now - EARLY.getFirst().data.getLong("source_elapsed_ms") >= 3_000L) {
+                EARLY.removeFirst();
+                unclassified++;
+            }
+            if (unclassified > 0 || overflow > 0) {
+                Bundle coverage = new Bundle();
+                coverage.putLong("source_elapsed_ms", now);
+                coverage.putString("route_state", "unknown");
+                coverage.putInt("unclassified_lifecycle", unclassified);
+                coverage.putInt("coalescing_overflow", overflow);
+                send("coverage", "", false, coverage);
+                unclassified = 0;
+                overflow = 0;
+            }
+            if (!EARLY.isEmpty()) scheduleFlush();
+        }
+
+        private static void scheduleFlush() {
+            if (!flushScheduled) {
+                flushScheduled = MAIN.postDelayed(CameraDiagnostics::flushRepository, 1_000L);
+            }
+        }
+
+        private static void flush(String id, Camera camera) {
+            if (camera.pending == null) return;
+            camera.pending.putInt("coalesced", camera.updates - 1);
+            send("repository", id, true, camera.pending);
+            camera.pending = null;
+            camera.updates = 0;
+        }
+
+        private static void send(String event, String id, boolean knownCamera, Bundle data) {
+            Context app = context;
+            if (app == null) return;
+            try {
+                android.app.PendingIntent identity = android.app.PendingIntent.getBroadcast(app, 0,
+                        new android.content.Intent(ACTION + ".IDENTITY").setPackage(app.getPackageName()),
+                        android.app.PendingIntent.FLAG_IMMUTABLE);
+                data.putParcelable("identity", identity);
+                data.putString("event", event);
+                data.putString("camera_id", id);
+                data.putString("type", knownCamera ? "camera" : "unknown");
+                data.putLong("producer_generation", GENERATION);
+                data.putLong("sequence", ++sequence);
+                app.sendBroadcast(new android.content.Intent(ACTION)
+                        .setPackage("com.bydhud.app").putExtras(data));
+            } catch (RuntimeException error) {
+                logError(event, error);
+            }
+        }
+
+        private static boolean present(Object model, String getter) throws Exception {
+            return Boolean.TRUE.equals(RouteExport.call(model, getter));
+        }
+
+        private static String id(Object model) throws Exception {
+            String uuid = (String) RouteExport.call(model, "getUuid");
+            String provider = (String) RouteExport.call(model, "getProviderId");
+            String unique = (String) RouteExport.call(model, "getUniqueId");
+            if (!uuid.isEmpty() && uuid.length() <= 160) return "uuid:" + uuid;
+            if (unique.isEmpty() || provider.length() + unique.length() > 150) return "";
+            return "provider:" + provider.length() + ":" + provider + unique;
+        }
+
+        private static void logError(String stage, Exception error) {
+            if (errorLogged) return;
+            errorLogged = true;
+            Log.e(TAG, "camera diagnostics failed at " + stage, error);
+        }
+
+        private static final class Camera {
+            Bundle pending;
+            int updates;
+        }
+
+        private static final class EarlyAlert {
+            final String id;
+            final String event;
+            final Bundle data;
+
+            EarlyAlert(String id, String event, Bundle data) {
+                this.id = id;
+                this.event = event;
+                this.data = data;
+            }
+        }
+    }
+
 }

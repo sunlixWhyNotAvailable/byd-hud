@@ -123,6 +123,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private volatile boolean connected;
     private volatile int activeCapabilities;
     private final HudCheckTrafficLight.Output trafficLightOutput = new HudCheckTrafficLight.Output();
+    private boolean liveManeuverLightOwned;
     private boolean outputSuspended;
     private boolean laneEncodingUnsupported;
     private final Handler recoveryHandler = new Handler(Looper.getMainLooper());
@@ -824,6 +825,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                 }
                 List<InstrumentProxyContract.Operation> operations = new ArrayList<>(4);
                 boolean allSucceeded = trafficLightOutput.write(sampleIndex, (fullState, values) -> {
+                    if (sampleIndex != HudCheckTrafficLight.CLEAR) liveManeuverLightOwned = false;
                     BodyworkApi currentBodywork = bodywork();
                     if (currentBodywork == null || !currentBodywork.trafficLightCapable()) {
                         operations.add(operation("bodywork_traffic_light", -1,
@@ -860,13 +862,77 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     @Override
+    public Bundle sendLiveManeuverLight(long requestGeneration, int state, int direction, int digits) {
+        enforceSession(requestGeneration);
+        boolean clear = state == 0 && direction == 0 && digits == 0;
+        if (!clear && (state < HudCheckTrafficLight.STATE_RED
+                || state > HudCheckTrafficLight.STATE_YELLOW
+                || (direction != HudCheckTrafficLight.DIRECTION_LEFT
+                && direction != HudCheckTrafficLight.DIRECTION_RIGHT
+                && direction != HudCheckTrafficLight.DIRECTION_STRAIGHT)
+                || digits < 0 || digits > 255)) {
+            throw new IllegalArgumentException("invalid live maneuver traffic light");
+        }
+        synchronized (operationLock) {
+            long identity = Binder.clearCallingIdentity();
+            try {
+                if (outputSuspended) return outputSuspendedResult();
+                if (clear && !liveManeuverLightOwned) {
+                    return InstrumentProxyContract.operationResult(new ArrayList<>(), "");
+                }
+                List<InstrumentProxyContract.Operation> operations = new ArrayList<>(1);
+                if (!clear && trafficLightOutput.isOwned()) {
+                    return InstrumentProxyContract.operationResult(operations,
+                            "HUD Check owns the traffic-light field");
+                }
+                if (!connected || !hasCapability(InstrumentProxyContract.CAP_TRAFFIC_LIGHT)) {
+                    return InstrumentProxyContract.operationResult(operations,
+                            "live maneuver traffic-light capability unavailable");
+                }
+                BodyworkApi current = bodywork();
+                if (current == null || !current.trafficLightCapable()) {
+                    return InstrumentProxyContract.operationResult(operations,
+                            "live maneuver Bodywork traffic light unavailable");
+                }
+                liveManeuverLightOwned = true;
+                operations.add(setBodyworkTrafficLight(current, 0, clear
+                        ? HudCheckTrafficLight.clearValues()
+                        : new int[]{state, HudCheckTrafficLight.DESCRIPTION_COUNTDOWN,
+                                direction, 0, digits, 0, 0}));
+                boolean success = allOperationsSucceeded(operations);
+                if (clear && success) liveManeuverLightOwned = false;
+                return InstrumentProxyContract.operationResult(operations,
+                        success ? "" : "live maneuver traffic-light write failed");
+            } finally {
+                Binder.restoreCallingIdentity(identity);
+            }
+        }
+    }
+
+    private boolean clearLiveManeuverLightIfOwned() {
+        if (!liveManeuverLightOwned) return true;
+        BodyworkApi current = bodywork();
+        if (current == null || !current.trafficLightCapable()) return false;
+        InstrumentProxyContract.Operation operation = setBodyworkTrafficLight(
+                current, 0, HudCheckTrafficLight.clearValues());
+        if (operation.result == 0 && operation.error.isEmpty()) {
+            liveManeuverLightOwned = false;
+            return true;
+        }
+        Log.e(TAG, "live maneuver light cleanup result=" + operation.result
+                + " error=" + operation.error);
+        return false;
+    }
+
+    @Override
     public Bundle suspendOutput(long requestGeneration) {
         enforceSession(requestGeneration);
         synchronized (operationLock) {
             long identity = Binder.clearCallingIdentity();
             try {
                 outputSuspended = true;
-                boolean cleared = trafficLightOutput.clearIfOwned(false, this::clearTrafficLightOutputs);
+                boolean cleared = clearLiveManeuverLightIfOwned()
+                        & trafficLightOutput.clearIfOwned(false, this::clearTrafficLightOutputs);
                 return InstrumentProxyContract.operationResult(new ArrayList<>(),
                         cleared ? "" : "traffic-light output surrender failed");
             } finally {
@@ -1934,6 +2000,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                 InstrumentProxyStartupLog.stopOutcome(reason));
         synchronized (operationLock) {
             connected = false;
+            if (!outputSuspended) clearLiveManeuverLightIfOwned();
             trafficLightOutput.clearIfOwned(outputSuspended, this::clearTrafficLightOutputs);
         }
         IInstrumentNavigationClient current = client;

@@ -2287,14 +2287,14 @@ final class NavigatorPatchPipeline {
         }
 
         boolean geometryStock() {
-            return !geometryInvalid && geometryTargetCount == 8
+            return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
                     && geometryHookCount == 0 && geometryPayloadCount == 0
                     && geometryPayloadClassCount == 0;
         }
 
         boolean geometryPatched() {
-            return !geometryInvalid && geometryTargetCount == 8
-                    && geometryHookCount == 8 && geometryPayloadCount == 1
+            return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
+                    && geometryHookCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT && geometryPayloadCount == 1
                     && geometryPayloadRevision == WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION
                     && routeExportClassCount == 1 && routeDataClassCount == 1
                     && geometryRecoveryClassCount == 1 && geometryPayloadClassCount >= 4
@@ -2302,8 +2302,8 @@ final class NavigatorPatchPipeline {
         }
 
         boolean geometryUpgradeEligible() {
-            return !geometryInvalid && geometryTargetCount == 8
-                    && geometryHookCount == 8 && geometryPayloadCount == 1
+            return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
+                    && (geometryHookCount == 8 || geometryHookCount == 12) && geometryPayloadCount == 1
                     && geometryPayloadRevision >= 0
                     && geometryPayloadRevision < WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION
                     && routeExportClassCount == 1 && routeDataClassCount == 1

@@ -14,12 +14,24 @@ public final class WazeApkPatchCheck {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length == 4 && args[0].equals("export-only")) {
+        if ((args.length == 4 || args.length == 5) && args[0].equals("export-only")) {
             Path output = Path.of(args[3]); Files.createDirectory(output); int targets = 0;
+            byte[] payloadDex = args.length == 5 ? Files.readAllBytes(Path.of(args[4])) : null;
+            int upgradedPayloads = 0;
             try (ZipFile zip = new ZipFile(args[2])) {
                 for (ZipEntry entry : Collections.list(zip.entries())) if (entry.getName().matches("classes\\d*\\.dex")) {
                     byte[] dex = zip.getInputStream(entry).readAllBytes();
                     var before = WazePatchEngine.inspectLifecycle(dex, args[1]);
+                    if (payloadDex != null && before.geometryPayloadCount > 0) {
+                        Path replaced = output.resolve("payload-" + entry.getName());
+                        WazePatchEngine.replaceRouteExportPayload(dex, payloadDex, replaced.toFile());
+                        var payload = WazePatchEngine.inspectLifecycle(Files.readAllBytes(replaced), args[1]);
+                        require(payload.geometryPayloadRevision == WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION
+                                && payload.geometryRecoveryClassCount == 1
+                                && payload.bridgeClassCount == before.bridgeClassCount,
+                                "replacement omitted current Waze payload or displaced stable bridge");
+                        upgradedPayloads++;
+                    }
                     if (before.geometryTargetCount == 0) continue;
                     Path rewritten = output.resolve(entry.getName());
                     WazePatchEngine.patchLifecycle(dex, rewritten.toFile(), args[1], false, true);
@@ -32,8 +44,9 @@ public final class WazeApkPatchCheck {
                     targets += before.geometryTargetCount;
                 }
             }
-            require(targets == 8, "incomplete actual export targets");
-            System.out.println("Actual stock export-only upgrade passed: eight hooks; stability unchanged");
+            require(targets == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT, "incomplete actual export targets");
+            require(payloadDex == null || upgradedPayloads == 1, "expected one upgraded Waze payload DEX");
+            System.out.println("Actual export-only upgrade passed: " + targets + " hooks; stability unchanged");
             return;
         }
         if (args.length == 4 && args[0].equals("lifecycle-only")) {
