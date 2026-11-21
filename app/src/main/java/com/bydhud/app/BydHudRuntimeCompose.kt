@@ -779,12 +779,23 @@ private fun ModalInputBlocker() {
     )
 }
 
+private enum class OptionsSectionKey(val id: String) {
+    RuntimePermissions("runtime-permissions"),
+    BasicNavigation("basic-navigation"),
+    RouteEta("route-eta"),
+    ManeuverTrafficLight("maneuver-traffic-light"),
+    SpeedLimit("speed-limit"),
+    MapDisplay("map-display"),
+    WazeFeatures("waze-features"),
+    ExtraNavigation("extra-navigation"),
+    DashboardWindowProfile("dashboard-window-profile"),
+    DashboardWidget("dashboard-widget"),
+    DashboardMove("dashboard-move")
+}
+
 private val runtimeViewportKeys = listOf(
-    "apps", "storage", "storage-days", "patch", "hud-check", "options-categories",
-    "options:runtime-permissions", "options:basic-navigation", "options:route-eta",
-    "options:speed-limit", "options:map-display", "options:waze-features", "options:extra-navigation",
-    "options:dashboard-window-profile", "options:dashboard-widget", "options:dashboard-move"
-)
+    "apps", "storage", "storage-days", "patch", "hud-check", "options-categories"
+) + OptionsSectionKey.entries.map { "options:${it.id}" }
 
 // Compose-owned state is recreated from data; it is never kept in the process holder.
 private class SessionViewportState(val initial: RuntimeUiSession.Viewport) {
@@ -1387,9 +1398,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         val resultId = pendingHintRouteResultId ?: return@LaunchedEffect
         if (!appInForeground) return@LaunchedEffect
         selectedTab = RuntimeTab.Options
-        selectedOptionsSectionKey = "runtime-permissions"
+        selectedOptionsSectionKey = OptionsSectionKey.RuntimePermissions.id
         optionsCategoryScrollState.scrollToItem(0)
-        optionsSectionScrollStates.getValue("runtime-permissions").scrollToItem(0)
+        optionsSectionScrollStates.getValue(OptionsSectionKey.RuntimePermissions.id).scrollToItem(0)
         UpdateHintManager.consumeRouteRequest(resultId)
     }
 
@@ -2649,7 +2660,7 @@ private fun OptionsTab(
     }
 
     val sections = buildOptionsSections {
-        optionsSection("runtime-permissions", copy.permissionsRuntime, R.drawable.ic_options_build) {
+        optionsSection(OptionsSectionKey.RuntimePermissions, copy.permissionsRuntime, R.drawable.ic_options_build) {
             row("adb-permissions") {
                 SettingRow(copy.adbPermissions, copy.adbHint, palette) {
                     HudButton(copy.grantAdb, palette, primary = true, width = 190.dp) {
@@ -2748,7 +2759,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("basic-navigation", copy.basicNavigationOutput, R.drawable.ic_options_navigation) {
+        optionsSection(OptionsSectionKey.BasicNavigation, copy.basicNavigationOutput, R.drawable.ic_options_navigation) {
             row("png-output") {
                 SwitchRow(copy.pngOutput, copy.pngHint, snapshot.pngOutputEnabled, palette,
                     onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.BasicPng, copy.pngOutput, snapshot.pngOutputEnabled) }) {
@@ -2849,7 +2860,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("route-eta", language.choose("ЕТА маршруту", "Route ETA", "ETA маршрута"), R.drawable.ic_options_schedule) {
+        optionsSection(OptionsSectionKey.RouteEta, language.choose("ЕТА маршруту", "Route ETA", "ETA маршрута"), R.drawable.ic_options_schedule) {
             row("eta-output-mode") {
                 SettingRow(etaOutputModeTitle, etaOutputModeHint, palette,
                     onHelp = { hudHelpRequest = dropdownHelp(
@@ -3009,14 +3020,14 @@ private fun OptionsTab(
                 ) { hudColorTarget = HudTextColorSlot.Remaining }
             }
         }
-        optionsSection("maneuver-traffic-light",
+        optionsSection(OptionsSectionKey.ManeuverTrafficLight,
             language.choose("Поле світлофору", "Traffic-light field", "Поле светофора"),
             R.drawable.ic_options_schedule) {
             row("maneuver-traffic-light-controls") {
                 ManeuverTrafficLightSettings(language, palette)
             }
         }
-        optionsSection("speed-limit", language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
+        optionsSection(OptionsSectionKey.SpeedLimit, language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
             row("speed-limit-mode") {
                 val title = language.choose("Режим виводу обмеження швидкості", "Speed limit output mode", "Режим вывода ограничения скорости")
                 SettingRow(title, speedLimitModeHint, palette,
@@ -3170,7 +3181,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("map-display", language.choose("Показ мапи", "Map display", "Показ карты"), R.drawable.ic_options_map) {
+        optionsSection(OptionsSectionKey.MapDisplay, language.choose("Показ мапи", "Map display", "Показ карты"), R.drawable.ic_options_map) {
             val mapSettings = snapshot.mapSettings
             val mapTopic = HudHelpCatalog.topic(HudHelpTopicId.MapOutputMode)
             val mapModes = mapTopic.frames.map { it.label(language) }
@@ -3439,7 +3450,7 @@ private fun OptionsTab(
                 )
             }
         }
-        optionsSection("waze-features", copy.wazeFeatures, R.drawable.waze_app_icon) {
+        optionsSection(OptionsSectionKey.WazeFeatures, copy.wazeFeatures, R.drawable.waze_app_icon) {
             row("waze-alerts") {
                 SwitchRow(copy.showWazeAlerts, copy.showWazeAlertsHint, snapshot.wazeAlertsEnabled, palette,
                     onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.WazeAlerts, copy.showWazeAlerts, snapshot.wazeAlertsEnabled) }) {
@@ -3483,7 +3494,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("extra-navigation", copy.extraNavigationOptions, R.drawable.ic_options_settings) {
+        optionsSection(OptionsSectionKey.ExtraNavigation, copy.extraNavigationOptions, R.drawable.ic_options_settings) {
             row("tbt-without-hud") {
                 SwitchRow(copy.tbtWithoutHudOutput, copy.tbtWithoutHudOutputHint, snapshot.tbtWithoutHudOutputEnabled, palette) {
                     runAction { activity.composeSetTbtWithoutHudOutputEnabled(it) }
@@ -3500,7 +3511,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("dashboard-window-profile", copy.dashboardWindowSize, R.drawable.ic_options_directions_car) {
+        optionsSection(OptionsSectionKey.DashboardWindowProfile, copy.dashboardWindowSize, R.drawable.ic_options_directions_car) {
             row("dashboard-screen-mode") {
                 SettingRow(copy.dashboardScreenMode, copy.dashboardScreenModeHint, palette) {
                     HudDropdown(
@@ -3626,7 +3637,7 @@ private fun OptionsTab(
             }
         }
         optionsSection(
-            "dashboard-widget",
+            OptionsSectionKey.DashboardWidget,
             language.choose("Віджет приборки", "Dashboard widget", "Виджет приборки"),
             R.drawable.ic_options_widgets,
             preview = { DashboardWidgetSample(dashboardWidget, copy.language, palette) }
@@ -3782,7 +3793,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("dashboard-move", language.choose("Налаштування перенесення на приборку", "Dashboard transfer settings", "Настройки переноса на приборку"), R.drawable.ic_options_open_in_new) {
+        optionsSection(OptionsSectionKey.DashboardMove, language.choose("Налаштування перенесення на приборку", "Dashboard transfer settings", "Настройки переноса на приборку"), R.drawable.ic_options_open_in_new) {
             row("move-create-profile") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
@@ -9029,14 +9040,14 @@ private class OptionsSectionsScope {
     val sections = mutableListOf<OptionsSectionSpec>()
 
     fun optionsSection(
-        key: String,
+        key: OptionsSectionKey,
         title: String,
         @DrawableRes icon: Int,
         preview: (@Composable () -> Unit)? = null,
         content: OptionsSectionScope.() -> Unit
     ) {
         sections += OptionsSectionSpec(
-            key = key,
+            key = key.id,
             title = title,
             icon = icon,
             preview = preview,
