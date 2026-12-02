@@ -782,6 +782,7 @@ private fun ModalInputBlocker() {
 private enum class OptionsSectionKey(val id: String) {
     RuntimePermissions("runtime-permissions"),
     BasicNavigation("basic-navigation"),
+    Alerts("alerts"),
     RouteEta("route-eta"),
     ManeuverTrafficLight("maneuver-traffic-light"),
     SpeedLimit("speed-limit"),
@@ -2860,6 +2861,45 @@ private fun OptionsTab(
                 }
             }
         }
+        optionsSection(OptionsSectionKey.Alerts, language.choose("Попередження", "Alerts", "Предупреждения"), R.drawable.ic_options_alerts) {
+            row("waze-alerts") {
+                SwitchRow(copy.showWazeAlerts, copy.showWazeAlertsHint, snapshot.wazeAlertsEnabled, palette,
+                    onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.WazeAlerts, copy.showWazeAlerts, snapshot.wazeAlertsEnabled) }) {
+                    runAction { activity.composeSetWazeAlertsEnabled(it) }
+                }
+            }
+            row("waze-alert-field") {
+                val title = language.choose("Поле виводу попереджень", "Alert output field", "Поле вывода предупреждений")
+                SettingRow(
+                    title,
+                    language.choose("У полі маневру або окремо ліворуч від смуг.",
+                        "In the maneuver field or separately to the left of the lanes.",
+                        "В поле манёвра или отдельно слева от полос."),
+                    palette,
+                    enabled = snapshot.wazeAlertsEnabled,
+                    onHelp = { hudHelpRequest = dropdownHelp(HudHelpTopicId.WazeAlertField, title, snapshot.wazeAlertField, wazeAlertFields) }
+                ) {
+                    HudDropdown(
+                        selectedIndex = snapshot.wazeAlertField,
+                        options = wazeAlertFields,
+                        palette = palette,
+                        width = 190.dp,
+                        enabled = snapshot.wazeAlertsEnabled,
+                        onSelected = { field -> runAction { activity.composeSetWazeAlertField(field) } }
+                    )
+                }
+            }
+            row("waze-warning-distance-color") {
+                WidgetColorLine(
+                    localizedColorTitle(HudTextColorSlot.Warning, language),
+                    hudPresentation.warningColor,
+                    palette,
+                    snapshot.wazeAlertsEnabled
+                            && snapshot.wazeAlertField == HudPrefs.WAZE_ALERT_FIELD_EXPERIMENTAL,
+                    onHelp = { hudHelpRequest = colorHelp(HudTextColorSlot.Warning) }
+                ) { hudColorTarget = HudTextColorSlot.Warning }
+            }
+        }
         optionsSection(OptionsSectionKey.RouteEta, language.choose("ЕТА маршруту", "Route ETA", "ETA маршрута"), R.drawable.ic_options_schedule) {
             row("eta-output-mode") {
                 SettingRow(etaOutputModeTitle, etaOutputModeHint, palette,
@@ -3451,43 +3491,6 @@ private fun OptionsTab(
             }
         }
         optionsSection(OptionsSectionKey.WazeFeatures, copy.wazeFeatures, R.drawable.waze_app_icon) {
-            row("waze-alerts") {
-                SwitchRow(copy.showWazeAlerts, copy.showWazeAlertsHint, snapshot.wazeAlertsEnabled, palette,
-                    onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.WazeAlerts, copy.showWazeAlerts, snapshot.wazeAlertsEnabled) }) {
-                    runAction { activity.composeSetWazeAlertsEnabled(it) }
-                }
-            }
-            row("waze-alert-field") {
-                val title = language.choose("Поле виводу попередження Waze", "Waze alert output field", "Поле вывода предупреждения Waze")
-                SettingRow(
-                    title,
-                    language.choose("У полі маневру або окремо ліворуч від смуг.",
-                        "In the maneuver field or separately to the left of the lanes.",
-                        "В поле манёвра или отдельно слева от полос."),
-                    palette,
-                    enabled = snapshot.wazeAlertsEnabled,
-                    onHelp = { hudHelpRequest = dropdownHelp(HudHelpTopicId.WazeAlertField, title, snapshot.wazeAlertField, wazeAlertFields) }
-                ) {
-                    HudDropdown(
-                        selectedIndex = snapshot.wazeAlertField,
-                        options = wazeAlertFields,
-                        palette = palette,
-                        width = 190.dp,
-                        enabled = snapshot.wazeAlertsEnabled,
-                        onSelected = { field -> runAction { activity.composeSetWazeAlertField(field) } }
-                    )
-                }
-            }
-            row("waze-warning-distance-color") {
-                WidgetColorLine(
-                    localizedColorTitle(HudTextColorSlot.Warning, language),
-                    hudPresentation.warningColor,
-                    palette,
-                    snapshot.wazeAlertsEnabled
-                            && snapshot.wazeAlertField == HudPrefs.WAZE_ALERT_FIELD_EXPERIMENTAL,
-                    onHelp = { hudHelpRequest = colorHelp(HudTextColorSlot.Warning) }
-                ) { hudColorTarget = HudTextColorSlot.Warning }
-            }
             row("waze-custom-surface") {
                 SwitchRow(copy.customSurface, copy.customSurfaceHint, snapshot.wazeCustomSurfaceEnabled, palette) {
                     runAction { activity.composeSetWazeCustomSurfaceEnabled(it) }
@@ -11625,8 +11628,8 @@ private fun enCopy() = Copy(
     textTransliterationHint = "Convert Ukrainian Cyrillic or other scripts to Latin characters for street names and directions if the HUD does not display them correctly.",
     textDirectionOutput = "Text direction output",
     textDirectionOutputHint = "Send text direction in street output (\"Continue straight\") if no street text available. Street output has priority.",
-    showWazeAlerts = "Show Waze alerts",
-    showWazeAlertsHint = "Display Waze alerts on the HUD.",
+    showWazeAlerts = "Show alerts",
+    showWazeAlertsHint = "Display navigation alerts on the HUD.",
     tbtWithoutHudOutput = "Create a TBT card even for an active navigator session without HUD output",
     tbtWithoutHudOutputHint = "The TBT card is also created for an active navigator not selected for HUD output.\nIf two navigators are active, priority goes to the navigator with HUD output, or to the most recently started navigator when no HUD output is selected.",
     switchToTbtOnHudStart = "Switch to the TBT card when HUD output starts",
@@ -11869,8 +11872,8 @@ private fun uaCopy() = enCopy().copy(
     textTransliterationHint = "Перетворювати українську кирилицю або інші системи письма на латиницю для вулиць/напрямків, якщо HUD не відображає назви коректно.",
     textDirectionOutput = "Вивід напрямків текстом",
     textDirectionOutputHint = "Виводити у поле для вулиці текстові напрямки (\"Прямуйте далі\"), якщо відсутній текст вулиці. Вивід вулиці має пріоритет.",
-    showWazeAlerts = "Показувати попередження Waze",
-    showWazeAlertsHint = "Відображати попередження Waze на HUD.",
+    showWazeAlerts = "Показувати попередження",
+    showWazeAlertsHint = "Відображати навігаційні попередження на HUD.",
     tbtWithoutHudOutput = "Формувати TBT-картку навіть для активної сесії навігатора без виводу на HUD",
     tbtWithoutHudOutputHint = "TBT-картка формуватиметься і для активного навігатора, не вибраного для виводу на HUD.\nЯкщо одночасно активні два навігатори, пріоритет має навігатор з активним виводом на HUD або останній запущений навігатор, якщо вивід на HUD не вибрано.",
     switchToTbtOnHudStart = "Перемикатися на TBT-картку при початку виводу на HUD",
@@ -12121,8 +12124,8 @@ private fun ruCopy() = enCopy().copy(
     textTransliterationHint = "Преобразовывать украинскую кириллицу и другие системы письма в латиницу для улиц и направлений, если HUD отображает их неправильно.",
     textDirectionOutput = "Вывод текстового направления",
     textDirectionOutputHint = "Передавать направление в поле улицы (\"Продолжайте прямо\"), если названия улицы нет. Название улицы имеет приоритет.",
-    showWazeAlerts = "Показывать предупреждения Waze",
-    showWazeAlertsHint = "Показывать предупреждения Waze на HUD.",
+    showWazeAlerts = "Показывать предупреждения",
+    showWazeAlertsHint = "Показывать навигационные предупреждения на HUD.",
     tbtWithoutHudOutput = "Создавать карточку TBT даже для активной сессии навигатора без вывода на HUD",
     tbtWithoutHudOutputHint = "Карточка TBT также создаётся для активного навигатора, не выбранного для вывода на HUD.\nЕсли активны два навигатора, приоритет у навигатора с выводом на HUD; если вывод не выбран — у последнего запущенного.",
     switchToTbtOnHudStart = "Переключаться на карточку TBT при запуске вывода на HUD",
