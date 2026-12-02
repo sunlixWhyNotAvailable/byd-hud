@@ -1822,10 +1822,11 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         if (showSupportDialog) {
             SupportDialog(language, palette) { showSupportDialog = false }
         }
-        if (showSetupDialog) {
+        if (showSetupDialog && !showSupportDialog) {
             SetupReminderOverlay(
                 copy = copy,
                 palette = palette,
+                onSupport = { showSupportDialog = true },
                 onPrimary = {
                     showSetupDialog = false
                     runAction { activity.composeOpenBackgroundSettingsFromReminder() }
@@ -4686,9 +4687,21 @@ private fun WidgetCloseIcon(size: Dp, tint: Color) {
 private fun SetupReminderOverlay(
     copy: Copy,
     palette: Palette,
+    onSupport: () -> Unit,
     onPrimary: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    // Copy's generated copy$default already reaches the JVM parameter limit.
+    val supportTitle = copy.language.choose(
+        "BYD HUD — безкоштовний проєкт із відкритим вихідним кодом.",
+        "BYD HUD is a free, open-source project.",
+        "BYD HUD — бесплатный проект с открытым исходным кодом.")
+    val supportBody = copy.language.choose(
+        "Ви можете добровільно підтримати його розробку та вдосконалення переказом на картку, через monobank або PayPal.",
+        "You can voluntarily support its development and improvement by card transfer, monobank or PayPal.",
+        "Вы можете добровольно поддержать его разработку и улучшение переводом на карту, через monobank или PayPal.")
+    val supportAction = copy.language.choose(
+        "💙 Підтримати проєкт", "💙 Support the project", "💙 Поддержать проект")
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -4699,6 +4712,7 @@ private fun SetupReminderOverlay(
         Column(
             modifier = Modifier
                 .width(560.dp)
+                .heightIn(max = 530.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.borderStrong, RoundedCornerShape(8.dp))
@@ -4713,16 +4727,26 @@ private fun SetupReminderOverlay(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            SetupInstructionBlock(
-                palette = palette,
-                text = copy.setupDialogInstruction
-            )
-            Text(
-                text = copy.setupDialogText,
-                color = palette.muted,
-                fontSize = 14.sp,
-                lineHeight = 19.sp
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                SetupInstructionBlock(
+                    palette = palette,
+                    text = copy.setupDialogInstruction
+                )
+                Text(copy.setupDialogText, color = palette.muted, fontSize = 14.sp, lineHeight = 19.sp)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.border))
+                Text(supportTitle, color = palette.text,
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, lineHeight = 19.sp)
+                Text(supportBody, color = palette.muted, fontSize = 14.sp, lineHeight = 19.sp)
+                Text(supportAction, color = if (palette.dark) Color(0xFF2F86F6) else Color(0xFF1565C0),
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp))
+                        .clickable(role = Role.Button, onClick = onSupport)
+                        .padding(vertical = 12.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
