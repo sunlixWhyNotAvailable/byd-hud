@@ -168,15 +168,24 @@ final class ShellRuntimeSession {
         }
         afterPersistence(() -> {
             NavigatorPatchWorkerClient.reconcileBoot(context);
-            BootCleanupGate.runWhenReady(context, () -> {
-                if (!mayRestore(context)) return;
+            if (!mayRestore(context)) return;
+            String stage = "activate-session";
+            try {
                 UserRuntimeSession.PROCESS.activate();
+                stage = "await-instrument-runtime";
                 InstrumentProxyManager.get(context).awaitExistingRuntime();
+                stage = "start-runtime";
                 HudRuntimeService.startPersistent(context, "shell-session-recovery");
+                stage = "restore-patcher";
                 NavigatorPatchWorkerClient.restore(context);
+                stage = "restore-configuration-export";
                 VehicleConfigurationExport.restore(context);
+                stage = "restore-log-share";
                 StorageLogShareWorkflow.restore(context);
-            });
+            } catch (RuntimeException failure) {
+                AppEventLogger.event(context, FailureDiagnostics.format(
+                        failure, "shell-session-recovery", stage));
+            }
         });
     }
 

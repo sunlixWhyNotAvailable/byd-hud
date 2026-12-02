@@ -6,15 +6,38 @@ import android.content.Context;
 import android.os.SystemClock;
 
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 //defines the HudRuntimeSupervisor module boundary so related behavior stays readable inside one unit.
 final class HudRuntimeSupervisor {
     private static final long PACKAGE_REPLACE_RESTART_DELAY_MS = 1_500L;
     private static final AtomicBoolean PACKAGE_REPLACE_RESET_IN_FLIGHT =
             new AtomicBoolean(false);
+    private static final ExecutorService START_WORKER = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "BydHudRuntimeStart");
+        thread.setDaemon(true);
+        return thread;
+    });
 
     //initializes owned dependencies here so later runtime work can avoid repeated setup.
     private HudRuntimeSupervisor() {
+    }
+
+    static void runAsync(Runnable action) {
+        START_WORKER.execute(action);
+    }
+
+    static void ensureStartedAsync(Context context, String reason) {
+        Context appContext = context.getApplicationContext();
+        runAsync(() -> {
+            try {
+                ensureStarted(appContext, reason);
+            } catch (RuntimeException failure) {
+                AppEventLogger.event(appContext, FailureDiagnostics.format(
+                        failure, "runtime-supervisor", reason));
+            }
+        });
     }
 
     //starts or schedules work here so lifecycle recovery follows one controlled path.

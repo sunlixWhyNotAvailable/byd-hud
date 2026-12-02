@@ -205,8 +205,7 @@ public final class MainActivity extends ComponentActivity {
         HudGraphicPayload.setContext(this);
         LogShareZip.cleanupStaleArtifactsAsync(this);
         NavigationLogStorage.cleanupRetiredStorageDaysAsync(this);
-        BootCleanupGate.runWhenReady(this,
-                () -> HudRuntimeSupervisor.ensureStarted(this, "activity-create"));
+        HudRuntimeSupervisor.ensureStartedAsync(this, "activity-create");
         hudOutput = HudOutputCoordinator.get(this);
         NavAppDisplayController displayController = NavAppDisplayController.get(this);
         dashboardMoveInProgress = displayController.setListener(moveInProgress -> runOnUiThread(() -> {
@@ -236,8 +235,7 @@ public final class MainActivity extends ComponentActivity {
     protected void onStart() {
         super.onStart();
         DashboardWidgetController.onAppOpened(this);
-        BootCleanupGate.runWhenReady(this,
-                () -> HudRuntimeSupervisor.ensureStarted(this, "activity-start"));
+        HudRuntimeSupervisor.ensureStartedAsync(this, "activity-start");
         maybeStartPendingAdbAuthorization();
     }
 
@@ -4136,8 +4134,7 @@ public final class MainActivity extends ComponentActivity {
         HudPrefs.setBootEnabled(this, enabled);
         appendStatus("Boot " + (enabled ? "ON" : "OFF"));
         AppEventLogger.event(this, "ui boot=" + enabled);
-        BootCleanupGate.runWhenReady(this,
-                () -> HudRuntimeSupervisor.ensureStarted(this, enabled ? "boot-on" : "boot-off"));
+        HudRuntimeSupervisor.ensureStartedAsync(this, enabled ? "boot-on" : "boot-off");
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.

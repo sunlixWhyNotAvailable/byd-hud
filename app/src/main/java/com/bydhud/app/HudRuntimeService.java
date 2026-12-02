@@ -245,12 +245,6 @@ public final class HudRuntimeService extends Service {
     //starts or schedules work here so lifecycle recovery follows one controlled path.
     static void startPersistent(Context context, String reason) {
         Context appContext = context.getApplicationContext();
-        BootCleanupGate.runWhenReady(appContext,
-                () -> startPersistentAfterBootGate(appContext, reason));
-    }
-
-    private static void startPersistentAfterBootGate(Context context, String reason) {
-        Context appContext = context.getApplicationContext();
         String safeReason = reason == null ? "" : reason.trim();
         boolean shutdownActive = HudPrefs.isUserShutdownActive(appContext);
         if (shutdownActive) {
@@ -313,9 +307,8 @@ public final class HudRuntimeService extends Service {
         } catch (RuntimeException error) {
             startGateHandler().removeCallbacks(START_REQUEST_TIMEOUT);
             START_IN_FLIGHT.set(false);
-            AppEventLogger.event(appContext,
-                    "runtime startPersistent failed reason=" + safeReason
-                            + " error=" + error.getClass().getSimpleName());
+            AppEventLogger.event(appContext, FailureDiagnostics.format(
+                    error, "runtime-start:" + safeReason, "start-foreground-service"));
             throw error;
         }
     }
@@ -462,12 +455,11 @@ public final class HudRuntimeService extends Service {
             return START_NOT_STICKY;
         }
         final String startReason = reason;
-        BootCleanupGate.runWhenReady(this, () -> heartbeatHandler.post(
-                () -> completeStartAfterBootGate(startReason)));
+        heartbeatHandler.post(() -> completeRuntimeStart(startReason));
         return START_STICKY;
     }
 
-    private void completeStartAfterBootGate(String reason) {
+    private void completeRuntimeStart(String reason) {
         if (runtimeDestroyed
                 || !UserRuntimeSession.allowsRuntime(this)) return;
         NavigatorRouteReceiver.start(this);

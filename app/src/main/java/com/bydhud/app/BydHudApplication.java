@@ -19,7 +19,6 @@ public final class BydHudApplication extends Application {
         ArchiveDocumentSave.recoverAbandoned(this);
         RuntimeIncidentRecorder.initialize(this);
         UserSettingsDiagnostics.start(this);
-        BootCleanupGate.initialize(this);
         ShellRuntimeSession.restore(this);
         ShellRuntimeSession.afterPersistence(() -> DashboardProjectionPolicy.initialize(this));
         ShanghaiTestController.get(this).recoverOwned("process-start");

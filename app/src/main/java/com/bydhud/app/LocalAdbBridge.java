@@ -2252,6 +2252,7 @@ final class LocalAdbBridge {
 
         OpenResult openResult = runtimeOpenLocked(appContext);
         if (openResult.authorizationRequired || openResult.connection == null) {
+            WazeStartCoordinator.onAdbDisconnected();
             runtimeLog(appContext, "adb_runtime unauthorized");
             return null;
         }
@@ -2268,6 +2269,7 @@ final class LocalAdbBridge {
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     private static void closeRuntimeConnectionLocked(Context context, String reason) {
+        if (!"idle_timeout".equals(reason)) WazeStartCoordinator.onAdbDisconnected();
         if (runtimeConnection == null) {
             return;
         }
@@ -2513,6 +2515,7 @@ final class LocalAdbBridge {
                         endpoint,
                         cancellationGeneration);
             } catch (IOException e) {
+                WazeStartCoordinator.onAdbDisconnected();
                 closeQuietly(socket);
                 if (!socketConnected) {
                     AppEventLogger.event(context, FailureDiagnostics.format(
@@ -3264,9 +3267,11 @@ final class LocalAdbBridge {
                 .apply();
         AppEventLogger.event(context, "adb_bridge authorized key=" + keyFingerprint);
         MainActivity.requestRuntimeStatusRefresh(context, true, "adb-authorization-verified");
+        WazeStartCoordinator.onAdbConnected(context);
     }
 
     private static void clearAuthorizedFingerprint(Context context, String keyFingerprint) {
+        WazeStartCoordinator.onAdbDisconnected();
         authorizationObservedAtMs = System.currentTimeMillis();
         verifiedFingerprintThisProcess = "";
         prefs(context).edit().remove(KEY_AUTHORIZED_FINGERPRINT).apply();

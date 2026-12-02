@@ -7,7 +7,6 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Bundle;
 import android.os.SystemClock;
-import android.provider.Settings;
 
 // Persists the patched-Waze route transition watermark across BYD HUD process restarts.
 final class WazeRouteLifecycleStore {
@@ -34,7 +33,6 @@ final class WazeRouteLifecycleStore {
     private static final String KEY_SPEED_EVENT_ELAPSED_MS = "speed_event_elapsed_ms";
     private static final String KEY_SPEED_BRIDGE_GENERATION = "speed_bridge_generation";
     private static final String KEY_PACKAGE_UPDATE_MS = "package_update_ms";
-    private static final String KEY_BOOT_COUNT = "boot_count";
     private static final String KEY_TERMINAL_BRIDGE_GENERATION = "terminal_bridge_generation";
     private static final String KEY_PENDING_FRESH_ROUTE_GENERATION =
             "pending_fresh_route_generation";
@@ -213,7 +211,6 @@ final class WazeRouteLifecycleStore {
     }
 
     static Snapshot snapshot(Context context) {
-        if (!BootCleanupGate.awaitReady(context)) return emptySnapshot();
         synchronized (LOCK) {
             return validatedSnapshotLocked(context, SystemClock.elapsedRealtime());
         }
@@ -224,10 +221,6 @@ final class WazeRouteLifecycleStore {
     }
 
     static RecordResult record(Context context, boolean active, long eventElapsedMs) {
-        if (!BootCleanupGate.awaitReady(context)) {
-            return new RecordResult(false, false, emptySnapshot(), "boot_cleanup_pending",
-                    false, active, REASON_UNAVAILABLE, "LOCAL_DIRECT");
-        }
         synchronized (LOCK) {
             long now = SystemClock.elapsedRealtime();
             Snapshot previous = validatedSnapshotLocked(context, now);
@@ -260,11 +253,6 @@ final class WazeRouteLifecycleStore {
     static RecordResult recordBridge(Context context, boolean navigating, int reasonCode,
             boolean reasonAvailable, long eventElapsedMs, long bridgeGeneration,
             int bridgeCapabilities, String eventType) {
-        if (!BootCleanupGate.awaitReady(context)) {
-            return new RecordResult(false, false, emptySnapshot(), "boot_cleanup_pending",
-                    false, navigating, reasonCode,
-                    reasonAvailable ? reasonName(reasonCode) : "UNAVAILABLE");
-        }
         synchronized (LOCK) {
             long now = SystemClock.elapsedRealtime();
             Snapshot previous = validatedSnapshotLocked(context, now);
@@ -357,9 +345,6 @@ final class WazeRouteLifecycleStore {
 
     static SpeedRecordResult recordSpeedEvent(Context context, long bridgeGeneration,
             int bridgeCapabilities, long eventElapsedMs) {
-        if (!BootCleanupGate.awaitReady(context)) {
-            return new SpeedRecordResult(false, emptySnapshot(), "boot_cleanup_pending");
-        }
         synchronized (LOCK) {
             long now = SystemClock.elapsedRealtime();
             Snapshot route = validatedSnapshotLocked(context, now);
@@ -409,13 +394,12 @@ final class WazeRouteLifecycleStore {
                 bridgeGeneration, bridgeCapabilities,
                 terminalGeneration, pendingFreshRouteGeneration,
                 pendingFreshRouteElapsedMs, pendingFreshRouteReasonCode);
-        SharedPreferences.Editor editor = prefs(context).edit()
+        SharedPreferences.Editor editor = RuntimeStateEpoch.stamp(context, prefs(context).edit(), "")
                 .putBoolean(KEY_ACTIVE, active)
                 .putLong(KEY_EVENT_ELAPSED_MS, eventElapsedMs)
                 .putLong(KEY_BRIDGE_GENERATION, bridgeGeneration)
                 .putInt(KEY_BRIDGE_CAPABILITIES, bridgeCapabilities)
-                .putLong(KEY_PACKAGE_UPDATE_MS, packageUpdateMs)
-                .putInt(KEY_BOOT_COUNT, bootCount(context));
+                .putLong(KEY_PACKAGE_UPDATE_MS, packageUpdateMs);
         if (terminalGeneration != NO_TERMINAL_FENCE) {
             editor.putLong(KEY_TERMINAL_BRIDGE_GENERATION, terminalGeneration);
         } else {
@@ -434,7 +418,7 @@ final class WazeRouteLifecycleStore {
                     .remove(KEY_PENDING_FRESH_ROUTE_ELAPSED_MS)
                     .remove(KEY_PENDING_FRESH_ROUTE_REASON_CODE);
         }
-        if (!active || previous.bridgeGeneration != bridgeGeneration) {
+        if (!previous.active || !active || previous.bridgeGeneration != bridgeGeneration) {
             editor.remove(KEY_SPEED_EVENT_ELAPSED_MS)
                     .remove(KEY_SPEED_BRIDGE_GENERATION);
         }
@@ -453,16 +437,6 @@ final class WazeRouteLifecycleStore {
 
     static RecordResult recordLocalTerminal(Context context, long detectedAtMs) {
         return record(context, false, detectedAtMs);
-    }
-
-    static boolean clearForBoot(Context context, String reason) {
-        synchronized (LOCK) {
-            WazeStartAdmission.PROCESS.invalidate();
-            boolean committed = prefs(context).edit().clear().commit();
-            AppEventLogger.event(context, "waze_route_lifecycle boot_clear reason=" + reason
-                    + " committed=" + committed);
-            return committed;
-        }
     }
 
     static String eventDecision(long storedElapsedMs, long incomingElapsedMs, long nowElapsedMs) {
@@ -624,6 +598,12 @@ final class WazeRouteLifecycleStore {
 
     private static Snapshot validatedSnapshotLocked(Context context, long nowElapsedMs) {
         SharedPreferences preferences = prefs(context);
+        if (!RuntimeStateEpoch.isCurrent(context, preferences, "")) {
+            if (AppEventLogger.routine(context, "waze-route-checkpoint-stale")) {
+                AppEventLogger.event(context, "waze_route_lifecycle checkpoint_ignored reason=stale_epoch");
+            }
+            return emptySnapshot();
+        }
         boolean active = preferences.getBoolean(KEY_ACTIVE, false);
         long eventElapsedMs = preferences.getLong(KEY_EVENT_ELAPSED_MS, 0L);
         long bridgeGeneration = preferences.getLong(KEY_BRIDGE_GENERATION, 0L);
@@ -633,8 +613,9 @@ final class WazeRouteLifecycleStore {
         boolean packageChanged = storedPackageUpdateMs > 0L
                 && storedPackageUpdateMs != currentPackageUpdateMs;
         if (packageChanged) {
-            preferences.edit().clear().commit();
-            AppEventLogger.event(context, "waze_route_lifecycle invalidated packageChanged=true");
+            if (AppEventLogger.routine(context, "waze-route-checkpoint-package-changed")) {
+                AppEventLogger.event(context, "waze_route_lifecycle invalidated packageChanged=true");
+            }
             return new Snapshot(false, 0L, currentPackageUpdateMs, 0L, 0,
                     NO_TERMINAL_FENCE);
         }
@@ -659,15 +640,6 @@ final class WazeRouteLifecycleStore {
 
     private static Snapshot emptySnapshot() {
         return new Snapshot(false, 0L, 0L, 0L, 0, NO_TERMINAL_FENCE);
-    }
-
-    private static int bootCount(Context context) {
-        try {
-            return Settings.Global.getInt(
-                    context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
-        } catch (RuntimeException ignored) {
-            return -1;
-        }
     }
 
     private static long installedPackageUpdateTime(Context context) {
