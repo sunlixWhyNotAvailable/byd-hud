@@ -12,7 +12,7 @@ import java.util.Objects;
 
 /** Waze 5.25 only. Hooks run on Waze's main callbacks; native queries use its own scheduler. */
 public final class WazeRouteExport {
-    public static final int PAYLOAD_REVISION = 5;
+    public static final int PAYLOAD_REVISION = 7;
     private static volatile String cameraRouteState = "unknown";
     private static volatile java.lang.reflect.Method setManeuverSeconds;
     private static boolean maneuverTimeErrorLogged;
@@ -262,7 +262,8 @@ public final class WazeRouteExport {
             String[] instructions = new String[intervals.size()];
             for (int i = 0; i < intervals.size(); i++) {
                 Object interval = intervals.get(i);
-                lengths[i] = Boolean.TRUE.equals(RouteExport.call(interval, "hasLengthMeters")) ? (int) number(interval, "getLengthMeters") : -1;
+                lengths[i] = Boolean.TRUE.equals(RouteExport.call(interval, "hasLengthMeters"))
+                        ? (int) number(interval, "getLengthMeters") : -1;
                 instructions[i] = String.valueOf(RouteExport.call(
                         RouteExport.call(interval, "getInstruction"), "getInstructionCase"));
             }
@@ -412,7 +413,6 @@ public final class WazeRouteExport {
                 + "|type=" + e.getClass().getSimpleName(), e);
     }
 
-
     /** Opt-in diagnostics. All classes stay under the existing Waze payload root. */
     public static final class CameraDiagnostics {
         public static final String ACTION = "com.bydhud.app.action.WAZE_CAMERA_DIAGNOSTICS_V1";
@@ -432,7 +432,7 @@ public final class WazeRouteExport {
         private CameraDiagnostics() { }
 
         static synchronized void repository(Object update) {
-            if (context == null || update == null || "active".equals(cameraRouteState)) return;
+            if (context == null || update == null) return;
             try {
                 for (Object descriptor : (List<?>) RouteExport.call(update, "getDescriptorsList")) {
                     if (!present(descriptor, "hasAlertId") || !present(descriptor, "hasInfo")) continue;
@@ -479,6 +479,7 @@ public final class WazeRouteExport {
                     }
                     camera.pending.putLong("source_elapsed_ms", SystemClock.elapsedRealtime());
                     camera.pending.putString("route_state", cameraRouteState);
+                    camera.pending.putString("id_source", "repository");
                     camera.updates++;
                 }
                 if (CAMERAS.values().stream().anyMatch(camera -> camera.pending != null)) scheduleFlush();
@@ -488,7 +489,7 @@ public final class WazeRouteExport {
         }
 
         static synchronized void lifecycle(String event, Object value) {
-            if (context == null || value == null || "active".equals(cameraRouteState)) return;
+            if (context == null || value == null) return;
             try {
                 String id = id(value);
                 if (id.isEmpty() || OTHER_ALERTS.contains(id)) return;
@@ -496,6 +497,7 @@ public final class WazeRouteExport {
                 Bundle data = new Bundle();
                 data.putLong("source_elapsed_ms", SystemClock.elapsedRealtime());
                 data.putString("route_state", cameraRouteState);
+                data.putString("id_source", "native");
                 if (camera != null) send(event, id, true, data);
                 else {
                     if (EARLY.size() == MAX_CAMERA_IDS) {
@@ -571,12 +573,11 @@ public final class WazeRouteExport {
         }
 
         private static String id(Object model) throws Exception {
-            String uuid = (String) RouteExport.call(model, "getUuid");
-            String provider = (String) RouteExport.call(model, "getProviderId");
-            String unique = (String) RouteExport.call(model, "getUniqueId");
-            if (!uuid.isEmpty() && uuid.length() <= 160) return "uuid:" + uuid;
-            if (unique.isEmpty() || provider.length() + unique.length() > 150) return "";
-            return "provider:" + provider.length() + ":" + provider + unique;
+            boolean nativeId = "com.waze.l".equals(model.getClass().getName());
+            String uuid = (String) RouteExport.call(model, nativeId ? "c" : "getUuid");
+            String provider = (String) RouteExport.call(model, nativeId ? "a" : "getProviderId");
+            String unique = (String) RouteExport.call(model, nativeId ? "b" : "getUniqueId");
+            return CameraIdentity.canonical(uuid, provider, unique);
         }
 
         private static void logError(String stage, Exception error) {
@@ -600,6 +601,17 @@ public final class WazeRouteExport {
                 this.event = event;
                 this.data = data;
             }
+        }
+    }
+
+    public static final class CameraIdentity {
+        private CameraIdentity() { }
+
+        public static String canonical(String uuid, String provider, String unique) {
+            if (uuid != null && !uuid.isEmpty() && uuid.length() <= 160) return "uuid:" + uuid;
+            if (provider == null || unique == null || unique.isEmpty()
+                    || provider.length() + unique.length() > 150) return "";
+            return "provider:" + provider.length() + ":" + provider + unique;
         }
     }
 

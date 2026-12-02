@@ -260,10 +260,10 @@ final class NavigatorAssetManager {
                 1030736L,
                 "com.waze",
                 NavigatorAssetSignerCatalog.WAZE_PROJECT_SIGNER,
-                "B4A82B4656503F725A165EA0361FCB64F9813446481AB4063A0B1A78CFA84648",
+                "5FEBDFF53C7C086CDFB424632A25F782CD288C904D3BA3772A13C16460DEB9BA",
                 "https://github.com/sunlixWhyNotAvailable/byd-hud/releases/download/"
-                        + "navigator-assets-v3/waze-5.25.0.1-direct-v3.apk",
-                "waze-5.25.0.1-direct-v3.apk",
+                        + "navigator-assets-v4/waze-5.25.0.1-direct-v4.apk",
+                "waze-5.25.0.1-direct-v4.apk",
                 NavigatorPatchStore.Profile.WAZE));
         assets.add(new Asset(
                 "gmaps-direct-26.30.09.950492155",
@@ -274,10 +274,10 @@ final class NavigatorAssetManager {
                 1068694917L,
                 "app.revanced.android.apps.maps",
                 NavigatorAssetSignerCatalog.GMAPS_PROJECT_SIGNER,
-                "27BDDA4E6E9E9E58577E77F07ACDD9ECCBD383D6EAB540A9BF7C1E1582ABE7C9",
+                "EA8B553F66D611D81981485E94C2D1E8EAFFD955DB390C2FFC05FFBCA32B8C55",
                 "https://github.com/sunlixWhyNotAvailable/byd-hud/releases/download/"
-                        + "navigator-assets-v3/google-maps-revanced-26.30.09.950492155-direct-v3.apk",
-                "google-maps-revanced-26.30.09.950492155-direct-v3.apk",
+                        + "navigator-assets-v4/google-maps-revanced-26.30.09.950492155-direct-v4.apk",
+                "google-maps-revanced-26.30.09.950492155-direct-v4.apk",
                 NavigatorPatchStore.Profile.GMAPS));
         ASSETS = Collections.unmodifiableList(assets);
     }

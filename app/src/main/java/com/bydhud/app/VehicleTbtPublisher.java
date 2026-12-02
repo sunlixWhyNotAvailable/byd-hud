@@ -1076,8 +1076,7 @@ final class VehicleTbtPublisher {
     }
 
     boolean permitsLiveManeuverLight() {
-        return !hudCheckTransitionPending && hudCheckOutput == null
-                && instrumentNavigationFieldsAllowed();
+        return !hudCheckTransitionPending && hudCheckOutput == null;
     }
 
     void refreshNativeEta() {

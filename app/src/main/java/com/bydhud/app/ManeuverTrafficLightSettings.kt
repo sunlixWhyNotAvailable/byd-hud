@@ -1,5 +1,6 @@
 package com.bydhud.app
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
@@ -39,23 +40,49 @@ private enum class LightColor(val bit: Int, val argb: Long) {
     }
 }
 
-@Composable
-internal fun ManeuverTrafficLightSettings(language: Language, palette: Palette) {
-    val context = LocalContext.current
-    var settings by remember(context) { mutableStateOf(HudPrefs.maneuverLightSettings(context)) }
-    var helpOpen by remember { mutableStateOf(false) }
-    val title = language.choose("Наступний маневр на маршруті", "Next maneuver on the route",
-        "Следующий манёвр по маршруту")
-    val enabled = settings.mode != ManeuverTrafficLight.OFF
-    val unit = if (enabled) settings.mode else settings.lastUnit
-    val time = unit == ManeuverTrafficLight.TIME
-    val colors = LightColor.entries.filter { settings.mask and it.bit != 0 }
-        .let { if (settings.reversed) it.asReversed() else it }
-    val first = if (time) settings.secondsFirst else settings.metersFirst
-    val second = if (time) settings.secondsSecond else settings.metersSecond
-    val two = if (time) settings.secondsTwo else settings.metersTwo
+// Options renders every logical setting row as its own stable keyed lazy item, so the traffic-light
+// section exposes one key per row instead of packing all of its controls into a single lazy item.
+private const val ROW_MODE = "mode"
+private const val ROW_COLORS = "colors"
+private const val ROW_ORDER = "order"
+private const val ROW_THRESHOLD_FIRST = "threshold-first"
+private const val ROW_THRESHOLD_SECOND = "threshold-second"
+internal fun trafficLightSettingsRowKeys(colorCount: Int): List<String> = buildList {
+    add(ROW_MODE)
+    add(ROW_COLORS)
+    if (colorCount > 1) {
+        add(ROW_ORDER)
+        add(ROW_THRESHOLD_FIRST)
+        if (colorCount > 2) add(ROW_THRESHOLD_SECOND)
+    }
+}
 
-    fun save(mode: Int = settings.mode, mask: Int = settings.mask,
+@Composable
+internal fun rememberManeuverTrafficLightUi(cruise: Boolean = false): ManeuverTrafficLightUi {
+    val context = LocalContext.current
+    return remember(context, cruise) { ManeuverTrafficLightUi(context, cruise) }
+}
+
+/** Traffic-light section state, hoisted above the lazy list so each logical row is a separate item. */
+@Stable
+internal class ManeuverTrafficLightUi(private val context: Context, private val cruise: Boolean) {
+    private var settings by mutableStateOf(
+        if (cruise) HudPrefs.cruiseLightUiSettings(context) else HudPrefs.maneuverLightSettings(context)
+    )
+    private var helpOpen by mutableStateOf(false)
+    private val enabled get() = settings.mode != ManeuverTrafficLight.OFF
+    private val unit get() = if (enabled) settings.mode else settings.lastUnit
+    private val time get() = unit == ManeuverTrafficLight.TIME
+    private val colors get() = LightColor.entries.filter { settings.mask and it.bit != 0 }
+        .let { if (settings.reversed) it.asReversed() else it }
+    private val first get() = if (time) settings.secondsFirst else settings.metersFirst
+    private val second get() = if (time) settings.secondsSecond else settings.metersSecond
+    private val two get() = if (time) settings.secondsTwo else settings.metersTwo
+
+    /** Keys of the logical rows currently shown, in display order. */
+    fun rowKeys(): List<String> = trafficLightSettingsRowKeys(colors.size)
+
+    private fun save(mode: Int = settings.mode, mask: Int = settings.mask,
         reversed: Boolean = settings.reversed, low: Int = first, high: Int = second,
         split: Int = two) {
         settings = ManeuverTrafficLight.Settings(mode,
@@ -63,67 +90,91 @@ internal fun ManeuverTrafficLightSettings(language: Language, palette: Palette) 
             if (time) settings.metersFirst else low, if (time) settings.metersSecond else high,
             if (time) settings.metersTwo else split, if (time) low else settings.secondsFirst,
             if (time) high else settings.secondsSecond, if (time) split else settings.secondsTwo)
-        HudPrefs.setManeuverLightSettings(context, settings)
+        if (cruise) HudPrefs.setCruiseLightUiSettings(context, settings)
+        else HudPrefs.setManeuverLightSettings(context, settings)
     }
 
-    Column {
-        ActionRow(title, "", palette, rowFill = palette.yellowSoft, onHelp = { helpOpen = true }) {
-            Segmented(language.choose("Вимкнено", "Off", "Выключено"),
-                metricTitle(ManeuverTrafficLight.DISTANCE, language), !enabled, palette,
-                itemWidth = 96.dp, onLeft = { save(mode = ManeuverTrafficLight.OFF) },
-                onRight = { save(mode = ManeuverTrafficLight.DISTANCE) },
-                third = metricTitle(ManeuverTrafficLight.TIME, language),
-                thirdActive = settings.mode == ManeuverTrafficLight.TIME,
-                onThird = { save(mode = ManeuverTrafficLight.TIME) })
-        }
-        ActionRow(language.choose("Кольори", "Colors", "Цвета"), "", palette,
-            enabled = enabled, verticalPadding = 5.dp) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                LightColor.entries.forEach { color ->
-                    val selected = color in colors
-                    val (ink, fill) = when (color) {
-                        LightColor.Red -> palette.red to palette.redSoft
-                        LightColor.Yellow -> palette.yellow to palette.yellowSoft
-                        LightColor.Green -> palette.green to palette.greenSoft
+    @Composable
+    fun RowContent(rowKey: String, language: Language, palette: Palette) {
+        when (rowKey) {
+            ROW_MODE -> {
+                val title = if (cruise) language.choose("Камери Waze без маршруту",
+                    "Waze cameras without a route", "Камеры Waze без маршрута")
+                else language.choose("Наступний маневр на маршруті", "Next maneuver on the route",
+                    "Следующий манёвр по маршруту")
+                ActionRow(title, "", palette, rowFill = palette.yellowSoft, onHelp = { helpOpen = true }) {
+                    Segmented(language.choose("Вимкнено", "Off", "Выключено"),
+                        metricTitle(ManeuverTrafficLight.DISTANCE, language), !enabled, palette,
+                        itemWidth = 96.dp, onLeft = { save(mode = ManeuverTrafficLight.OFF) },
+                        onRight = { save(mode = ManeuverTrafficLight.DISTANCE) },
+                        third = metricTitle(ManeuverTrafficLight.TIME, language),
+                        thirdActive = settings.mode == ManeuverTrafficLight.TIME,
+                        onThird = { save(mode = ManeuverTrafficLight.TIME) })
+                }
+                if (helpOpen) ManeuverLightExample(title, cruise, unit, settings, language, palette) { helpOpen = false }
+            }
+            ROW_COLORS -> {
+                val selectedColors = colors
+                ActionRow(language.choose("Кольори", "Colors", "Цвета"), "", palette,
+                    enabled = enabled, verticalPadding = 5.dp) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        LightColor.entries.forEach { color ->
+                            val selected = color in selectedColors
+                            val (ink, fill) = when (color) {
+                                LightColor.Red -> palette.red to palette.redSoft
+                                LightColor.Yellow -> palette.yellow to palette.yellowSoft
+                                LightColor.Green -> palette.green to palette.greenSoft
+                            }
+                            FilterChip(selected = selected, onClick = { save(mask = settings.mask xor color.bit) },
+                                label = { Text(color.title(language)) },
+                                enabled = enabled && (!selected || selectedColors.size > 1),
+                                colors = FilterChipDefaults.filterChipColors(labelColor = palette.muted,
+                                    selectedLabelColor = ink, selectedContainerColor = fill,
+                                    disabledSelectedContainerColor = fill,
+                                    disabledLabelColor = palette.muted.copy(alpha = 0.62f)))
+                        }
                     }
-                    FilterChip(selected = selected, onClick = { save(mask = settings.mask xor color.bit) },
-                        label = { Text(color.title(language)) },
-                        enabled = enabled && (!selected || colors.size > 1),
-                        colors = FilterChipDefaults.filterChipColors(labelColor = palette.muted,
-                            selectedLabelColor = ink, selectedContainerColor = fill,
-                            disabledSelectedContainerColor = fill,
-                            disabledLabelColor = palette.muted.copy(alpha = 0.62f)))
+                }
+            }
+            ROW_ORDER -> {
+                val selectedColors = colors
+                if (selectedColors.size > 1) {
+                    val reverse: (Boolean) -> Unit = { save(reversed = it) }
+                    val control = remember { mutableStateOf<SwitchExternalControl?>(null) }
+                    ActionRow(language.choose("Зворотний порядок кольорів", "Reverse color order",
+                        "Обратный порядок цветов"), selectedColors.joinToString(" → ") { it.title(language) },
+                        palette, verticalPadding = 5.dp, enabled = enabled,
+                        toggleChecked = settings.reversed, onToggle = reverse, switchControl = control) {
+                        HudSwitch(settings.reversed, reverse, palette, enabled = enabled, externalControl = control)
+                    }
+                }
+            }
+            ROW_THRESHOLD_FIRST, ROW_THRESHOLD_SECOND -> {
+                val selectedColors = colors
+                key(unit, selectedColors.size) {
+                    val twoColors = selectedColors.size == 2
+                    if (rowKey == ROW_THRESHOLD_FIRST && selectedColors.size > 1) {
+                        ThresholdRow(selectedColors[0], selectedColors[1], unit, language, palette, enabled,
+                            if (twoColors) two else first, 1, if (twoColors) 255 else second - 1) {
+                            if (twoColors) save(split = it) else save(low = it)
+                        }
+                    } else if (rowKey == ROW_THRESHOLD_SECOND && selectedColors.size > 2) {
+                        ThresholdRow(selectedColors[1], selectedColors[2], unit, language, palette, enabled,
+                            second, first + 1, 255) { save(high = it) }
+                    }
                 }
             }
         }
-        if (colors.size > 1) {
-            val reverse: (Boolean) -> Unit = { save(reversed = it) }
-            val control = remember { mutableStateOf<SwitchExternalControl?>(null) }
-            ActionRow(language.choose("Зворотний порядок кольорів", "Reverse color order",
-                "Обратный порядок цветов"), colors.joinToString(" → ") { it.title(language) },
-                palette, verticalPadding = 5.dp, enabled = enabled,
-                toggleChecked = settings.reversed, onToggle = reverse, switchControl = control) {
-                HudSwitch(settings.reversed, reverse, palette, enabled = enabled, externalControl = control)
-            }
-            key(unit, colors.size) {
-                val twoColors = colors.size == 2
-                ThresholdRow(colors[0], colors[1], unit, language, palette, enabled,
-                    if (twoColors) two else first, 1, if (twoColors) 255 else second - 1) {
-                    if (twoColors) save(split = it) else save(low = it)
-                }
-                if (!twoColors) {
-                    ThresholdRow(colors[1], colors[2], unit, language, palette, enabled,
-                        second, first + 1, 255) { save(high = it) }
-                }
-            }
-        }
-        Text(language.choose("255 означає, що значення недоступне або становить щонайменше 255.",
-            "255 means the reading is unavailable or is at least 255.",
-            "255 означает, что значение недоступно или составляет не менее 255."),
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
-            color = palette.muted, fontSize = 13.sp)
     }
-    if (helpOpen) ManeuverLightExample(title, unit, settings, language, palette) { helpOpen = false }
+}
+
+@Composable
+internal fun TrafficLightValueNote(language: Language, palette: Palette) {
+    Text(language.choose("Поле приховується, якщо значення перевищує 255 або актуальних даних немає.",
+        "The field is hidden when the value exceeds 255 or no current reading is available.",
+        "Поле скрывается, если значение превышает 255 или актуальных данных нет."),
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp),
+        color = palette.muted, fontSize = 13.sp)
 }
 
 private fun metricTitle(unit: Int, language: Language) =
@@ -172,15 +223,25 @@ private fun ThresholdRow(before: LightColor, after: LightColor, unit: Int, langu
 }
 
 @Composable
-private fun ManeuverLightExample(title: String, initialUnit: Int,
+private fun ManeuverLightExample(title: String, cruise: Boolean, initialUnit: Int,
     settings: ManeuverTrafficLight.Settings, language: Language, palette: Palette, close: () -> Unit) {
     var unit by remember { mutableIntStateOf(initialUnit) }
-    val value = if (unit == ManeuverTrafficLight.TIME) 3 else 30
-    val color = LightColor.entries.first { it.bit == settings.color(value.toLong(), unit) }
+    var signalCount by remember { mutableIntStateOf(1) }
+    val values = if (unit == ManeuverTrafficLight.TIME) listOf(3, 8, 16) else listOf(30, 80, 160)
+    fun color(value: Int) = LightColor.entries.first { it.bit == settings.color(value.toLong(), unit) }.argb
+    val value = values.first()
     val reading = "$value ${metricUnit(unit, language)}"
-    val description = language.choose("$reading до повороту ліворуч", "$reading to the left turn",
-        "$reading до поворота налево")
-    val scene = HudHelpScene(maneuverLightDigits = value, maneuverLightColor = color.argb)
+    val description = when {
+        !cruise -> language.choose("$reading до повороту ліворуч", "$reading to the left turn",
+            "$reading до поворота налево")
+        signalCount == 1 -> language.choose("$reading до камери", "$reading to the camera", "$reading до камеры")
+        else -> language.choose("Символів у полі: $signalCount", "Symbols in the field: $signalCount",
+            "Символов в поле: $signalCount")
+    }
+    val scene = if (cruise) HudHelpScene(
+        maneuver = false, nativeManeuver = false, lanes = false, street = HudHelpStreet.Hidden,
+        cruiseLightSignals = values.take(signalCount).map { HudHelpCruiseSignal(it, color(it)) }
+    ) else HudHelpScene(maneuverLightDigits = value, maneuverLightColor = color(value))
     Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val shape = RoundedCornerShape(8.dp)
         Column(Modifier.width(820.dp).clip(shape).background(palette.surface)
@@ -194,6 +255,20 @@ private fun ManeuverLightExample(title: String, initialUnit: Int,
             Text("$description. " + language.choose("Розташування поля залежить від автомобіля.",
                 "Field placement may vary by vehicle.", "Расположение поля зависит от автомобиля."),
                 color = palette.muted, fontSize = 14.sp)
+            if (cruise) {
+                Text(language.choose(
+                    "На деяких прошивках без маршруту HUD може показувати ліву стрілку замість прямої або правої.",
+                    "On some firmware, route-free HUD output may show a left arrow instead of straight or right.",
+                    "На некоторых прошивках без маршрута HUD может показывать стрелку налево вместо прямой или правой."
+                ), color = palette.muted, fontSize = 14.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(language.choose("Символів у прикладі", "Symbols in the example", "Символов в примере"),
+                        color = palette.muted, fontSize = 14.sp)
+                    Segmented("1", "2", signalCount == 1, palette, itemWidth = 48.dp,
+                        onLeft = { signalCount = 1 }, onRight = { signalCount = 2 },
+                        third = "3", thirdActive = signalCount == 3, onThird = { signalCount = 3 })
+                }
+            }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically) {
                 Segmented(metricTitle(ManeuverTrafficLight.DISTANCE, language),

@@ -31,11 +31,17 @@ final class WazeTripStateQueue<S, M> {
     private long laneChangeElapsedMs = UNSET;
     private int coalescedCount;
     private boolean processing;
+    private final ManeuverTrafficLight.WazeMetrics light = new ManeuverTrafficLight.WazeMetrics();
+    private boolean lightDirty;
 
     synchronized boolean merge(Update<S, M> update) {
         if (update == null || update.sequence <= discardedThroughSequence) return false;
         if (hasPending() || processing) coalescedCount++;
         boolean accepted = false;
+        if (light.merge(update.sequence, update.light)) {
+            lightDirty = true;
+            accepted = true;
+        }
         if (update.stepUpdated && update.step != null) {
             if (update.sequence > stepSequence) {
                 step = update.step;
@@ -103,7 +109,7 @@ final class WazeTripStateQueue<S, M> {
         boolean stepUpdated = step != null && stepSequence > processedStepSequence;
         boolean metricsUpdated = metrics != null && metricsSequence > processedMetricsSequence;
         boolean laneUpdated = step != null && laneDirty;
-        if (!stepUpdated && !metricsUpdated && !laneUpdated) return null;
+        if (!stepUpdated && !metricsUpdated && !laneUpdated && !lightDirty) return null;
         if (stepUpdated) processedStepSequence = stepSequence;
         if (metricsUpdated || (stepUpdated || laneUpdated) && metricsSequence >= 0L) {
             processedMetricsSequence = metricsSequence;
@@ -118,11 +124,15 @@ final class WazeTripStateQueue<S, M> {
             newestSequence = laneChangeSequence;
             newestElapsedMs = laneChangeElapsedMs;
         }
+        if (lightDirty && light.sequence() > newestSequence) {
+            newestSequence = light.sequence();
+        }
         Snapshot<S, M> snapshot = new Snapshot<>(stepUpdated, metricsUpdated, laneUpdated, step,
                 distanceKnown, distanceMeters, metrics,
                 laneUpdated ? laneDisposition : LANES_PRESERVE,
                 laneUpdated ? laneSource : null, newestSequence, newestElapsedMs,
-                stepSequence, coalescedCount, stepElapsedMs);
+                stepSequence, coalescedCount, stepElapsedMs, lightDirty, light.reading());
+        lightDirty = false;
         laneDirty = false;
         coalescedCount = 0;
         processing = true;
@@ -132,13 +142,14 @@ final class WazeTripStateQueue<S, M> {
     synchronized void finishProcessing() { processing = false; }
 
     synchronized boolean hasPending() {
-        return step != null && (stepSequence > processedStepSequence || laneDirty)
+        return lightDirty || step != null && (stepSequence > processedStepSequence || laneDirty)
                 || metrics != null && metricsSequence > processedMetricsSequence;
     }
 
     synchronized long newestPendingSequence() {
         long newest = UNSET;
-        if (step != null && (stepSequence > processedStepSequence || laneDirty)) newest = stepSequence;
+        if (lightDirty) newest = light.sequence();
+        if (step != null && (stepSequence > processedStepSequence || laneDirty)) newest = Math.max(newest, stepSequence);
         if (metrics != null && metricsSequence > processedMetricsSequence) {
             newest = Math.max(newest, metricsSequence);
         }
@@ -148,6 +159,10 @@ final class WazeTripStateQueue<S, M> {
     synchronized int discardThrough(long sequence) {
         int discarded = hasPending() ? 1 : 0;
         discardedThroughSequence = Math.max(discardedThroughSequence, sequence);
+        if (light.sequence() <= sequence) {
+            light.resetThrough(sequence);
+            lightDirty = false;
+        } else if (light.discardThrough(sequence)) lightDirty = true;
         if (stepSequence <= sequence) {
             step = null;
             stepSequence = UNSET;
@@ -176,6 +191,8 @@ final class WazeTripStateQueue<S, M> {
     }
 
     synchronized void reset() {
+        light.resetThrough(UNSET);
+        lightDirty = false;
         step = null;
         stepSequence = UNSET;
         stepElapsedMs = UNSET;
@@ -203,6 +220,13 @@ final class WazeTripStateQueue<S, M> {
     synchronized void resetThrough(long sequence) {
         reset();
         discardedThroughSequence = Math.max(discardedThroughSequence, sequence);
+        light.resetThrough(discardedThroughSequence);
+    }
+
+    synchronized void restoreControlLight(long sequence, ManeuverTrafficLight.WazeUpdate update) {
+        if (sequence != discardedThroughSequence) return;
+        boolean newerPending = light.sequence() > sequence;
+        if (light.restoreControl(sequence, update) && newerPending) lightDirty = true;
     }
 
     static final class Update<S, M> {
@@ -217,6 +241,7 @@ final class WazeTripStateQueue<S, M> {
         final boolean hasLaneGuidance;
         final boolean metricsUpdated;
         final M metrics;
+        final ManeuverTrafficLight.WazeUpdate light;
 
         Update(long sequence, long elapsedMs, boolean stepUpdated, S step,
                 boolean distanceKnown, int distanceMeters, boolean authoritativeLanes,
@@ -229,6 +254,14 @@ final class WazeTripStateQueue<S, M> {
                 boolean distanceKnown, int distanceMeters, boolean authoritativeLanes,
                 int maneuverType, boolean hasLaneGuidance,
                 boolean metricsUpdated, M metrics) {
+            this(sequence, elapsedMs, stepUpdated, step, distanceKnown, distanceMeters,
+                    authoritativeLanes, maneuverType, hasLaneGuidance, metricsUpdated, metrics, null);
+        }
+
+        Update(long sequence, long elapsedMs, boolean stepUpdated, S step,
+                boolean distanceKnown, int distanceMeters, boolean authoritativeLanes,
+                int maneuverType, boolean hasLaneGuidance,
+                boolean metricsUpdated, M metrics, ManeuverTrafficLight.WazeUpdate light) {
             this.sequence = sequence;
             this.elapsedMs = elapsedMs;
             this.stepUpdated = stepUpdated;
@@ -240,6 +273,7 @@ final class WazeTripStateQueue<S, M> {
             this.hasLaneGuidance = hasLaneGuidance;
             this.metricsUpdated = metricsUpdated;
             this.metrics = metrics;
+            this.light = light;
         }
     }
 
@@ -258,12 +292,15 @@ final class WazeTripStateQueue<S, M> {
         final long guidanceSequence;
         final int coalescedCount;
         final long distanceElapsedMs;
+        final boolean lightUpdated;
+        final ManeuverTrafficLight.Reading lightReading;
 
         Snapshot(boolean stepUpdated, boolean metricsUpdated, boolean laneUpdated, S step,
                 boolean distanceKnown, int distanceMeters, M metrics,
                 int laneDisposition, S laneSource,
                 long sequence, long ingressElapsedMs,
-                long guidanceSequence, int coalescedCount, long distanceElapsedMs) {
+                long guidanceSequence, int coalescedCount, long distanceElapsedMs,
+                boolean lightUpdated, ManeuverTrafficLight.Reading lightReading) {
             this.stepUpdated = stepUpdated;
             this.metricsUpdated = metricsUpdated;
             this.laneUpdated = laneUpdated;
@@ -278,6 +315,8 @@ final class WazeTripStateQueue<S, M> {
             this.guidanceSequence = guidanceSequence;
             this.coalescedCount = coalescedCount;
             this.distanceElapsedMs = distanceElapsedMs;
+            this.lightUpdated = lightUpdated;
+            this.lightReading = lightReading;
         }
     }
 }

@@ -13,6 +13,24 @@ final class ManeuverTrafficLight {
 
     private ManeuverTrafficLight() {}
 
+    static String wazeStepIdentity(long session, NavigatorRouteData.Header header,
+            NavigatorRouteStore.CurrentStep step, long now) {
+        if (session < 0 || header == null || step == null
+                || !"waze-5.25.0.1".equals(header.navigator) || header.routeRevision <= 0
+                || !header.sameSnapshot(step.header) || !"source_indices".equals(step.association)
+                || Boolean.FALSE.equals(step.available) || Boolean.FALSE.equals(step.onRoute)
+                || step.stepElapsedMs > now) return "";
+        // Waze emits indices only when changed; freshness belongs to the readings, not this key.
+        int currentSegment = Math.max(-1, step.currentSegmentIndex);
+        int nextSegment = Math.max(-1, step.nextSegmentIndex);
+        int currentInstruction = step.currentInstruction == null ? -1 : Math.max(-1, step.currentInstruction);
+        int nextInstruction = step.nextInstruction == null ? -1 : Math.max(-1, step.nextInstruction);
+        if (!(currentSegment >= 0 && currentInstruction >= 0)
+                && !(nextSegment >= 0 && nextInstruction >= 0)) return "";
+        return session + ":" + header.producerEpoch + ":" + header.routeRevision
+                + ":" + currentSegment + ":" + nextSegment + ":" + currentInstruction + ":" + nextInstruction;
+    }
+
     static final class Settings {
         static final Settings DEFAULT = new Settings(OFF, DISTANCE, ALL_COLORS, false,
                 50, 150, 50, 5, 15, 5);
@@ -94,6 +112,103 @@ final class ManeuverTrafficLight {
         }
     }
 
+    static final class WazeUpdate {
+        final String step, route, indices;
+        final Reading reading;
+
+        WazeUpdate(String step, String route, String indices, Reading reading) {
+            this.step = step; this.route = route; this.indices = indices; this.reading = reading;
+        }
+    }
+
+    static String wazeManeuverIdentity(int type, int exit, String road, String cue) {
+        if (type < 0) return "";
+        String r = road == null ? "" : road;
+        String c = cue == null ? "" : cue;
+        return type + ":" + exit + ":" + r.length() + ":" + r + ":" + c;
+    }
+
+    /** Retains Trip time before whole-step coalescing, with ordered maneuver barriers. */
+    static final class WazeMetrics {
+        private long sequence = -1, barrier = -1, timeSequence = -1;
+        private String step = "", route = "", indices = "";
+        private Reading reading;
+
+        boolean merge(long incomingSequence, WazeUpdate update) {
+            if (update == null || update.reading == null || incomingSequence <= barrier) return false;
+            Reading next = update.reading;
+            boolean same = !update.step.isEmpty() && update.step.equals(step)
+                    && (update.route.isEmpty() || route.isEmpty() || update.route.equals(route))
+                    && (update.indices.isEmpty() || indices.isEmpty() || update.indices.equals(indices))
+                    && reading != null && next.direction == reading.direction;
+            if (incomingSequence > sequence) {
+                if (!same) {
+                    if (!step.isEmpty()) barrier = incomingSequence - 1;
+                    timeSequence = -1;
+                    reading = null;
+                    route = "";
+                    indices = "";
+                }
+                step = update.step;
+                if (!update.route.isEmpty()) route = update.route;
+                if (!update.indices.isEmpty()) indices = update.indices;
+                long seconds = reading == null ? -1 : reading.seconds;
+                long at = reading == null ? -1 : reading.timeAtMs;
+                if (next.timeAtMs >= 0) {
+                    seconds = next.seconds;
+                    at = next.timeAtMs;
+                    timeSequence = incomingSequence;
+                }
+                reading = new Reading(next.direction, next.meters, next.distanceAtMs, seconds, at);
+                sequence = incomingSequence;
+                return true;
+            }
+            if (!same) {
+                barrier = Math.max(barrier, incomingSequence);
+                if (reading != null && timeSequence <= incomingSequence && reading.timeAtMs >= 0) {
+                    reading = new Reading(reading.direction, reading.meters, reading.distanceAtMs, -1, -1);
+                    timeSequence = barrier;
+                    return true;
+                }
+                return false;
+            }
+            if (next.timeAtMs < 0 || incomingSequence <= timeSequence) return false;
+            reading = new Reading(reading.direction, reading.meters, reading.distanceAtMs,
+                    next.seconds, next.timeAtMs);
+            timeSequence = incomingSequence;
+            return true;
+        }
+
+        Reading reading() { return reading; }
+        long sequence() { return sequence; }
+
+        boolean discardThrough(long through) {
+            barrier = Math.max(barrier, through);
+            if (timeSequence <= through && reading != null && reading.timeAtMs >= 0) {
+                reading = new Reading(reading.direction, reading.meters, reading.distanceAtMs, -1, -1);
+                timeSequence = -1;
+                return true;
+            }
+            return false;
+        }
+
+        boolean restoreControl(long control, WazeUpdate update) {
+            if (barrier != control) return false;
+            barrier = control - 1;
+            if (sequence == control && reading == null) sequence = control - 1;
+            boolean changed = merge(control, update);
+            barrier = Math.max(barrier, control);
+            return changed;
+        }
+
+        void resetThrough(long through) {
+            sequence = barrier = through;
+            timeSequence = -1;
+            step = route = indices = "";
+            reading = null;
+        }
+    }
+
     static int direction(int intermediate, RoundaboutExit exit) {
         if (exit != null) {
             switch (exit.getDirection()) {
@@ -111,8 +226,11 @@ final class ManeuverTrafficLight {
         }
     }
 
+    static boolean displayable(long value) { return value >= 0 && value <= 255; }
+
     static int digits(long value) {
-        return value < 0 ? 255 : (int) Math.min(value, 255L);
+        if (!displayable(value)) throw new IllegalArgumentException("light value outside 0..255: " + value);
+        return (int) value;
     }
 
     static int color(long value, int mask, boolean reversed, int first, int second, int two) {

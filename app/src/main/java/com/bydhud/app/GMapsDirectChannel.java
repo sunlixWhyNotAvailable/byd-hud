@@ -54,11 +54,13 @@ final class GMapsDirectChannel {
     private static final int MESSAGE_SPEED_LIMIT = 6;
     private static final int MESSAGE_HEARTBEAT = 7;
     private static final int MESSAGE_DIAGNOSTIC = 8;
+    private static final int MESSAGE_INCIDENT = 9;
     private static final int CAP_STATE_REPLAY = 1;
     private static final int CAP_HEARTBEAT = 1 << 1;
     private static final int CAP_BITMAP_GENERATION = 1 << 2;
     private static final int CAP_ROUTE_GENERATION = 1 << 3;
     private static final int CAP_READY_EVENTS = 1 << 4;
+    private static final int CAP_INCIDENTS = 1 << 5;
     private static final int MAX_FRAME_BYTES = 512 * 1024;
     private static final int MAX_BITMAP_DIMENSION = 256;
     static final int MAX_MANEUVER_BITMAP_CACHE = 64;
@@ -132,6 +134,14 @@ final class GMapsDirectChannel {
     private boolean guidanceUnavailable;
     private long instructionStartSequence = -1L;
     private DirectTbtFrame currentFrame;
+    private final GMapsLaneState laneState = new GMapsLaneState();
+    private final GMapsIncidentState incidentState = new GMapsIncidentState();
+    private final Runnable incidentExpiry = () -> publishIncidentFrame("incident-expired");
+    private boolean incidentCapable;
+    private int expectedProducerUid = -1;
+    private String lastIncidentDiagnostic = "";
+    private long lastIncidentMetricLogMs;
+    private long nativeRouteRevision = -1;
     // Retain the last explicit index for identity fences; presence gates same-frame partial updates.
     private int activeCurrentStepIndex = -1;
     private boolean activeCurrentStepIndexPresent;
@@ -457,6 +467,7 @@ final class GMapsDirectChannel {
                 rememberReadyCapability((capabilities & CAP_READY_EVENTS) != 0);
                 generationAwareProducer = (capabilities & CAP_BITMAP_GENERATION) != 0;
                 routeGenerationCapable = (capabilities & CAP_ROUTE_GENERATION) != 0;
+                incidentCapable = (capabilities & CAP_INCIDENTS) != 0;
                 lastHeartbeatElapsedMs = SystemClock.elapsedRealtime();
                 handler.removeCallbacks(registrationRetry);
                 registrationPending = false;
@@ -485,6 +496,15 @@ final class GMapsDirectChannel {
                         advertisedRouteActive, incomingRouteGeneration, activeRouteGeneration)) {
                     listener.onLiveness(OWNER_PACKAGE, sessionGeneration, helloReason);
                 }
+                return true;
+            case MESSAGE_INCIDENT:
+                if (!connected || !incidentCapable || expectedProducerUid < 0
+                        || message.sendingUid != expectedProducerUid) {
+                    listener.onLog("gmaps_incident rejected reason=identity_or_capability uid="
+                            + message.sendingUid + " expected=" + expectedProducerUid);
+                    return true;
+                }
+                handleIncident(data, incomingRouteGeneration);
                 return true;
             case MESSAGE_HEARTBEAT:
                 boolean staleHeartbeatRoute = incomingRouteGeneration >= 0L
@@ -797,6 +817,15 @@ final class GMapsDirectChannel {
         timing = timing.withParse(parseStartElapsedMs, parseEndElapsedMs);
         try {
             String shape = stringValue(summary.get("shape"));
+            if ("navigation_realtime".equals(shape)) {
+                Object lanes = laneState.realtime(summary);
+                if (lanes != null && navigating && currentFrame != null && currentFrame.hasGuidance()) {
+                    currentFrame = currentFrame.withLanes(mapLanes(lanes, true));
+                    listener.onFrame(OWNER_PACKAGE, sessionGeneration, currentFrame,
+                            "realtime-lanes-" + sequence, null, timing);
+                }
+                return;
+            }
             if ("navigation_terminal".equals(shape)) {
                 finishNavigation("terminal-shape");
                 return;
@@ -980,8 +1009,13 @@ final class GMapsDirectChannel {
             currentFallbackPng = fallbackPng;
             currentInstructionFallbackSource = mapping.fallbackSource;
             currentManeuverQualifierText = maneuverQualifierText;
-            List<DirectTbtFrame.Lane> lanes = mapLanes(summary.get("lanes"),
-                    !Boolean.FALSE.equals(summary.get("laneGuidanceActive")));
+            long nextNativeRevision = longValue(summary.get("routeRevision"), -1);
+            if (nativeRouteRevision != nextNativeRevision) {
+                incidentState.reset();
+                handler.removeCallbacks(incidentExpiry);
+            }
+            nativeRouteRevision = nextNativeRevision;
+            List<DirectTbtFrame.Lane> lanes = mapLanes(laneState.route(summary), true);
             currentFrame = new DirectTbtFrame(
                     wireValue,
                     mapping.intermediate,
@@ -997,6 +1031,7 @@ final class GMapsDirectChannel {
                     tripMetrics).withVehicleTbt(
                     mapping.amapBroadcastManeuver, mapping.roundaboutExitNumber,
                     mapping.roundaboutExit).withSourceDistance(sourceDistance);
+            currentFrame = withIncident(currentFrame);
             if (stepIndexPresent && stepIndex != null) {
                 activeCurrentStepIndex = stepIndex;
             } else if (instructionChanged) {
@@ -1047,6 +1082,7 @@ final class GMapsDirectChannel {
     }
 
     private void clearGuidance(long sequence, String reason) {
+        laneState.reset();
         if (!"distance-unavailable".equals(reason) && !"partial-maneuver".equals(reason)) {
             resetManeuverReading();
             emitManeuverReading(sequence, null);
@@ -1226,6 +1262,10 @@ final class GMapsDirectChannel {
     }
 
     private void resetSession() {
+        laneState.reset();
+        incidentState.reset();
+        nativeRouteRevision = -1;
+        handler.removeCallbacks(incidentExpiry);
         resetManeuverReading();
         lastSequence = -1L;
         currentStructuredFrameAtMs = 0L;
@@ -1266,6 +1306,7 @@ final class GMapsDirectChannel {
         maneuverLightSupported = false;
         try {
             PackageInfo info = context.getPackageManager().getPackageInfo(PACKAGE_NAME, 0);
+            expectedProducerUid = info.applicationInfo.uid;
             maneuverLightSupported = "26.30.09.950492155".equals(info.versionName);
             return info.applicationInfo.uid + ":" + info.versionCode + ":" + info.lastUpdateTime;
         } catch (Exception error) {
@@ -1278,6 +1319,91 @@ final class GMapsDirectChannel {
         if (maneuverLightSupported) {
             listener.onManeuverReading(OWNER_PACKAGE, sessionGeneration, sequence, reading);
         }
+    }
+
+    private void handleIncident(Bundle data, long routeGeneration) {
+        String kind = safe(data.getString("incidentKind"));
+        long id = data.getLong("incidentId", -1);
+        String type = safe(data.getString("incidentType"));
+        long meters = data.getLong("meters", -1), seconds = data.getLong("seconds", -1);
+        long now = SystemClock.elapsedRealtime();
+        String key = kind + ":" + id + ":" + type + ":" + data.getBoolean("routeActive", false)
+                + ":" + (meters >= 0) + ":" + (seconds >= 0) + ":" + routeGeneration
+                + ":" + data.getLong("nativeRouteRevision", -1);
+        if ("coverage".equals(kind)) {
+            listener.onLog("gmaps_incident coverage observerCalls=" + data.getLong("observerCalls", 0)
+                    + " routeFreeCalls=" + data.getLong("routeFreeCalls", 0)
+                    + " routeCatalogCameras=" + data.getInt("cameraCount", 0)
+                    + " errorTypes=" + data.getInt("errorTypes", 0)
+                    + " stages=" + safe(data.getString("incidentStages"))
+                    + " routeActive=" + data.getBoolean("routeActive", false));
+            return;
+        }
+        boolean logDecision = !key.equals(lastIncidentDiagnostic) || now - lastIncidentMetricLogMs >= 5_000L
+                || HudPrefs.isDetailedDebugArtifactsEnabled(context);
+        if (logDecision) {
+            lastIncidentDiagnostic = key;
+            lastIncidentMetricLogMs = now;
+            listener.onLog("gmaps_incident kind=" + kind + " id=" + id + " type=" + type
+                    + " meters=" + meters + " seconds=" + seconds
+                    + " metricMs=" + data.getLong("metricElapsedMs", -1)
+                    + " sourceMs=" + data.getLong("sourceElapsedMs", -1)
+                    + " nativeRoute=" + data.getLong("nativeRouteRevision", -1)
+                    + " route=" + routeGeneration + " routeActive=" + data.getBoolean("routeActive", false));
+        }
+        // Route-free camera observations stay diagnostic until their source is validated.
+        if (!navigating || !data.getBoolean("routeActive", false)
+                || routeGeneration < 0 || routeGeneration != activeRouteGeneration) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=inactive_or_route_generation id=" + id);
+            return;
+        }
+        long incidentRoute = data.getLong("nativeRouteRevision", -1);
+        if (nativeRouteRevision < 0 || incidentRoute != nativeRouteRevision) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=native_route_revision id=" + id
+                    + " expected=" + nativeRouteRevision + " actual=" + incidentRoute);
+            return;
+        }
+        byte[] png = data.getByteArray("incidentPng");
+        String text = safe(data.getString("incidentText"));
+        if (text.length() > 1024 || type.length() > 96
+                || (png != null && png.length > MAX_FRAME_BYTES)) {
+            listener.onLog("gmaps_incident rejected reason=size id=" + id);
+            return;
+        }
+        if (png != null && png.length > 0 && !validPngBounds(png, 80, 80)) {
+            listener.onLog("gmaps_incident rejected reason=icon-bounds id=" + id);
+            return;
+        }
+        // An admitted native prompt snapshot can arrive after its initial start/frame was replaced.
+        String acceptedKind = "update".equals(kind) && data.getBoolean("incidentActive", false)
+                && !incidentState.overlay(now).isActive() ? "start" : kind;
+        GMapsIncidentState.Event event = new GMapsIncidentState.Event(acceptedKind, id, type, text, png,
+                nativeRouteRevision, data.getLong("incidentSequence", -1),
+                data.getLong("sourceElapsedMs", -1), data.getLong("metricElapsedMs", -1), meters, seconds);
+        if (!incidentState.accept(event, now)) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=event_admission id=" + id
+                    + " kind=" + acceptedKind + " sequence=" + event.sequence
+                    + " source=" + event.observedMs + " now=" + now);
+            return;
+        }
+        if (logDecision) listener.onLog("gmaps_incident accepted kind=" + acceptedKind + " id=" + id);
+        publishIncidentFrame("incident-" + kind);
+        handler.removeCallbacks(incidentExpiry);
+        long remaining = incidentState.remainingMs(now);
+        if (remaining > 0) handler.postDelayed(incidentExpiry, remaining);
+    }
+
+    private DirectTbtFrame withIncident(DirectTbtFrame frame) {
+        DirectTbtFrame.AlertOverlay overlay = HudPrefs.isWazeAlertsEnabled(context)
+                ? incidentState.overlay(SystemClock.elapsedRealtime()) : DirectTbtFrame.AlertOverlay.inactive();
+        return frame.withAlertOverlay(WazeDirectChannel.selectAlertOverlayCandidate(
+                overlay, frame, frame.getSourceDistance() != null));
+    }
+
+    private void publishIncidentFrame(String reason) {
+        if (!running || !navigating || currentFrame == null) return;
+        currentFrame = withIncident(currentFrame);
+        listener.onFrame(OWNER_PACKAGE, sessionGeneration, currentFrame, reason, null, null);
     }
 
     private void resetManeuverReading() {
@@ -1613,11 +1739,11 @@ final class GMapsDirectChannel {
             if (!(arrowsValue instanceof List) || ((List<?>) arrowsValue).isEmpty()) {
                 return Collections.emptyList();
             }
-            Map<?, ?> firstSupported = null;
-            Map<?, ?> recommendedSupported = null;
+            int fullMask = 0;
+            int recommendedMask = 0;
             StringBuilder raw = new StringBuilder();
             for (Object arrowValue : (List<?>) arrowsValue) {
-                if (!(arrowValue instanceof Map)) continue;
+                if (!(arrowValue instanceof Map)) return Collections.emptyList();
                 Map<?, ?> arrow = (Map<?, ?>) arrowValue;
                 if (raw.length() > 0) raw.append('|');
                 raw.append("shape=").append(stringValue(arrow.get("shape")))
@@ -1626,21 +1752,16 @@ final class GMapsDirectChannel {
                         .append("(").append(intValue(arrow.get("sideEnum"), -1)).append(')')
                         .append(",recommended=")
                         .append(Boolean.TRUE.equals(arrow.get("recommended")));
-                int direction = mapLaneDirection(arrow);
-                if (direction == 0) continue;
-                if (firstSupported == null) firstSupported = arrow;
-                if (Boolean.TRUE.equals(arrow.get("recommended"))
-                        && recommendedSupported == null) {
-                    recommendedSupported = arrow;
-                }
+                int direction = mapLaneMask(arrow);
+                if (direction == 0) return Collections.emptyList();
+                fullMask |= direction;
+                if (Boolean.TRUE.equals(arrow.get("recommended"))) recommendedMask |= direction;
             }
-            Map<?, ?> selected = recommendedSupported == null
-                    ? firstSupported : recommendedSupported;
-            if (selected == null) return Collections.emptyList();
-            int direction = mapLaneDirection(selected);
+            int direction = DirectTbtFrame.Lane.instrumentCodeForMask(fullMask);
+            if (direction < 0) return Collections.emptyList();
+            int recommendation = DirectTbtFrame.Lane.instrumentCodeForMask(recommendedMask);
             mapped.add(new DirectTbtFrame.Lane(
-                    direction,
-                    Boolean.TRUE.equals(selected.get("recommended")),
+                    direction, recommendation < 0 ? DirectTbtFrame.Lane.NO_RECOMMENDATION : recommendation,
                     raw.toString()));
         }
         return mapped;
@@ -1654,16 +1775,16 @@ final class GMapsDirectChannel {
                 && left.getSourceMode().equals(right.getSourceMode());
     }
 
-    private static int mapLaneDirection(Map<?, ?> arrow) {
+    private static int mapLaneMask(Map<?, ?> arrow) {
         int shape = intValue(arrow.get("shapeEnum"), -1);
-        if (shape == 1 || shape == 2) return 9;
+        if (shape == 1 || shape == 2) return 1;
         if (shape < 3 || shape > 10) return 0;
         int side = intValue(arrow.get("sideEnum"), -1);
-        if (side == 1) return 2;
-        if (side == 2) return 3;
+        if (side == 1) return shape >= 9 ? 8 : 2;
+        if (side == 2) return shape >= 9 ? 16 : 4;
         String sideText = safe(stringValue(arrow.get("side"))).toUpperCase(Locale.US);
-        if (sideText.contains("LEFT")) return 2;
-        if (sideText.contains("RIGHT")) return 3;
+        if (sideText.contains("LEFT")) return shape >= 9 ? 8 : 2;
+        if (sideText.contains("RIGHT")) return shape >= 9 ? 16 : 4;
         return 0;
     }
 

@@ -1839,6 +1839,8 @@ final class NavigatorPatchPipeline {
                 int payloadCountBefore = result.geometryPayloadCount;
                 result.geometryTargetCount += lifecycle.geometryTargetCount;
                 result.geometryHookCount += lifecycle.geometryHookCount;
+                result.retiredNoaHookCount += lifecycle.retiredNoaHookCount;
+                result.retiredNoaPayloadClassCount += lifecycle.retiredNoaPayloadClassCount;
                 result.geometryPayloadCount += lifecycle.geometryPayloadCount;
                 result.geometryPayloadClassCount += lifecycle.geometryPayloadClassCount;
                 result.routeExportClassCount += lifecycle.routeExportClassCount;
@@ -1855,6 +1857,7 @@ final class NavigatorPatchPipeline {
                     result.geometryPayloadDexEntries.add(entry.getName());
                 }
                 result.geometryInvalid |= lifecycle.geometryInvalid;
+                result.geometryCameraPreconversionHooks += lifecycle.geometryCameraPreconversionHooks;
                 result.applicationTargetCount += lifecycle.applicationTargetCount;
                 result.applicationHookCount += lifecycle.applicationHookCount;
                 result.legacyApplicationHookCount += lifecycle.legacyApplicationHookCount;
@@ -1874,6 +1877,7 @@ final class NavigatorPatchPipeline {
                         || lifecycle.speedTargetCount > 0
                         || lifecycle.clusterEtaTargetCount > 0
                         || lifecycle.geometryTargetCount > 0
+                        || lifecycle.retiredNoaHookCount > 0
                         || lifecycle.geometryPayloadClassCount > 0) {
                     result.lifecycleDexEntries.add(entry.getName());
                 }
@@ -2148,12 +2152,15 @@ final class NavigatorPatchPipeline {
     }
 
     private static final class WazeApkInspection {
+        int retiredNoaHookCount;
+        int retiredNoaPayloadClassCount;
         boolean requiresGeometry;
         int geometryTargetCount;
         int geometryHookCount;
         int geometryPayloadCount;
         int geometryPayloadClassCount;
         int geometryPayloadRevision = -1;
+        int geometryCameraPreconversionHooks;
         int routeExportClassCount;
         int routeDataClassCount;
         int geometryRecoveryClassCount;
@@ -2288,14 +2295,17 @@ final class NavigatorPatchPipeline {
 
         boolean geometryStock() {
             return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
+                    && retiredNoaHookCount == 0 && retiredNoaPayloadClassCount == 0
                     && geometryHookCount == 0 && geometryPayloadCount == 0
                     && geometryPayloadClassCount == 0;
         }
 
         boolean geometryPatched() {
             return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
+                    && retiredNoaHookCount == 0 && retiredNoaPayloadClassCount == 0
                     && geometryHookCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT && geometryPayloadCount == 1
                     && geometryPayloadRevision == WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION
+                    && geometryCameraPreconversionHooks == 3
                     && routeExportClassCount == 1 && routeDataClassCount == 1
                     && geometryRecoveryClassCount == 1 && geometryPayloadClassCount >= 4
                     && geometryPayloadDexEntries.size() == 1;
@@ -2303,7 +2313,9 @@ final class NavigatorPatchPipeline {
 
         boolean geometryUpgradeEligible() {
             return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
-                    && (geometryHookCount == 8 || geometryHookCount == 12) && geometryPayloadCount == 1
+                    && (retiredNoaHookCount == 0 || retiredNoaHookCount == 4)
+                    && (geometryHookCount == 8 || geometryHookCount == 12
+                            || geometryHookCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT) && geometryPayloadCount == 1
                     && geometryPayloadRevision >= 0
                     && geometryPayloadRevision < WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION
                     && routeExportClassCount == 1 && routeDataClassCount == 1

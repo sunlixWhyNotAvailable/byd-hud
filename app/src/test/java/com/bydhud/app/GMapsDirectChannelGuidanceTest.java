@@ -58,8 +58,12 @@ public final class GMapsDirectChannelGuidanceTest {
 
         List<DirectTbtFrame.Lane> mapped = GMapsDirectChannel.mapLanes(valid, true);
         assertEquals(2, mapped.size());
-        assertEquals(2, mapped.get(0).getDirection());
+        assertEquals(1, mapped.get(0).getAmapCode());
         assertEquals(3, mapped.get(1).getDirection());
+        Map<String, Object> compound = lane(Arrays.asList(arrow(1, 0, true), arrow(5, 2, false)));
+        DirectTbtFrame.Lane combined = GMapsDirectChannel.mapLanes(Collections.singletonList(compound), true).get(0);
+        assertEquals(4, combined.getAmapCode());
+        assertEquals(0, combined.getAmapRecommendationCode());
         assertTrue(GMapsDirectChannel.mapLanes(valid, false).isEmpty());
         assertTrue(GMapsDirectChannel.mapLanes(Arrays.asList(
                 lane(Collections.emptyList()), right), true).isEmpty());

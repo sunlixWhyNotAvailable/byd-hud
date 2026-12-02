@@ -32,11 +32,12 @@ public final class WazeApkPatchCheck {
                                 "replacement omitted current Waze payload or displaced stable bridge");
                         upgradedPayloads++;
                     }
-                    if (before.geometryTargetCount == 0) continue;
+                    if (before.geometryTargetCount == 0 && before.retiredNoaHookCount == 0) continue;
                     Path rewritten = output.resolve(entry.getName());
                     WazePatchEngine.patchLifecycle(dex, rewritten.toFile(), args[1], false, true);
                     var after = WazePatchEngine.inspectLifecycle(Files.readAllBytes(rewritten), args[1]);
                     require(after.geometryHookCount == before.geometryTargetCount, "export hooks incomplete");
+                    require(after.retiredNoaHookCount == 0, "retired NOA calls remain after public repatch");
                     require(after.applicationHookCount == before.applicationHookCount
                             && after.routeHookCount == before.routeHookCount
                             && after.speedHookCount == before.speedHookCount

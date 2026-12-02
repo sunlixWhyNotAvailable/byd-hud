@@ -8,7 +8,7 @@ import java.util.List;
 
 /** Fixed IPC and diagnostic contract shared by the app and its shell helper. */
 final class InstrumentProxyContract {
-    static final int PROTOCOL_VERSION = 14;
+    static final int PROTOCOL_VERSION = 15;
     static final int CAP_SYSTEM_CONTEXT = 1;
     static final int CAP_DIRECT_FID = 1 << 1;
     static final int CAP_INSTRUMENT_SDK = 1 << 2;
@@ -16,6 +16,7 @@ final class InstrumentProxyContract {
     static final int CAP_TRAFFIC_LIGHT = 1 << 4;
     static final int CAP_NATIVE_SPEED = 1 << 5;
     static final int CAP_SHELL_RUNTIME = 1 << 6;
+    static final int CAP_CRUISE_LIGHT = 1 << 7;
 
     static boolean hasUsableCapability(Bundle result) {
         return hasUsableCapability(capabilities(result));

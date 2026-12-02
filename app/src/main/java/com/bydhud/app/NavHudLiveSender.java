@@ -3,6 +3,7 @@ package com.bydhud.app;
 //converts parser snapshots into HUD commands so live route evidence reaches the cluster consistently.
 
 import android.content.Context;
+import android.app.ActivityManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Handler;
@@ -54,6 +55,27 @@ final class NavHudLiveSender {
             instance = new NavHudLiveSender(context.getApplicationContext());
         }
         return instance;
+    }
+
+    static void onWazeCamera(Context context, CruiseTrafficLight.Event event) {
+        NavHudLiveSender current = instance;
+        if (current == null && HudPrefs.cruiseLightUiSettings(context).mode != ManeuverTrafficLight.OFF
+                && UserRuntimeSession.PROCESS.allowsRuntime(
+                        HudPrefs.isBootEnabled(context), HudPrefs.isUserShutdownActive(context))) {
+            current = get(context);
+        }
+        if (current == null) return;
+        NavHudLiveSender target = current;
+        target.handler.post(() -> {
+            if (!target.isRuntimeEnabled()) return;
+            if (!target.cruiseLights.accept(event)) {
+                target.lightDiagnostic("cruise_rejected:stale_or_capacity");
+                return;
+            }
+            if (!target.maneuverLightTickPending || "end".equals(event.kind)) {
+                target.refreshManeuverLight();
+            }
+        });
     }
 
     static boolean usesWazeSurfaceTransfer(Context context) {
@@ -1534,7 +1556,13 @@ final class NavHudLiveSender {
     private final Runnable maneuverLightClearRetry = this::clearOwnedManeuverLight;
     private boolean maneuverLightTickPending;
     private long maneuverLightLastSendMs = -1L;
-    private String maneuverLightLastError = "";
+    private final CruiseTrafficLight cruiseLights = new CruiseTrafficLight();
+    private int liveLightMode;
+    private String liveLightDiagnostic = "";
+    private String liveLightMetricState = "";
+    private String liveLightCompletionState = "";
+    private boolean cruiseSourceObserved;
+    private String cruiseSourceVisibilityError = "";
     private final Runnable maneuverLightTick = this::refreshManeuverLight;
     private volatile HudCheckState hudCheckState = IDLE_HUD_CHECK;
     private volatile String hudCheckStartError = "";
@@ -1928,6 +1956,8 @@ final class NavHudLiveSender {
             if (maneuverLightNeedsClear) {
                 maneuverLightClearAttempts = 0;
                 clearOwnedManeuverLight();
+            } else if (maneuverLightReading != null || cruiseLights.hasActive()) {
+                refreshManeuverLight();
             }
         }));
         this.wazeDirectChannel = new WazeDirectChannel(context,
@@ -5212,7 +5242,9 @@ final class NavHudLiveSender {
     }
 
     private void onOutputPreferenceChangedOnMain(String key, int speedLimitMode) {
-        if (HudPrefs.KEY_MANEUVER_TRAFFIC_LIGHT.equals(key)) {
+        if (HudPrefs.KEY_MANEUVER_TRAFFIC_LIGHT.equals(key)
+                || HudPrefs.KEY_CRUISE_TRAFFIC_LIGHT_UI.equals(key)) {
+            lightDiagnostic("preference_changed:" + key);
             refreshManeuverLight();
             return;
         }
@@ -5410,7 +5442,10 @@ final class NavHudLiveSender {
 
     private void acceptManeuverLightReading(String owner, long session, long sequence,
             boolean fromSurface, ManeuverTrafficLight.Reading reading) {
-        if (!isManeuverLightSourceCurrent(owner, session, fromSurface)) return;
+        if (!isManeuverLightSourceCurrent(owner, session, fromSurface)) {
+            lightDiagnostic("navigation_rejected:source_or_generation");
+            return;
+        }
         boolean sameSource = owner.equals(maneuverLightOwner)
                 && session == maneuverLightSession && fromSurface == maneuverLightFromSurface;
         if (sameSource && sequence <= maneuverLightSequence) return;
@@ -5438,45 +5473,99 @@ final class NavHudLiveSender {
     private void refreshManeuverLight() {
         handler.removeCallbacks(maneuverLightTick);
         maneuverLightTickPending = false;
-        if (maneuverLightReading == null || !isManeuverLightSourceCurrent(
-                maneuverLightOwner, maneuverLightSession, maneuverLightFromSurface)) {
+        boolean navigation = maneuverLightReading != null && isManeuverLightSourceCurrent(
+                maneuverLightOwner, maneuverLightSession, maneuverLightFromSurface);
+        if (!navigation) {
             maneuverLightReading = null;
+        }
+        boolean routeActive = hasLightNavigation();
+        boolean cruise = !routeActive && !navigation && cruiseLights.hasActive();
+        ManeuverTrafficLight.Settings settings = cruise ? HudPrefs.cruiseLightUiSettings(context)
+                : HudPrefs.maneuverLightSettings(context);
+        if (!isRuntimeEnabled() || (!navigation && !cruise)
+                || settings.mode == ManeuverTrafficLight.OFF || ShanghaiOutputGate.isSuspended()
+                || manualTbtActive || mapLiveState.running || !tbtPublisher.permitsLiveManeuverLight()) {
+            lightDiagnostic(!isRuntimeEnabled() ? "blocked:runtime_off"
+                    : (!navigation && !cruise) ? "blocked:no_active_reading"
+                    : settings.mode == ManeuverTrafficLight.OFF ? "blocked:mode_off"
+                    : "blocked:test_or_suspension");
             surrenderManeuverLight();
             return;
         }
-        ManeuverTrafficLight.Settings settings = HudPrefs.maneuverLightSettings(context);
-        if (settings.mode == ManeuverTrafficLight.OFF || ShanghaiOutputGate.isSuspended()
-                || manualTbtActive || mapLiveState.running || !tbtPublisher.permitsLiveManeuverLight()) {
+        if (cruise && !cruiseSourceAvailable()) {
+            cruiseLights.discardThrough(SystemClock.elapsedRealtime());
+            lightDiagnostic("blocked:camera_process_lost");
             surrenderManeuverLight();
             return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long value = navigation ? maneuverLightReading.value(settings.mode, now) : -1;
+        CruiseTrafficLight.Frame frame = cruise ? cruiseLights.frame(settings, now) : null;
+        if ((navigation && !ManeuverTrafficLight.displayable(value))
+                || (cruise && frame.ids.isEmpty())) {
+            lightDiagnostic("hidden:metric_unavailable_or_out_of_range unit=" + settings.mode
+                    + (navigation ? " value=" + value : " cruise"));
+            surrenderManeuverLight();
+            return;
+        }
+        int nextMode = cruise ? 2 : 1;
+        if (maneuverLightMayBeOwned && liveLightMode != nextMode) {
+            surrenderManeuverLight();
         }
         if (maneuverLightNeedsClear) {
             clearOwnedManeuverLight();
             return;
         }
-        long now = SystemClock.elapsedRealtime();
+        InstrumentProxyManager proxy = InstrumentProxyManager.get(context);
+        if (!proxy.liveLightAvailable(cruise)) {
+            lightDiagnostic("blocked:helper_capability mode=" + nextMode);
+            return; // A ready callback or the next source observation retries without a new binding.
+        }
         long delay = maneuverLightLastSendMs < 0L ? 0L
                 : Math.max(0L, 1_000L - (now - maneuverLightLastSendMs));
         if (delay == 0L) {
-            long value = maneuverLightReading.value(settings.mode, now);
-            int digits = ManeuverTrafficLight.digits(value);
+            int digits = navigation ? ManeuverTrafficLight.digits(value) : 0;
             int color = ManeuverTrafficLight.nativeColor(settings.color(value, settings.mode));
-            int direction = maneuverLightReading.direction;
-            boolean accepted = InstrumentProxyManager.get(context).sendLiveManeuverLight(
-                    color, direction, digits, result -> handler.post(() -> {
-                        if (result == null || result.intentionallySkipped) return;
-                        if (!result.error.isEmpty() && !result.error.equals(maneuverLightLastError)) {
-                            maneuverLightLastError = result.error;
-                            log("maneuver traffic light " + result.error);
-                        } else if (result.error.isEmpty()) {
-                            maneuverLightLastError = "";
-                        }
-                    }));
+            int direction = navigation ? maneuverLightReading.direction : 0;
+            String metricState = cruise ? "cruise unit=" + settings.mode + " ids=" + frame.ids
+                    + " values=" + Arrays.toString(frame.values)
+                    : "navigation unit=" + settings.mode + " known=" + (value >= 0)
+                            + " value=" + value + " direction=" + direction;
+            if (!metricState.equals(liveLightMetricState)) {
+                liveLightMetricState = metricState;
+                log("traffic_light metrics " + metricState + (navigation
+                        ? " distanceAgeMs=" + (maneuverLightReading.distanceAtMs < 0 ? -1
+                                : now - maneuverLightReading.distanceAtMs)
+                                + " timeAgeMs=" + (maneuverLightReading.timeAtMs < 0 ? -1
+                                        : now - maneuverLightReading.timeAtMs) : ""));
+            }
+            InstrumentProxyManager.ResultCallback completion = result -> handler.post(() -> {
+                StringBuilder outcome = new StringBuilder("mode=").append(nextMode);
+                if (result == null) outcome.append(" result=null");
+                else {
+                    outcome.append(" available=").append(result.available)
+                            .append(" skipped=").append(result.intentionallySkipped)
+                            .append(" reason=").append(result.skipReason).append(" error=").append(result.error);
+                    for (InstrumentProxyContract.Operation operation : result.operations) {
+                        outcome.append(" ").append(operation.name).append("=").append(operation.result)
+                                .append(" error=").append(operation.error);
+                    }
+                }
+                String state = outcome.toString();
+                if (!state.equals(liveLightCompletionState) || HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+                    liveLightCompletionState = state;
+                    log("traffic_light completion " + state);
+                }
+            });
+            boolean accepted = cruise ? proxy.sendLiveCruiseLights(frame.values, completion)
+                    : proxy.sendLiveManeuverLight(color, direction, digits, completion);
             if (accepted) {
                 maneuverLightMayBeOwned = true;
                 maneuverLightLastSendMs = now;
+                liveLightMode = nextMode;
             }
-            if (accepted && HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+            lightDiagnostic((accepted ? "queued" : "queue_rejected") + " mode=" + nextMode);
+            if (accepted && navigation && HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
                 log("maneuver traffic light owner=" + maneuverLightOwner
                         + " sequence=" + maneuverLightSequence + " unit=" + settings.mode
                         + " value=" + value + " digits=" + digits + " direction=" + direction
@@ -5486,6 +5575,44 @@ final class NavHudLiveSender {
             delay = 1_000L;
         }
         maneuverLightTickPending = handler.postDelayed(maneuverLightTick, delay);
+    }
+
+    private boolean hasLightNavigation() {
+        return tbtPublisher.isRouteActive() || wazeDirectNavigating
+                || WazeRouteLifecycleStore.snapshot(context).active;
+    }
+
+    private void lightDiagnostic(String state) {
+        if (state.equals(liveLightDiagnostic)) return;
+        liveLightDiagnostic = state;
+        log("traffic_light state=" + state);
+    }
+
+    private boolean cruiseSourceAvailable() {
+        try {
+            ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<ActivityManager.RunningAppProcessInfo> processes = manager == null
+                    ? null : manager.getRunningAppProcesses();
+            cruiseSourceVisibilityError = "";
+            if (processes == null) return true;
+            boolean seesOtherUid = false;
+            for (ActivityManager.RunningAppProcessInfo process : processes) {
+                if (process.pkgList != null && Arrays.asList(process.pkgList).contains(WAZE_PACKAGE)) {
+                    cruiseSourceObserved = true;
+                    return true;
+                }
+                seesOtherUid |= process.uid != android.os.Process.myUid();
+            }
+            // A UID-filtered or unavailable process list is not proof that Waze has stopped.
+            return !cruiseSourceObserved || !seesOtherUid;
+        } catch (RuntimeException error) {
+            String detail = FailureDiagnostics.format(error, "traffic-light", "camera-process");
+            if (!detail.equals(cruiseSourceVisibilityError)) {
+                cruiseSourceVisibilityError = detail;
+                log("traffic_light source_visibility_unknown " + detail);
+            }
+            return true;
+        }
     }
 
     private void surrenderManeuverLight() {
@@ -5515,7 +5642,7 @@ final class NavHudLiveSender {
                 maneuverLightNeedsClear = false;
                 maneuverLightClearAttempts = 0;
                 handler.removeCallbacks(maneuverLightClearRetry);
-                if (maneuverLightReading != null) refreshManeuverLight();
+                if (maneuverLightReading != null || cruiseLights.hasActive()) refreshManeuverLight();
                 return;
             }
             if ("retired_live_light_generation".equals(result.skipReason)) {
@@ -5523,7 +5650,7 @@ final class NavHudLiveSender {
                 // A replacement helper does not own the old field. Only a current reading may reclaim it.
                 maneuverLightNeedsClear = false;
                 maneuverLightClearAttempts = 0;
-                if (maneuverLightReading != null) refreshManeuverLight();
+                if (maneuverLightReading != null || cruiseLights.hasActive()) refreshManeuverLight();
                 return;
             }
             log("maneuver traffic light clear attempt=" + maneuverLightClearAttempts

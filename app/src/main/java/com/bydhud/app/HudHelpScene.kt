@@ -6,6 +6,8 @@ internal enum class HudHelpSpeed { None, Native, Maneuver, Lanes, CompositeManeu
 internal enum class HudHelpWarning { None, Maneuver, Separate }
 internal enum class HudHelpMap { None, DenzaOff, DenzaOn, Sl07 }
 
+internal data class HudHelpCruiseSignal(val value: Int, val argb: Long)
+
 internal data class HudHelpScene(
     val maneuver: Boolean = true,
     val nativeManeuver: Boolean = true,
@@ -22,7 +24,8 @@ internal data class HudHelpScene(
     val warning: HudHelpWarning = HudHelpWarning.None,
     val map: HudHelpMap = HudHelpMap.None,
     val maneuverLightDigits: Int? = null,
-    val maneuverLightColor: Long = 0xFFFF524F
+    val maneuverLightColor: Long = 0xFFFF524F,
+    val cruiseLightSignals: List<HudHelpCruiseSignal> = emptyList()
 )
 
 internal enum class HudHelpEtaMetric { Arrival, Duration, Distance }

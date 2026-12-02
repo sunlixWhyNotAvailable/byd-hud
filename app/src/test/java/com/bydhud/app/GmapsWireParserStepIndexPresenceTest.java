@@ -10,6 +10,39 @@ import org.junit.Test;
 
 /** Verifies field-3 presence on real nested route-state protobuf input. */
 public final class GmapsWireParserStepIndexPresenceTest {
+    @Test public void realtimeLanePacketsRespectRouteRevisionClearAndCompoundRecommendations() throws Exception {
+        byte[] left = field(1, field(1, new byte[]{8, 5, 16, 1, 24, 1}));
+        byte[] straightRight = field(1, join(field(1, new byte[]{8, 1, 24, 1}),
+                field(1, new byte[]{8, 5, 16, 2})));
+        byte[] step = join(new byte[]{48, 1}, field(7, left));
+        byte[] route = join(new byte[]{8, 7}, field(2, join(field(2, step), new byte[]{24, 0})));
+        byte[] live = join(new byte[]{8, 7}, field(2, straightRight));
+        Map<String, Object> full = GmapsWireParser.summarize(packet(join(field(3, route), field(4, live))));
+        GMapsLaneState state = new GMapsLaneState();
+        java.util.List<DirectTbtFrame.Lane> lanes = GMapsDirectChannel.mapLanes(state.route(full), true);
+        assertEquals(4, lanes.get(0).getAmapCode());
+        assertEquals(0, lanes.get(0).getAmapRecommendationCode());
+        Map<String, Object> foreign = GmapsWireParser.summarize(packet(field(4, new byte[]{8, 8})));
+        assertEquals("navigation_realtime", foreign.get("shape"));
+        assertEquals(null, state.realtime(foreign));
+        Map<String, Object> clear = GmapsWireParser.summarize(packet(field(4, new byte[]{8, 7})));
+        assertTrue(GMapsDirectChannel.mapLanes(state.realtime(clear), true).isEmpty());
+        state.reset();
+        assertEquals(null, state.realtime(full));
+        Map<String, Object> oldProducer = GmapsWireParser.summarize(packet(field(3, route)));
+        assertEquals(1, GMapsDirectChannel.mapLanes(state.route(oldProducer), true).get(0).getAmapCode());
+    }
+
+    private static byte[] packet(byte[] envelope) { return field(3, field(2, envelope)); }
+    private static byte[] field(int number, byte[] value) {
+        if (value.length > 127) throw new IllegalArgumentException("small input only");
+        return join(new byte[]{(byte) (number * 8 + 2), (byte) value.length}, value);
+    }
+    private static byte[] join(byte[] first, byte[] second) {
+        byte[] value = java.util.Arrays.copyOf(first, first.length + second.length);
+        System.arraycopy(second, 0, value, first.length, second.length);
+        return value;
+    }
     private static final byte[] ROUNDABOUT_ENTRY_EXPLICIT_ZERO_INDEX = {
             0x1a, 0x1b, 0x12, 0x19, 0x1a, 0x17,
             0x08, 0x07,

@@ -171,6 +171,7 @@ final class InstrumentProxyManager {
     private CapabilityMode capabilityMode = CapabilityMode.NONE;
     private boolean directFidCapable;
     private boolean trafficLightCapable;
+    private boolean cruiseLightCapable;
     private boolean nativeSpeedCapable;
     private boolean navigationOutputReady;
     private boolean clusterDebugOutputReady;
@@ -344,6 +345,7 @@ final class InstrumentProxyManager {
                     .put("clusterDebugOutputReady", current.clusterDebugOutputReady)
                     .put("directFidCapable", current.directFidCapable)
                     .put("trafficLightCapable", current.trafficLightCapable)
+                    .put("cruiseLightCapable", current.cruiseLightCapable)
                     .put("nativeSpeedCapable", current.nativeSpeedCapable)
                     .put("lastResult", new JSONObject().put("status", "unsupported")
                             .put("reason", "not_recorded"))
@@ -908,10 +910,25 @@ final class InstrumentProxyManager {
         return true;
     }
 
+    boolean sendLiveCruiseLights(int[] values, ResultCallback callback) {
+        if (!CruiseTrafficLight.validValues(values)) {
+            deliver(callback, Result.unavailable("invalid cruise traffic-light frame"));
+            return false;
+        }
+        final long expectedGeneration;
+        synchronized (lock) {
+            if (!cruiseLightCapabilityAvailable()) return false;
+            expectedGeneration = generation;
+        }
+        enqueueTrafficLight(new PendingTrafficLight(0, values.clone(), expectedGeneration,
+                "live-cruise", callback));
+        return true;
+    }
+
     void clearLiveManeuverLight(ResultCallback callback) {
         final boolean ready;
         synchronized (lock) {
-            ready = trafficLightCapabilityAvailable();
+            ready = trafficLightCapabilityAvailable() || cruiseLightCapabilityAvailable();
         }
         final ExecutorService executor;
         final long epoch;
@@ -964,7 +981,22 @@ final class InstrumentProxyManager {
                         true, "retired_live_light_generation");
             }
         }
-        Bundle cleared = current.sendLiveManeuverLight(currentGeneration, 0, 0, 0);
+        Bundle navigation = current.sendLiveManeuverLight(currentGeneration, 0, 0, 0);
+        Bundle cruise = current.sendLiveCruiseLights(currentGeneration, CruiseTrafficLight.clearValues());
+        if (navigation == null || cruise == null) {
+            return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                    "live traffic-light cleanup returned no result");
+        }
+        List<InstrumentProxyContract.Operation> operations = new ArrayList<>(InstrumentProxyContract.operations(navigation));
+        operations.addAll(InstrumentProxyContract.operations(cruise));
+        String error = InstrumentProxyContract.error(navigation);
+        String cruiseError = InstrumentProxyContract.error(cruise);
+        if (!cruiseError.isEmpty()) error += (error.isEmpty() ? "" : "; cruise: ") + cruiseError;
+        boolean skipped = InstrumentProxyContract.intentionallySkipped(navigation)
+                || InstrumentProxyContract.intentionallySkipped(cruise);
+        Bundle cleared = InstrumentProxyContract.operationResult(operations, error, skipped,
+                skipped ? InstrumentProxyContract.skipReason(navigation) + " "
+                        + InstrumentProxyContract.skipReason(cruise) : "");
         if (cleared != null && InstrumentProxyContract.error(cleared).isEmpty()
                 && !InstrumentProxyContract.intentionallySkipped(cleared)) {
             synchronized (lock) {
@@ -984,7 +1016,8 @@ final class InstrumentProxyManager {
     }
 
     private void enqueueTrafficLight(PendingTrafficLight next) {
-        if (!trafficLightCapabilityAvailable()) {
+        if (!(next.live != null && next.live.length == 9
+                ? cruiseLightCapabilityAvailable() : trafficLightCapabilityAvailable())) {
             deliver(next.callback, Result.unavailable("traffic-light capability unavailable"));
             return;
         }
@@ -1021,9 +1054,18 @@ final class InstrumentProxyManager {
 
     private boolean trafficLightCapabilityAvailable() {
         synchronized (lock) {
-            return state == State.READY && proxy != null && navigationOutputReady
-                    && trafficLightCapable;
+            return state == State.READY && proxy != null && trafficLightCapable;
         }
+    }
+
+    private boolean cruiseLightCapabilityAvailable() {
+        synchronized (lock) {
+            return state == State.READY && proxy != null && cruiseLightCapable;
+        }
+    }
+
+    boolean liveLightAvailable(boolean cruise) {
+        return cruise ? cruiseLightCapabilityAvailable() : trafficLightCapabilityAvailable();
     }
 
     private void sendTrafficLightClear(String reason, ResultCallback callback) {
@@ -1131,8 +1173,10 @@ final class InstrumentProxyManager {
             previousOwnership = liveLightWriteGeneration;
             liveLightWriteGeneration = currentGeneration;
         }
-        Bundle result = current.sendLiveManeuverLight(currentGeneration,
-                request.live[0], request.live[1], request.live[2]);
+        Bundle result = request.live.length == 9
+                ? current.sendLiveCruiseLights(currentGeneration, request.live)
+                : current.sendLiveManeuverLight(currentGeneration,
+                        request.live[0], request.live[1], request.live[2]);
         if (result != null && InstrumentProxyContract.operations(result).isEmpty()) {
             // A rejection before Bodywork does not replace an earlier, possibly dirty generation.
             synchronized (lock) {
@@ -1535,6 +1579,14 @@ final class InstrumentProxyManager {
             currentGeneration = generation;
             if (isClusterDebugOperation(operation)) {
                 outputReady = clusterDebugOutputReady;
+            } else if (isLiveTrafficLightOperation(operation)) {
+                outputReady = state == State.READY && clusterDebugOutputReady
+                        && ("traffic_light_clear:live-maneuver".equals(operation)
+                            ? trafficLightCapable || cruiseLightCapable
+                            : "traffic_light:live-cruise".equals(operation)
+                                ? cruiseLightCapable : trafficLightCapable);
+            } else if (isTrafficLightOperation(operation)) {
+                outputReady = navigationOutputReady && directFidCapable && trafficLightCapable;
             } else {
                 outputReady = navigationOutputReady || operation.startsWith("native_speed:")
                         || (("vehicle_power".equals(operation) || "naviauto_layout".equals(operation))
@@ -1544,6 +1596,8 @@ final class InstrumentProxyManager {
         if (!outputReady) {
             deliver(callback, Result.unavailable(isClusterDebugOperation(operation)
                     ? "ClusterDebug shell output unavailable"
+                    : isTrafficLightOperation(operation)
+                    ? "traffic-light output capability unavailable"
                     : "navigation output capability unavailable"));
             return;
         }
@@ -1576,7 +1630,9 @@ final class InstrumentProxyManager {
                     : "vehicle_power".equals(operation)
                     ? "vehicle_power IPC: " + Log.getStackTraceString(error)
                     : isClusterDebugOperation(operation)
-                            ? describeClusterDebugFailure(operation, error) : describe(error));
+                            ? describeClusterDebugFailure(operation, error)
+                    : isTrafficLightOperation(operation)
+                            ? FailureDiagnostics.format(error, "traffic-light", operation) : describe(error));
             handleCallFailure(currentGeneration, currentBinder, error);
         }
         boolean currentResult;
@@ -2081,6 +2137,8 @@ final class InstrumentProxyManager {
             navigationOutputReady = false;
             clusterDebugOutputReady = false;
             trafficLightCapable = connectedTrafficLight;
+            cruiseLightCapable = InstrumentProxyContract.hasCapability(result,
+                    InstrumentProxyContract.CAP_CRUISE_LIGHT);
             nativeSpeedCapable = InstrumentProxyContract.hasCapability(result,
                     InstrumentProxyContract.CAP_NATIVE_SPEED);
             directFidCapable = InstrumentProxyContract.hasCapability(result,
@@ -2669,6 +2727,7 @@ final class InstrumentProxyManager {
         navigationOutputReady = false;
         clusterDebugOutputReady = false;
         trafficLightCapable = false;
+        cruiseLightCapable = false;
         directFidCapable = false;
         nativeSpeedCapable = false;
     }
@@ -2787,6 +2846,17 @@ final class InstrumentProxyManager {
     private static boolean isClusterDebugOperation(String operation) {
         return operation != null && (operation.startsWith("clusterdebug_")
                 || "terminal_clusterdebug_guidance_clear".equals(operation));
+    }
+
+    private static boolean isTrafficLightOperation(String operation) {
+        return operation != null && (operation.startsWith("traffic_light:")
+                || operation.startsWith("traffic_light_clear:"));
+    }
+
+    private static boolean isLiveTrafficLightOperation(String operation) {
+        return "traffic_light:live-maneuver".equals(operation)
+                || "traffic_light:live-cruise".equals(operation)
+                || "traffic_light_clear:live-maneuver".equals(operation);
     }
 
     private static String describeClusterDebugFailure(String operation, Throwable error) {

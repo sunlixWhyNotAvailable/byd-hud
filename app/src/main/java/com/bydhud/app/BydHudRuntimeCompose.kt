@@ -2660,6 +2660,8 @@ private fun OptionsTab(
         )
     }
 
+    val maneuverLight = rememberManeuverTrafficLightUi()
+    val cruiseLight = rememberManeuverTrafficLightUi(cruise = true)
     val sections = buildOptionsSections {
         optionsSection(OptionsSectionKey.RuntimePermissions, copy.permissionsRuntime, R.drawable.ic_options_build) {
             row("adb-permissions") {
@@ -3062,10 +3064,18 @@ private fun OptionsTab(
         }
         optionsSection(OptionsSectionKey.ManeuverTrafficLight,
             language.choose("Поле світлофору", "Traffic-light field", "Поле светофора"),
-            R.drawable.ic_options_schedule) {
-            row("maneuver-traffic-light-controls") {
-                ManeuverTrafficLightSettings(language, palette)
+            R.drawable.ic_options_traffic_light) {
+            maneuverLight.rowKeys().forEach { rowKey ->
+                row("maneuver-traffic-light-$rowKey") {
+                    maneuverLight.RowContent(rowKey, language, palette)
+                }
             }
+            cruiseLight.rowKeys().forEach { rowKey ->
+                row("cruise-traffic-light-$rowKey") {
+                    cruiseLight.RowContent(rowKey, language, palette)
+                }
+            }
+            row("maneuver-traffic-light-note") { TrafficLightValueNote(language, palette) }
         }
         optionsSection(OptionsSectionKey.SpeedLimit, language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
             row("speed-limit-mode") {
