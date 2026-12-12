@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 
 enum class StorageLogSharePhase {
     WAITING_FOR_WRITES, COPYING, ARCHIVING, OVERSIZED, WAITING_FOR_SHARE, READY,
-    UPLOADING, SENT, FAILED, DELIVERY_UNCONFIRMED, CANCELLING, CANCELLED,
+    UPLOADING, SENT, FAILED, DELIVERY_UNCONFIRMED, CANCELLING, CANCELLED, OUTCOME_UNKNOWN, ARCHIVE_READY,
     WAITING_FOR_DESTINATION, SAVING_DOCUMENT, SAVE_RESULT
 }
 
@@ -43,7 +43,9 @@ data class StorageLogShareSnapshot(
     val saveTotalBytes: Long = 0L,
     val saveStartedAtElapsedMs: Long = 0L,
     val saveSucceeded: Boolean? = null,
-    val saveCancelled: Boolean = false
+    val saveCancelled: Boolean = false,
+    val lastPhase: String = "",
+    val mailbox: LogMailboxSnapshot? = null
 )
 
 internal fun storageLogShareElapsedSeconds(
@@ -114,7 +116,7 @@ object StorageLogShareWorkflow {
     @Volatile private var activePreparation: StorageLogShareControl? = null
     private val restorationWorker = Executors.newSingleThreadExecutor { task -> Thread(task, "share-reattach") }
     private val activeUploads = mutableMapOf<String, StorageLogShareControl>()
-    private var generation = 0L
+    @Volatile private var generation = 0L
     private var eventContext: Context? = null
     private val reports = mutableMapOf<String, SentryLogReport>()
 
@@ -149,11 +151,13 @@ object StorageLogShareWorkflow {
     ): Boolean {
         val toDeveloper = destination == ArchiveExportDestination.DEVELOPER
         if (toDeveloper && report == null) return false
-        if (activePreparation != null || !MainActivity.claimShareOperation()) return false
         val app = context.applicationContext
         val submittedDays = days.toList()
         val restored = restoredId?.let { ShellRuntimeSession.prefs(app).getString("share_work_" + it, "") }
             ?.takeIf { it.isNotEmpty() }?.let { org.json.JSONObject(it) }
+        if (restoredId != null && (restored?.optString("id") != restoredId ||
+                !ShellWorkClient.sameExportBoot(app, restored, "log") || HudPrefs.isUserShutdownActive(app))) return false
+        if (activePreparation != null || !MainActivity.claimShareOperation()) return false
         val operationId = restoredId ?: if (toDeveloper) SentryLogUploader.newUploadId()
             else UUID.randomUUID().toString()
         val control = StorageLogShareControl(operationId)
@@ -164,6 +168,8 @@ object StorageLogShareWorkflow {
         if (report != null) reports[operationId] = report
         addSnapshot(StorageLogShareSnapshot(
             operationId = operationId,
+            // Restoring an older operation must never attach today's profile.
+            mailbox = if (restored == null) DeveloperMailbox.logExportSnapshot() else LogMailboxSnapshot.readFrom(restored),
             phase = restored?.optString("phase")?.let { StorageLogSharePhase.valueOf(it) } ?: StorageLogSharePhase.WAITING_FOR_WRITES,
             startedAtEpochMs = restored?.optLong("started") ?: System.currentTimeMillis(),
             startedAtElapsedMs = restored?.optLong("elapsed") ?: SystemClock.elapsedRealtime(),
@@ -180,13 +186,16 @@ object StorageLogShareWorkflow {
             } ?: destination,
             reportTitle = if (toDeveloper) report!!.title else "",
             collectionOutcome = restored?.optString("collectionOutcome").orEmpty(),
-            patchReportsIncomplete = restored?.optBoolean("patchReportsIncomplete", false) ?: false
+            patchReportsIncomplete = restored?.optBoolean("patchReportsIncomplete", false) ?: false,
+            dismissed = restored?.optBoolean("dismissed") ?: false
         ))
         log(operationId, "started destination=${destination.name.lowercase()} " +
             "days=${submittedDays.joinToString(",")}")
+        val submittedGeneration = generation
         return try {
             preparationWorker.execute {
                 control.worker = Thread.currentThread()
+                ShellWorkClient.beginExportObservation { generation != submittedGeneration }
                 prepare(app, submittedDays, toDeveloper, report, control)
             }
             true
@@ -204,10 +213,9 @@ object StorageLogShareWorkflow {
         report: SentryLogReport?,
         control: StorageLogShareControl
     ) {
-        var resumeAfterCancelRace = false
         var reconcilingRestoredCancellation = false
         try {
-            if (control.cancelled) return
+            if (activePreparation !== control) return
             LogShareZip.attachProgressListener { phase ->
                 transition(control, when (phase) {
                     LogShareZip.Phase.WAITING_FOR_WRITES -> StorageLogSharePhase.WAITING_FOR_WRITES
@@ -215,8 +223,9 @@ object StorageLogShareWorkflow {
                     LogShareZip.Phase.ARCHIVING -> StorageLogSharePhase.ARCHIVING
                 })
             }
-            val restored = find(control.operationId)
-            if (restored?.phase == StorageLogSharePhase.CANCELLING) {
+            val restored = find(control.operationId) ?: return
+            if (activePreparation !== control || HudPrefs.isUserShutdownActive(app)) return
+            if (restored.phase == StorageLogSharePhase.CANCELLING) {
                 if (ShellWorkClient.hasRequest(app, "log", control.operationId)) {
                     val job = ShellWorkClient.job(app, "log", control.operationId)
                     reconcilingRestoredCancellation = true
@@ -228,7 +237,10 @@ object StorageLogShareWorkflow {
                             control.cancelled = true
                             return
                         }
-                        "SUCCEEDED" -> Unit // Attach to the completed same-ID job below.
+                        "SUCCEEDED" -> {
+                            retainCompleted(control.operationId, job, result.getJSONObject("result"))
+                            return
+                        }
                         else -> throw shellTerminalFailure(result)
                     }
                 } else {
@@ -238,43 +250,41 @@ object StorageLogShareWorkflow {
                     return
                 }
             }
-            if (restored?.phase == StorageLogSharePhase.WAITING_FOR_SHARE && restored.currentFile.isNotEmpty()) {
+            if (restored.phase == StorageLogSharePhase.WAITING_FOR_SHARE && restored.currentFile.isNotEmpty()) {
                 val file = File(restored.currentFile)
                 if (!file.isFile) throw java.io.IOException("Retained archive is missing")
                 control.archive = file
-                MainActivity.queueStorageShare(file, submittedDays, control.operationId)
+                synchronized(this) {
+                    if (activePreparation === control && !HudPrefs.isUserShutdownActive(app))
+                        MainActivity.queueStorageShare(file, submittedDays, control.operationId)
+                }
                 return
             }
             val uploadWorkId = ShellWorkExports.uploadWorkId(control.operationId)
             if (toDeveloper && ShellWorkClient.hasRequest(app, "upload", uploadWorkId)) {
-                val job = ShellWorkClient.job(app, "upload", uploadWorkId)
-                val input = ShellWorkClient.expected(app, job).getJSONObject("input")
-                val result = ShellWorkExports.upload(app, File(input.getString("archive")),
-                    submittedDays, control.operationId, report!!)
-                finish(control.operationId, uploadPhase(result),
-                    result.detail, result.eventId)
+                update(control.operationId) { it.copy(phase = StorageLogSharePhase.UPLOADING) }
+                unknown(app, control.operationId, "Restoring upload status")
                 return
             }
-            var archive = LogShareZip.createIndependent(
-                app, submittedDays, if (toDeveloper) control.operationId else "", control.operationId)
+            if (activePreparation !== control) return
+            if (control.cancelled) throw InterruptedException("Log preparation cancelled")
+            val archive = LogShareZip.createIndependent(
+                app, submittedDays, if (toDeveloper) control.operationId else "", control.operationId, restored.mailbox)
             update(control.operationId) { it.copy(
                 collectionOutcome = archive.outcome.name,
                 patchReportsIncomplete = archive.patchReportsIncomplete
             ) }
             control.archive = archive.file
+            if (activePreparation !== control) return
             if (control.cancelled) {
                 val cancellation = confirmCancellation(app, control)
                 val status = cancellation.optString("state")
                 when (status) {
                     "CANCELLED" -> return
                     "SUCCEEDED" -> {
-                        // The worker completed before cancellation took effect. Reattach to
-                        // that same job and make its saved result available to the caller.
-                        control.cancelled = false
-                        Thread.interrupted()
-                        archive = LogShareZip.createIndependent(
-                            app, submittedDays, if (toDeveloper) control.operationId else "", control.operationId)
-                        control.archive = archive.file
+                        retainCompleted(control.operationId, ShellWorkClient.job(app, "log", control.operationId),
+                            cancellation.getJSONObject("result"))
+                        return
                     }
                     "FAILED", "INTERRUPTED" -> {
                         control.cancelled = false
@@ -286,11 +296,14 @@ object StorageLogShareWorkflow {
                     else -> throw java.io.IOException("Unexpected shell cancellation state: $status")
                 }
             } else if (Thread.currentThread().isInterrupted) {
-                if (archive.outcome == LogShareZip.CollectionOutcome.UNKNOWN) return
+                if (archive.outcome == LogShareZip.CollectionOutcome.UNKNOWN) {
+                    unknown(app, control.operationId, archive.detail)
+                    return
+                }
                 throw InterruptedException("log export worker interrupted")
             }
             if (archive.outcome == LogShareZip.CollectionOutcome.UNKNOWN) {
-                update(control.operationId) { it.copy(detail = archive.detail) }
+                unknown(app, control.operationId, archive.detail)
                 log(control.operationId, "shell export outcome unknown detail=${safe(archive.detail)}")
                 return
             }
@@ -298,67 +311,53 @@ object StorageLogShareWorkflow {
                 finish(control.operationId, StorageLogSharePhase.FAILED, archive.detail)
                 return
             }
-            val detail = "${archive.file.name} ${archive.detail}".trim()
-            if (restored?.destination == ArchiveExportDestination.SAVE_AS) {
-                if (!transitionAfterCompletedShellWork(control, app,
-                        StorageLogSharePhase.WAITING_FOR_DESTINATION, detail,
-                        archive.file.absolutePath, archive.file.length())) {
-                    if (!control.cancellationConfirmed) LogShareZip.deleteArtifact(archive.file)
-                    return
-                }
-                if (!MainActivity.queueArchiveDocumentSave(control.operationId, false, archive.file.name)) {
-                    saveAsFailed(control.operationId, "Unable to open destination picker")
-                }
-                return
+            val destinationPhase = when {
+                restored.destination == ArchiveExportDestination.SAVE_AS -> StorageLogSharePhase.WAITING_FOR_DESTINATION
+                !toDeveloper -> StorageLogSharePhase.WAITING_FOR_SHARE
+                archive.file.length() >= SENTRY_ZIP_LIMIT_BYTES -> StorageLogSharePhase.OVERSIZED
+                else -> StorageLogSharePhase.UPLOADING
             }
-            if (!toDeveloper) {
-                if (!transitionAfterCompletedShellWork(control, app,
-                        StorageLogSharePhase.WAITING_FOR_SHARE, detail,
-                        archive.file.absolutePath, archive.file.length())) {
-                    if (!control.cancellationConfirmed) LogShareZip.deleteArtifact(archive.file)
-                    return
+            synchronized(this) {
+                if (activePreparation !== control || HudPrefs.isUserShutdownActive(app)) return
+                val phase = if (control.cancelled) StorageLogSharePhase.ARCHIVE_READY else destinationPhase
+                update(control.operationId) { it.copy(phase = phase, currentFile = archive.file.absolutePath,
+                    archiveBytes = archive.file.length(), detail = "${archive.file.name} ${archive.detail}".trim()) }
+                log(control.operationId, "phase=$phase archive_bytes=${archive.file.length()}")
+                when (phase) {
+                    StorageLogSharePhase.WAITING_FOR_DESTINATION -> {
+                        if (!MainActivity.queueArchiveDocumentSave(control.operationId, false, archive.file.name))
+                            saveAsFailed(control.operationId, "Unable to open destination picker")
+                    }
+                    StorageLogSharePhase.WAITING_FOR_SHARE ->
+                        MainActivity.queueStorageShare(archive.file, submittedDays, control.operationId)
+                    else -> Unit
                 }
-                MainActivity.queueStorageShare(archive.file, submittedDays, control.operationId)
-                return
-            }
-            if (archive.file.length() >= SENTRY_ZIP_LIMIT_BYTES) {
-                transition(control, StorageLogSharePhase.OVERSIZED, detail,
-                    archive.file.absolutePath, archive.file.length())
-                return
-            }
-            if (!transitionAfterCompletedShellWork(control, app, StorageLogSharePhase.UPLOADING, detail,
-                    archive.file.absolutePath, archive.file.length())) {
-                if (!control.cancellationConfirmed) LogShareZip.deleteArtifact(archive.file)
-                return
+                if (phase != StorageLogSharePhase.UPLOADING) return
             }
             val uploadControl = StorageLogShareControl(control.operationId).apply {
                 this.archive = archive.file
             }
             val uploadGeneration = registerUploadIfPreparationOwned(control, uploadControl)
-            if (uploadGeneration == null) {
-                LogShareZip.deleteArtifact(archive.file)
-                return
-            }
+            if (uploadGeneration == null) return
             try {
                 uploadWorkers.execute {
                     uploadControl.worker = Thread.currentThread()
+                    ShellWorkClient.beginExportObservation { generation != uploadGeneration }
                     try {
-                        if (uploadControl.cancelled) {
-                            LogShareZip.deleteArtifact(archive.file)
-                            return@execute
-                        }
+                        if (uploadControl.cancelled || HudPrefs.isUserShutdownActive(app)) return@execute
                         val upload = ShellWorkExports.upload(
-                            app, archive.file, submittedDays, control.operationId, report!!)
+                            app, archive.file, submittedDays, control.operationId, report!!, restored.mailbox)
                         publishUploadResultIfOwned(
                             uploadControl, uploadGeneration, upload, app)
                     } catch (unknown: InstrumentProxyManager.ShellWorkOutcomeUnknownException) {
-                        update(control.operationId) { it.copy(detail = unknown.toString()) }
+                        unknown(app, control.operationId, diagnostic(unknown, "upload"))
                         AppEventLogger.event(app, "storage_log_upload_outcome_unknown " +
                             diagnostic(unknown, "upload"))
                     } catch (error: Exception) {
                         publishUploadResultIfOwned(uploadControl, uploadGeneration,
                             SentryLogUploader.Result(false, "", error.toString()), app)
                     } finally {
+                        ShellWorkClient.endExportObservation()
                         synchronized(this) {
                             if (activeUploads[uploadControl.operationId] === uploadControl) {
                                 activeUploads.remove(uploadControl.operationId)
@@ -383,14 +382,12 @@ object StorageLogShareWorkflow {
                 }
             }
         } catch (unknown: InstrumentProxyManager.ShellWorkOutcomeUnknownException) {
-            update(control.operationId) { it.copy(detail = unknown.toString()) }
+            unknown(app, control.operationId, diagnostic(unknown, "export"))
             AppEventLogger.event(app, "storage_log_share_outcome_unknown " + diagnostic(unknown, "export"))
         } catch (error: Exception) {
+            if (activePreparation !== control) return
             if (reconcilingRestoredCancellation) {
-                update(control.operationId) { it.copy(
-                    phase = StorageLogSharePhase.CANCELLING,
-                    detail = error.toString()
-                ) }
+                unknown(app, control.operationId, diagnostic(error, "restore-cancellation"))
                 AppEventLogger.event(app, "storage_log_share_cancel_pending " +
                     diagnostic(error, "restore-cancellation"))
             } else if (!control.cancelled) {
@@ -403,12 +400,8 @@ object StorageLogShareWorkflow {
                     when (cancellation.optString("state")) {
                         "CANCELLED" -> Unit
                         "SUCCEEDED" -> {
-                            control.cancelled = false
-                            resumeAfterCancelRace = true
-                            update(control.operationId) { it.copy(
-                                phase = StorageLogSharePhase.CANCELLING,
-                                detail = "Shell work completed before cancellation was confirmed"
-                            ) }
+                            retainCompleted(control.operationId, ShellWorkClient.job(app, "log", control.operationId),
+                                cancellation.getJSONObject("result"))
                         }
                         "FAILED", "INTERRUPTED" -> {
                             control.cancelled = false
@@ -419,19 +412,20 @@ object StorageLogShareWorkflow {
                             finish(control.operationId, StorageLogSharePhase.FAILED,
                                 "${shellFailure.javaClass.simpleName}: ${shellFailure.message.orEmpty()}")
                         }
-                        else -> update(control.operationId) { it.copy(detail = error.toString()) }
+                        else -> unknown(app, control.operationId, diagnostic(error, "cancel-state"))
                     }
                 } catch (unknown: InstrumentProxyManager.ShellWorkOutcomeUnknownException) {
-                    update(control.operationId) { it.copy(detail = unknown.toString()) }
+                    unknown(app, control.operationId, diagnostic(unknown, "cancel"))
                     AppEventLogger.event(app, "storage_log_share_cancel_outcome_unknown " +
                         diagnostic(unknown, "cancellation"))
                 } catch (reconcileFailure: Exception) {
-                    update(control.operationId) { it.copy(detail = reconcileFailure.toString()) }
+                    unknown(app, control.operationId, diagnostic(reconcileFailure, "cancel-reconcile"))
                     AppEventLogger.event(app, "storage_log_share_cancel_pending " +
                         diagnostic(reconcileFailure, "cancellation-reconciliation"))
                 }
             }
         } finally {
+            ShellWorkClient.endExportObservation()
             LogShareZip.clearProgressListener()
             control.worker = null
             Thread.interrupted()
@@ -440,19 +434,60 @@ object StorageLogShareWorkflow {
             } else if (find(control.operationId)?.phase != StorageLogSharePhase.OVERSIZED) {
                 releasePreparation(control)
             }
-            if (resumeAfterCancelRace) {
-                restorationWorker.execute {
-                    while (!HudPrefs.isUserShutdownActive(app)) {
-                        if (startWithDestination(app, submittedDays,
-                                if (toDeveloper) ArchiveExportDestination.DEVELOPER else ArchiveExportDestination.SHARE,
-                                find(control.operationId)?.foundFiles ?: 0,
-                                find(control.operationId)?.knownBytes ?: 0L,
-                                report, find(control.operationId)?.selectionRevision ?: 0,
-                                control.operationId)) break
-                        Thread.sleep(100)
+        }
+    }
+
+    @Synchronized
+    private fun unknown(app: Context, id: String, detail: String) {
+        val current = find(id) ?: return
+        if (current.phase == StorageLogSharePhase.OUTCOME_UNKNOWN) return
+        val saved = update(id) { it.copy(phase = StorageLogSharePhase.OUTCOME_UNKNOWN,
+            lastPhase = current.phase.name, detail = detail, endedAtElapsedMs = SystemClock.elapsedRealtime()) } ?: return
+        observe(app, saved)
+    }
+
+    private fun observe(app: Context, saved: StorageLogShareSnapshot) {
+        val id = saved.operationId
+        val upload = saved.lastPhase == StorageLogSharePhase.UPLOADING.name
+        val owner = generation
+        ExportRecovery.watch(app, if (upload) "upload" else "log",
+            if (upload) ShellWorkExports.uploadWorkId(id) else id) { job, status ->
+            if (!upload) LogShareZip.releaseResolvedPin(id, saved.selectedDays)
+            synchronized(this) {
+                if (generation != owner || find(id)?.phase != StorageLogSharePhase.OUTCOME_UNKNOWN ||
+                    HudPrefs.isUserShutdownActive(app)) return@synchronized
+                when (status.getString("state")) {
+                    "CANCELLED" -> finish(id, StorageLogSharePhase.CANCELLED, "")
+                    "SUCCEEDED" -> {
+                        val result = status.getJSONObject("result")
+                        if (upload) {
+                            val receipt = ShellWorkExports.uploadResult(result)
+                            finish(id, uploadPhase(receipt), receipt.detail, receipt.eventId)
+                        } else {
+                            retainCompleted(id, job, result)
+                        }
                     }
+                    else -> finish(id, StorageLogSharePhase.FAILED, diagnostic(shellTerminalFailure(status), "reconcile"))
                 }
             }
+        }
+    }
+
+    @Synchronized
+    fun useRecoveredArchive(id: String) {
+        val snapshot = find(id) ?: return
+        if (snapshot.phase != StorageLogSharePhase.ARCHIVE_READY || snapshot.dismissed) return
+        val file = File(snapshot.currentFile)
+        if (eventContext == null) return
+        if (!file.isFile || file.length() == 0L) {
+            finish(id, StorageLogSharePhase.FAILED, "Prepared archive is missing")
+        } else if (snapshot.destination == ArchiveExportDestination.SAVE_AS) {
+            update(id) { it.copy(phase = StorageLogSharePhase.WAITING_FOR_DESTINATION) }
+            if (!MainActivity.queueArchiveDocumentSave(id, false, file.name))
+                saveAsFailed(id, "Unable to open destination picker")
+        } else {
+            update(id) { it.copy(phase = StorageLogSharePhase.WAITING_FOR_SHARE) }
+            MainActivity.queueStorageShare(file, snapshot.selectedDays, id)
         }
     }
 
@@ -683,6 +718,7 @@ object StorageLogShareWorkflow {
     @Synchronized
     private fun shutdownLocked() {
         generation += 1L
+        ExportRecovery.stop(configuration = false)
         val savingIds = state.value.filter { it.phase == StorageLogSharePhase.SAVING_DOCUMENT }
             .map { it.operationId }
         eventContext?.let { app -> savingIds.forEach { ArchiveDocumentSave.cancel(app, it) } }
@@ -755,35 +791,19 @@ object StorageLogShareWorkflow {
         return true
     }
 
-    private fun transitionAfterCompletedShellWork(
-        control: StorageLogShareControl,
-        app: Context,
-        phase: StorageLogSharePhase,
-        detail: String,
-        currentFile: String,
-        archiveBytes: Long
-    ): Boolean {
-        if (transition(control, phase, detail, currentFile, archiveBytes)) return true
-        if (!control.cancelled) return false
-        val cancellation = confirmCancellation(app, control)
-        when (cancellation.optString("state")) {
-            "CANCELLED" -> return false
-            "SUCCEEDED" -> {
-                control.cancelled = false
-                Thread.interrupted()
-                return transition(control, phase, detail, currentFile, archiveBytes)
-            }
-            "FAILED", "INTERRUPTED" -> {
-                control.cancelled = false
-                val error = shellTerminalFailure(cancellation)
-                finish(control.operationId, StorageLogSharePhase.FAILED,
-                    "${error.javaClass.simpleName}: ${error.message.orEmpty()}")
-                AppEventLogger.event(app, "storage_log_share_completion_failed id=${safe(control.operationId)} " +
-                    diagnostic(error, "completion"))
-                return false
-            }
-            else -> return false
+    @Synchronized
+    private fun retainCompleted(id: String, job: File, result: org.json.JSONObject) {
+        if (find(id) == null) return
+        val file = ShellWorkFiles.inside(job, result.getString("file"))
+        if (!file.isFile || file.length() <= 0) {
+            finish(id, StorageLogSharePhase.FAILED, "Prepared archive is missing")
+            return
         }
+        // Cancellation or a late reply must not launch a chooser or start an upload.
+        update(id) { it.copy(currentFile = file.path, archiveBytes = file.length(),
+            collectionOutcome = result.optString("outcome"),
+            patchReportsIncomplete = result.optBoolean("incompleteReports")) }
+        finish(id, StorageLogSharePhase.ARCHIVE_READY, result.optString("detail"))
     }
 
     @Synchronized
@@ -855,10 +875,10 @@ object StorageLogShareWorkflow {
             .replace('\n', ' ').replace('\r', ' ')
 
     @Synchronized
-    private fun addSnapshot(snapshot: StorageLogShareSnapshot) {
+    private fun addSnapshot(snapshot: StorageLogShareSnapshot, save: Boolean = true) {
         state.value = state.value.filterNot { it.operationId == snapshot.operationId } + snapshot
         latestState.value = snapshot
-        persist(snapshot)
+        if (save) persist(snapshot)
     }
 
     @Synchronized
@@ -909,7 +929,10 @@ object StorageLogShareWorkflow {
         if (changed == null) return null
         state.value = updated
         if (latestState.value?.operationId == operationId) latestState.value = changed
-        if (persistChange) persist(changed)
+        if (changed.dismissed && retireOnDismiss(changed.phase) &&
+            (changed.toDeveloper || changed.phase == StorageLogSharePhase.ARCHIVE_READY)) {
+            forget(operationId)
+        } else if (persistChange) persist(changed)
         return changed
     }
 
@@ -917,11 +940,28 @@ object StorageLogShareWorkflow {
     private fun find(operationId: String): StorageLogShareSnapshot? =
         state.value.firstOrNull { it.operationId == operationId }
 
+    private fun retireOnDismiss(phase: StorageLogSharePhase) = phase in setOf(
+        StorageLogSharePhase.READY, StorageLogSharePhase.SENT, StorageLogSharePhase.FAILED,
+        StorageLogSharePhase.DELIVERY_UNCONFIRMED, StorageLogSharePhase.CANCELLED,
+        StorageLogSharePhase.SAVE_RESULT, StorageLogSharePhase.ARCHIVE_READY)
+
+    private fun forget(id: String) {
+        reports.remove(id)
+        state.value = state.value.filterNot { it.operationId == id }
+        latestState.value = state.value.lastOrNull()
+        eventContext?.let { app ->
+            if (ShellRuntimeSession.prefs(app).edit().remove("share_work_" + id).commit())
+                restorationWorker.execute { ShellWorkClient.retireUploadReport(app, id) }
+        }
+    }
+
     @Synchronized
     private fun removeCompletedRegularShares() {
         val before = state.value
         state.value = state.value.filter { snapshot ->
             snapshot.toDeveloper || snapshot.phase in setOf(
+                StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY,
+                StorageLogSharePhase.CANCELLING,
                 StorageLogSharePhase.WAITING_FOR_WRITES,
                 StorageLogSharePhase.COPYING,
                 StorageLogSharePhase.ARCHIVING,
@@ -936,34 +976,45 @@ object StorageLogShareWorkflow {
     }
 
     @JvmStatic
+    @Synchronized
     fun restore(context: Context) {
+        if (HudPrefs.isUserShutdownActive(context)) return
         eventContext = context.applicationContext
         val saved = ShellRuntimeSession.prefs(context).all.filterKeys { it.startsWith("share_work_") }
         for ((_, raw) in saved) try {
             val value = org.json.JSONObject(raw.toString())
             val phase = StorageLogSharePhase.valueOf(value.getString("phase"))
             val id = value.getString("id")
+            if (find(id) != null) continue
+            if (value.optBoolean("developer") && value.optBoolean("dismissed") && retireOnDismiss(phase)) {
+                forget(id)
+                continue
+            }
+            if (!ShellWorkClient.sameExportBoot(context, value, "log")) continue
             val days = ShellWorkEntryPoint.strings(value.getJSONArray("days"))
             val developer = value.optBoolean("developer")
+            val mailbox = LogMailboxSnapshot.readFrom(value)
             val destination = value.optString("destination").let {
                 runCatching { ArchiveExportDestination.valueOf(it) }.getOrNull()
             } ?: if (developer) ArchiveExportDestination.DEVELOPER else ArchiveExportDestination.SHARE
             val report = if (developer) SentryLogReport(value.optString("comment"), value.optString("title")) else null
             if (phase in setOf(StorageLogSharePhase.WAITING_FOR_WRITES, StorageLogSharePhase.COPYING,
-                    StorageLogSharePhase.ARCHIVING, StorageLogSharePhase.UPLOADING, StorageLogSharePhase.CANCELLING,
+                    StorageLogSharePhase.ARCHIVING, StorageLogSharePhase.CANCELLING,
                     StorageLogSharePhase.OVERSIZED, StorageLogSharePhase.WAITING_FOR_SHARE)) {
                 if (report != null) reports[id] = report
                 addSnapshot(StorageLogShareSnapshot(id, phase, value.getLong("started"), value.getLong("elapsed"),
-                    selectedDays = days, toDeveloper = developer, currentFile = value.optString("file"),
+                    selectedDays = days, toDeveloper = developer, mailbox = mailbox, currentFile = value.optString("file"),
                     archiveBytes = value.optLong("archiveBytes"), reportTitle = value.optString("title"),
                     foundFiles = value.optInt("count"), knownBytes = value.optLong("bytes"),
                     selectionRevision = value.optInt("revision"), inventoryComplete = true,
                     collectionOutcome = value.optString("collectionOutcome"),
                     patchReportsIncomplete = value.optBoolean("patchReportsIncomplete", false),
-                    destination = destination))
+                    dismissed = value.optBoolean("dismissed"), destination = destination), save = false)
                 // A single preparation queue resumes the same retained jobs, never a new upload.
+                val owner = generation
                 restorationWorker.execute {
                     while (!HudPrefs.isUserShutdownActive(context)) {
+                        synchronized(this) { if (owner != generation || find(id) == null) return@execute }
                         if (startWithDestination(context, days, destination,
                                 value.optInt("count"), value.optLong("bytes"),
                                 report, value.optInt("revision"), id)) break
@@ -973,7 +1024,7 @@ object StorageLogShareWorkflow {
             } else if (phase == StorageLogSharePhase.WAITING_FOR_DESTINATION ||
                 phase == StorageLogSharePhase.SAVING_DOCUMENT) {
                 val snapshot = StorageLogShareSnapshot(id, phase, value.getLong("started"), value.getLong("elapsed"),
-                    value.optLong("ended"), selectedDays = days, toDeveloper = developer,
+                    value.optLong("ended"), selectedDays = days, toDeveloper = developer, mailbox = mailbox,
                     currentFile = value.optString("file"), archiveBytes = value.optLong("archiveBytes"),
                     detail = value.optString("detail"), eventId = value.optString("event"),
                     dismissed = value.optBoolean("dismissed"), reportTitle = value.optString("title"),
@@ -986,7 +1037,7 @@ object StorageLogShareWorkflow {
                     saveStartedAtElapsedMs = value.optLong("saveStartedAtElapsed"),
                     saveSucceeded = if (value.has("saveSucceeded")) value.optBoolean("saveSucceeded") else null,
                     saveCancelled = value.optBoolean("saveCancelled"))
-                addSnapshot(snapshot)
+                addSnapshot(snapshot, save = false)
                 if (phase == StorageLogSharePhase.SAVING_DOCUMENT) {
                     if (ArchiveDocumentSave.wasSaved(id)) {
                         documentSaveFinished(id, success = true, cancelled = false, detail = "")
@@ -1006,7 +1057,7 @@ object StorageLogShareWorkflow {
                 }
             } else {
                 val snapshot = StorageLogShareSnapshot(id, phase, value.getLong("started"), value.getLong("elapsed"),
-                    value.optLong("ended"), selectedDays = days, toDeveloper = developer,
+                    value.optLong("ended"), selectedDays = days, toDeveloper = developer, mailbox = mailbox,
                     currentFile = value.optString("file"), archiveBytes = value.optLong("archiveBytes"),
                     detail = value.optString("detail"), eventId = value.optString("event"),
                     dismissed = value.optBoolean("dismissed"), reportTitle = value.optString("title"),
@@ -1018,16 +1069,28 @@ object StorageLogShareWorkflow {
                     saveTotalBytes = value.optLong("saveTotalBytes"),
                     saveStartedAtElapsedMs = value.optLong("saveStartedAtElapsed"),
                     saveSucceeded = if (value.has("saveSucceeded")) value.optBoolean("saveSucceeded") else null,
-                    saveCancelled = value.optBoolean("saveCancelled"))
+                    saveCancelled = value.optBoolean("saveCancelled"), lastPhase = value.optString("lastPhase"))
                 if (report != null) reports[id] = report
-                addSnapshot(snapshot)
+                addSnapshot(snapshot, save = false)
+                if (phase == StorageLogSharePhase.OUTCOME_UNKNOWN) observe(context, snapshot)
+                if (phase == StorageLogSharePhase.UPLOADING) {
+                    // A crash can occur after switching phases but before registering the request.
+                    try {
+                        if (!ShellWorkClient.hasRequest(context, "upload", ShellWorkExports.uploadWorkId(id)))
+                            finish(id, StorageLogSharePhase.FAILED, "No retained upload request")
+                        else unknown(context, id, "Restoring upload status")
+                    } catch (error: InstrumentProxyManager.ShellWorkOutcomeUnknownException) {
+                        unknown(context, id, diagnostic(error, "restore-upload"))
+                    }
+                }
             }
-        } catch (error: Exception) { AppEventLogger.event(context, "log_share_restore_failed ${error.javaClass.simpleName}") }
+        } catch (error: Exception) { AppEventLogger.event(context, diagnostic(error, "restore")) }
     }
 
     private fun persist(current: StorageLogShareSnapshot) {
         val app = eventContext ?: return
         val value = org.json.JSONObject().put("id", current.operationId).put("phase", current.phase.name)
+            .put("boot", ShellRuntimeSession.boot(app)).put("lastPhase", current.lastPhase)
             .put("days", org.json.JSONArray(current.selectedDays)).put("developer", current.toDeveloper)
             .put("title", current.reportTitle).put("comment", reports[current.operationId]?.comment.orEmpty())
             .put("started", current.startedAtEpochMs).put("elapsed", current.startedAtElapsedMs)
@@ -1039,6 +1102,7 @@ object StorageLogShareWorkflow {
             .put("destination", current.destination.name).put("savedBytes", current.savedBytes)
             .put("saveTotalBytes", current.saveTotalBytes).put("saveStartedAtElapsed", current.saveStartedAtElapsedMs)
             .put("saveSucceeded", current.saveSucceeded).put("saveCancelled", current.saveCancelled)
+        current.mailbox?.writeTo(value)
         ShellRuntimeSession.prefs(app).edit().putString("share_work_" + current.operationId, value.toString()).commit()
     }
 

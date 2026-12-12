@@ -47,7 +47,9 @@ final class ShellRuntimeSession {
         if (HudPrefs.isUserShutdownActive(context)) return false;
         SharedPreferences state = prefs(context);
         int currentBoot = boot(context);
+        if (!migrateCaptureBoot(context)) return false;
         if (state.getBoolean("active", false) && state.getInt("boot", -1) == currentBoot) return true;
+        if (state.getInt("boot", -1) != currentBoot) ShellWorkClient.migrateExportBoot(context);
         return state.edit().putBoolean("active", true).putInt("boot", currentBoot).commit();
     }
 
@@ -76,7 +78,7 @@ final class ShellRuntimeSession {
         SharedPreferences.Editor editor = state.edit().putBoolean("active", false).putBoolean("capture_stop", true)
                 .putBoolean("capture_services", false).remove("output").remove("ui_position").remove("configuration_work");
         for (String key : state.getAll().keySet())
-            if (key.startsWith("share_work_")) editor.remove(key);
+            if (key.startsWith("share_work_") || key.startsWith("configuration_pending_")) editor.remove(key);
         if (!editor.commit()) AppEventLogger.event(context, "runtime session disarm persistence failed");
     }
 
@@ -158,7 +160,6 @@ final class ShellRuntimeSession {
 
     static void restore(Context context) {
         application = context.getApplicationContext();
-        ShellWorkClient.restorePins(context);
         if (mayRestore(context)) {
             serviceRestorePending = true;
             restoreCaptureServices = hadCaptureServices(context);
@@ -167,6 +168,9 @@ final class ShellRuntimeSession {
             MainActivity.restoreAppScanCache(context);
         }
         afterPersistence(() -> {
+            ShellWorkClient.restorePins(context);
+            migrateCaptureBoot(context);
+            LogcatRecorder.recoverShellCapture(context);
             NavigatorPatchWorkerClient.reconcileBoot(context);
             if (!mayRestore(context)) return;
             String stage = "activate-session";
@@ -203,9 +207,22 @@ final class ShellRuntimeSession {
     }
 
     static String pendingCaptureDay() {
-        return application != null && mayRestore(application)
+        return application != null
                 && !prefs(application).getString("capture_id", "").isEmpty()
                 ? prefs(application).getString("capture_day", "") : "";
+    }
+
+    static int captureBoot(Context context) {
+        SharedPreferences state = prefs(context);
+        return state.getInt("capture_boot", state.getInt("boot", -1));
+    }
+
+    private static boolean migrateCaptureBoot(Context context) {
+        SharedPreferences state = prefs(context);
+        if (state.getString("capture_id", "").isEmpty() || state.contains("capture_boot")) return true;
+        boolean saved = state.edit().putInt("capture_boot", state.getInt("boot", -1)).commit();
+        if (!saved) AppEventLogger.event(context, "shell_capture boot migration persistence failed");
+        return saved;
     }
 
     static boolean hadCaptureServices(Context context) {
@@ -238,7 +255,7 @@ final class ShellRuntimeSession {
         return context.getApplicationContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    private static int boot(Context context) {
+    static int boot(Context context) {
         try {
             return Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
         } catch (RuntimeException ignored) { return -1; }

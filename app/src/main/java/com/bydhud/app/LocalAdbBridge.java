@@ -74,6 +74,11 @@ final class LocalAdbBridge {
     private static final Object PERMISSION_GRANT_LOCK = new Object();
     private static final Object RUNTIME_CONNECTION_LOCK = new Object();
     private static final Object KEY_PAIR_LOCK = new Object();
+    //Backstop only: connect, two handshake reads and the RSA consent wait, plus a margin.
+    private static final long FOREGROUND_CONSENT_HOLD_MS =
+            AUTH_PROMPT_TIMEOUT_MS + CONNECT_TIMEOUT_MS + 2L * READ_TIMEOUT_MS + 10_000L;
+    private static final AdbConsentGate FOREGROUND_CONSENT = new AdbConsentGate();
+    private static final int BACKGROUND_DEFERRED_EXIT_CODE = -2;
     //Retain an idle transport for real command bursts; status checks never touch it.
     private static final long RUNTIME_IDLE_CLOSE_MS = 30L * 60L * 1000L;
     private static final long POST_SETTINGS_POLL_TIMEOUT_MS = 3000L;
@@ -231,6 +236,20 @@ final class LocalAdbBridge {
 
     static boolean isPermissionGrantInProgress() {
         return permissionGrantInProgress;
+    }
+
+    /** Opens the consent window of one prompt-capable request; every token must reach its end. */
+    static long beginForegroundAuthorization(long nowMs) {
+        return FOREGROUND_CONSENT.begin(nowMs, FOREGROUND_CONSENT_HOLD_MS);
+    }
+
+    static boolean endForegroundAuthorization(long token) {
+        return FOREGROUND_CONSENT.end(token);
+    }
+
+    //A new handshake while an RSA prompt is pending would be rejected and publish a false disconnect.
+    static boolean admitsBackgroundAdbHandshake(long nowMs) {
+        return FOREGROUND_CONSENT.admitsBackground(nowMs);
     }
 
     //This snapshot never loads/generates a key or refreshes the runtime authorization cache.
@@ -1340,30 +1359,38 @@ final class LocalAdbBridge {
             Context context,
             AuthorizationPromptMode authorizationPromptMode,
             long authorizationGeneration) {
-        AuthorizationCancellation forceCancellation = null;
-        if (authorizationPromptMode == AuthorizationPromptMode.FORCE) {
-            forceCancellation = cancelPendingAuthorization(authorizationGeneration);
-            if (forceCancellation == null) {
-                return authorizationSuperseded(context, "force_start");
-            }
-            authorizationGeneration = forceCancellation.generation;
-        }
-        synchronized (PERMISSION_GRANT_LOCK) {
-            permissionGrantInProgress = true;
-            try {
-                if (authorizationPromptMode != AuthorizationPromptMode.NEVER
-                        && !isAuthorizationGenerationCurrent(authorizationGeneration)) {
-                    return authorizationSuperseded(context, "grant_lock");
+        //Own the consent window before cancelling an older prompt, so its late completion cannot
+        //reopen background handshakes; only this request's token is released, whatever the outcome.
+        long consentToken = authorizationPromptMode == AuthorizationPromptMode.NEVER ? 0L
+                : beginForegroundAuthorization(android.os.SystemClock.elapsedRealtime());
+        try {
+            AuthorizationCancellation forceCancellation = null;
+            if (authorizationPromptMode == AuthorizationPromptMode.FORCE) {
+                forceCancellation = cancelPendingAuthorization(authorizationGeneration);
+                if (forceCancellation == null) {
+                    return authorizationSuperseded(context, "force_start");
                 }
-                if (forceCancellation != null
-                        && !clearPendingAuthorizationCancellation(forceCancellation.generation)) {
-                    return authorizationSuperseded(context, "force_release");
-                }
-                return grantNavCapturePermissionsLocked(
-                        context, authorizationPromptMode, authorizationGeneration);
-            } finally {
-                permissionGrantInProgress = false;
+                authorizationGeneration = forceCancellation.generation;
             }
+            synchronized (PERMISSION_GRANT_LOCK) {
+                permissionGrantInProgress = true;
+                try {
+                    if (authorizationPromptMode != AuthorizationPromptMode.NEVER
+                            && !isAuthorizationGenerationCurrent(authorizationGeneration)) {
+                        return authorizationSuperseded(context, "grant_lock");
+                    }
+                    if (forceCancellation != null
+                            && !clearPendingAuthorizationCancellation(forceCancellation.generation)) {
+                        return authorizationSuperseded(context, "force_release");
+                    }
+                    return grantNavCapturePermissionsLocked(
+                            context, authorizationPromptMode, authorizationGeneration);
+                } finally {
+                    permissionGrantInProgress = false;
+                }
+            }
+        } finally {
+            endForegroundAuthorization(consentToken);
         }
     }
 
@@ -1376,6 +1403,7 @@ final class LocalAdbBridge {
         String normalizedPackage = appContext.getPackageName();
         NavPermissionStatus before = NavPermissionStatus.check(appContext);
         NavRuntimePermissionStatus runtimeBefore = NavRuntimePermissionStatus.check(appContext);
+        if (authorizationPromptMode == AuthorizationPromptMode.NEVER) before = runtimeBefore.settings;
         if (runtimeBefore.readyForCapture()
                 && canShortCircuitReadyForCapture(appContext, authorizationPromptMode)) {
             return Result.alreadyGranted(runtimeBefore.summary());
@@ -1397,6 +1425,32 @@ final class LocalAdbBridge {
         Connection connection = null;
         String stage = "connect";
         try {
+            // Only background repair may skip transport; initial/manual RSA keeps its handshake.
+            if (authorizationPromptMode == AuthorizationPromptMode.NEVER && before.captureGranted()) {
+                stage = "background_repair_admission";
+                NavPermissionRuntimeProbe.BindingState binding = NavPermissionRuntimeProbe.BindingState.BOUND;
+                if (!runtimeBefore.accessibilityServiceConnected) {
+                    try {
+                        binding = NavPermissionRuntimeProbe.accessibilityBindingState(appContext);
+                    } catch (Exception error) {
+                        Log.w(TAG, "Background Accessibility state unknown", error);
+                        AppEventLogger.event(appContext, FailureDiagnostics.format(
+                                error, "adb_permission_grant", "background_accessibility_probe"));
+                        binding = NavPermissionRuntimeProbe.BindingState.UNKNOWN;
+                    }
+                }
+                if (!backgroundRepairNeedsAdb(authorizationPromptMode, before.captureGranted(),
+                        runtimeBefore.accessibilityServiceConnected, binding)) {
+                    AppEventLogger.event(appContext, "adb_bridge background_transport skipped"
+                            + " reason=no_shell_work accessibility=" + binding);
+                    if (!runtimeBefore.notificationListenerConnected) {
+                        NavNotificationListenerService.requestRuntimeRebind(appContext, "background-permission-repair");
+                    }
+                    stage = "readback_runtime_without_adb";
+                    return waitForRuntimeReady(appContext, "", false);
+                }
+            }
+            stage = "connect";
             OpenResult openResult = Connection.open(
                     appContext, authorizationPromptMode, authorizationGeneration);
             if (openResult.authorizationRequired) {
@@ -1507,12 +1561,14 @@ final class LocalAdbBridge {
                 return Result.postGrantVerification(after, "endpoint=" + endpointSuffix);
             }
             stage = "readback_runtime_readiness";
-            return waitForRuntimeReady(appContext, endpointSuffix);
+            return waitForRuntimeReady(appContext, endpointSuffix, true);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             AppEventLogger.event(appContext, FailureDiagnostics.format(
                     e, "adb_permission_grant", stage));
-            return Result.partial("ADB grant interrupted while waiting for runtime services");
+            return Result.partial("readback_runtime_without_adb".equals(stage)
+                    ? "Interrupted while waiting for capture services"
+                    : "ADB grant interrupted while waiting for runtime services");
         } catch (IOException e) {
             Log.w(TAG, "ADB permission grant failed at " + stage, e);
             AppEventLogger.event(appContext, FailureDiagnostics.format(
@@ -1538,6 +1594,12 @@ final class LocalAdbBridge {
                 connection.close();
             }
         }
+    }
+
+    static boolean backgroundRepairNeedsAdb(AuthorizationPromptMode mode, boolean settingsGranted,
+            boolean accessibilityConnected, NavPermissionRuntimeProbe.BindingState binding) {
+        return mode != AuthorizationPromptMode.NEVER || !settingsGranted
+                || (!accessibilityConnected && binding == NavPermissionRuntimeProbe.BindingState.NOT_BOUND);
     }
 
     private static Result permissionGrantFailure(Context context, String stage, String detail) {
@@ -2081,6 +2143,9 @@ final class LocalAdbBridge {
             return ShellWorkEntryPoint.command(safeCommand, maxOutputBytes, 10_000L);
         Context appContext = context.getApplicationContext();
         synchronized (RUNTIME_CONNECTION_LOCK) {
+            if (runtimeHandshakeDeferredLocked(appContext)) {
+                return deferredRuntimeShellResult();
+            }
             try {
                 Connection connection = runtimeConnectionLocked(appContext);
                 if (connection == null) {
@@ -2092,7 +2157,8 @@ final class LocalAdbBridge {
                 return result;
             } catch (IOException e) {
                 closeRuntimeConnectionLocked(appContext, "io_exception");
-                if (!retryTransportFailure) throw e;
+                //Never reopen during a pending RSA prompt; the original transport failure stands.
+                if (!retryTransportFailure || runtimeHandshakeDeferredLocked(appContext)) throw e;
                 try {
                     Connection connection = runtimeConnectionLocked(appContext);
                     if (connection == null) {
@@ -2370,18 +2436,20 @@ final class LocalAdbBridge {
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static Result waitForRuntimeReady(Context appContext, String endpointSuffix)
+    private static Result waitForRuntimeReady(Context appContext, String endpointSuffix, boolean afterAdbGrant)
             throws InterruptedException {
         long deadline = android.os.SystemClock.elapsedRealtime() + POST_GRANT_POLL_TIMEOUT_MS;
         NavRuntimePermissionStatus last = NavRuntimePermissionStatus.check(appContext);
         while (android.os.SystemClock.elapsedRealtime() <= deadline) {
             last = NavRuntimePermissionStatus.check(appContext);
             if (last.readyForCapture()) {
-                return Result.granted("ADB grant OK" + endpointSuffix + ": " + last.summary());
+                return afterAdbGrant ? Result.granted("ADB grant OK" + endpointSuffix + ": " + last.summary())
+                        : Result.alreadyGranted(last.summary());
             }
             Thread.sleep(POST_GRANT_POLL_INTERVAL_MS);
         }
-        return Result.runtimeReconnectingAfterGrant(last, endpointSuffix);
+        return afterAdbGrant ? Result.runtimeReconnectingAfterGrant(last, endpointSuffix)
+                : Result.partial(last.summary());
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -2397,6 +2465,23 @@ final class LocalAdbBridge {
             Thread.sleep(POST_GRANT_POLL_INTERVAL_MS);
         }
         return last;
+    }
+
+    //Reusing an open authorized transport never handshakes, so only a new session is deferred.
+    private static boolean runtimeHandshakeDeferredLocked(Context appContext) {
+        long nowMs = android.os.SystemClock.elapsedRealtime();
+        boolean reusable = runtimeConnection != null
+                && !(runtimeLastUsedMs > 0 && nowMs - runtimeLastUsedMs > RUNTIME_IDLE_CLOSE_MS);
+        if (reusable || admitsBackgroundAdbHandshake(nowMs)) return false;
+        runtimeLog(appContext, "adb_runtime handshake_deferred reason=foreground_rsa_pending");
+        return true;
+    }
+
+    //No shell ran: callers retry on their own schedule and must not treat this as a disconnect.
+    private static ShellResult deferredRuntimeShellResult() {
+        return new ShellResult(
+                "ADB background work deferred while a manual RSA authorization is pending.",
+                BACKGROUND_DEFERRED_EXIT_CODE, "", false, 0L, "deferred", "foreground_rsa_pending");
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -3259,6 +3344,8 @@ final class LocalAdbBridge {
 
     //records only completed ADB handshakes, not merely displayed RSA prompts.
     private static void markAuthorizedFingerprint(Context context, String keyFingerprint) {
+        //Readmit background handshakes before the recovery work below is queued: the key is accepted.
+        FOREGROUND_CONSENT.authorizationVerified();
         authorizationObservedAtMs = System.currentTimeMillis();
         verifiedFingerprintThisProcess = keyFingerprint == null ? "" : keyFingerprint.trim();
         prefs(context).edit()

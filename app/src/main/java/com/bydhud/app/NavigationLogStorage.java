@@ -959,7 +959,7 @@ final class NavigationLogStorage {
             }
             long deleted = Math.max(0L, stats.deletedBytes - deletedBefore);
             if (deleted > 0L) {
-                logInfo("retention detached kind=" + candidate.kind
+                logRetention(stats.context, "retention detached reason=quota kind=" + candidate.kind
                         + " path=" + candidate.primary().getAbsolutePath()
                         + " bytes=" + deleted);
                 accountedBytes = Math.max(0L, accountedBytes - deleted);
@@ -1788,34 +1788,22 @@ final class NavigationLogStorage {
         return dir != null && dir.isDirectory() && probeWritable(dir);
     }
 
-    private static boolean probeWritable(File dir) {
+    static boolean probeWritable(File dir) {
         synchronized (PUBLIC_DIR_CACHE_LOCK) {
             File probe = new File(dir, WRITE_PROBE);
             try (FileWriter writer = new FileWriter(probe, false)) {
                 writer.write("ok");
             } catch (IOException e) {
-                Log.w(TAG, "storage write probe failed: " + dir.getAbsolutePath(), e);
+                logWarn(FailureDiagnostics.format(e, "storage-write-probe", dir.getAbsolutePath()));
                 return false;
             }
             if (!readProbe(probe)) {
-                Log.w(TAG, "storage read probe failed: " + dir.getAbsolutePath());
-                cleanupProbe(probe);
+                logWarn("storage read probe failed: " + dir.getAbsolutePath());
                 return false;
             }
-            return cleanupProbe(probe);
-        }
-    }
-
-    //normalizes values here so malformed app text cannot leak into HUD payloads.
-    private static boolean cleanupProbe(File probe) {
-        if (probe == null || !probe.exists()) {
+            // MediaProvider may open this path after the probe returns; keep the inode alive.
             return true;
         }
-        if (!probe.delete() && probe.exists()) {
-            Log.w(TAG, "public storage probe cleanup failed: " + probe.getAbsolutePath());
-            return false;
-        }
-        return true;
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -1828,7 +1816,7 @@ final class NavigationLogStorage {
             int read = in.read(buffer);
             return read == 2 && buffer[0] == 'o' && buffer[1] == 'k';
         } catch (IOException e) {
-            Log.w(TAG, "public storage probe read failed: " + probe.getAbsolutePath(), e);
+            logWarn(FailureDiagnostics.format(e, "storage-read-probe", probe.getAbsolutePath()));
             return false;
         }
     }

@@ -8,24 +8,32 @@ import java.util.function.Consumer;
 final class ShellRecoveryCommand implements AutoCloseable {
     private final long timeoutMs;
     private final Consumer<String> logger;
+    private final Consumer<String> failureObserver;
     private Attempt running;
     private long sequence;
+    private String lastExit = "";
+    private int sameExits;
     private boolean closed;
 
     ShellRecoveryCommand(long timeoutMs, Consumer<String> logger) {
+        this(timeoutMs, logger, ignored -> { });
+    }
+
+    ShellRecoveryCommand(long timeoutMs, Consumer<String> logger, Consumer<String> failureObserver) {
         if (timeoutMs <= 0) throw new IllegalArgumentException("Invalid recovery timeout");
         this.timeoutMs = timeoutMs;
         this.logger = logger;
+        this.failureObserver = failureObserver;
     }
 
     synchronized boolean start(ProcessBuilder builder) throws IOException {
         if (closed || running != null) return false;
-        Attempt attempt = new Attempt(++sequence, builder.start());
+        Attempt attempt = new Attempt(++sequence, builder.start(), builder.command().toString());
         running = attempt;
         Thread monitor = new Thread(() -> monitor(attempt), "shell-recovery-command");
         monitor.setDaemon(true);
         monitor.start();
-        log(attempt, "started timeoutMs=" + timeoutMs);
+        if (sameExits == 0) log(attempt, "started timeoutMs=" + timeoutMs);
         return true;
     }
 
@@ -57,7 +65,20 @@ final class ShellRecoveryCommand implements AutoCloseable {
                 synchronized (this) {
                     if (running == attempt) running = null;
                 }
-                log(attempt, "exited exitCode=" + exitCode + " reason=" + attempt.reason);
+                String exit = "exited exitCode=" + exitCode + " reason=" + attempt.reason;
+                int repeats;
+                synchronized (this) {
+                    if (!lastExit.equals(exit)) { lastExit = exit; sameExits = 0; }
+                    repeats = ++sameExits;
+                }
+                if (exitCode == 0 || repeats == 1 || repeats % 10 == 0)
+                    log(attempt, exit + " count=" + repeats);
+                if ((exitCode != 0 || "timeout".equals(attempt.reason))
+                        && !"client_connected".equals(attempt.reason) && !"runtime_stopped".equals(attempt.reason)) {
+                    try { failureObserver.accept("attempt=" + attempt.id + " exitCode=" + exitCode
+                            + " reason=" + attempt.reason + " command=" + attempt.command); }
+                    catch (RuntimeException error) { log(attempt, "failure_observer_error=" + error); }
+                }
                 break;
             } catch (InterruptedException error) {
                 interrupted = true;
@@ -100,12 +121,14 @@ final class ShellRecoveryCommand implements AutoCloseable {
     private static final class Attempt {
         final long id;
         final Process process;
+        final String command;
         final long started = System.nanoTime();
         volatile String reason = "completed";
 
-        Attempt(long id, Process process) {
+        Attempt(long id, Process process, String command) {
             this.id = id;
             this.process = process;
+            this.command = command;
         }
     }
 }

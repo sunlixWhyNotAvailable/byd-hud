@@ -2323,7 +2323,16 @@ final class InstrumentProxyManager {
     }
 
     boolean cancelWork(String id, boolean resetAnyMockGps) throws IOException {
-        IInstrumentNavigationProxy current = awaitShellProxy("independent-work-cancel");
+        IInstrumentNavigationProxy current;
+        try {
+            if (ShellWorkClient.exportDetached(context))
+                throw new java.io.InterruptedIOException("Export detached before cancellation");
+            current = awaitShellProxy("independent-work-cancel");
+        } catch (ShellWorkNotDispatchedException unavailable) {
+            throw unavailable;
+        } catch (IOException unavailable) {
+            throw new ShellWorkNotDispatchedException("cancel-work", id, unavailable);
+        }
         long currentGeneration;
         synchronized (lock) { currentGeneration = generation; }
         boolean cancelled = shellCall("cancel:" + operationId(id) + ":reset=" + resetAnyMockGps, shellControls,
@@ -2397,6 +2406,13 @@ final class InstrumentProxyManager {
                 pruneCompletedShellCalls(key);
                 FutureTask<T> candidate = new RetainedShellCall<>(call);
                 try {
+                    // Registration, proxy acquisition and checkpoint fsync may span shutdown.
+                    // Only a new submission can be declined as definitely not dispatched.
+                    if (ShellWorkClient.exportDetached(context)) {
+                        if (notSubmitted != null) notSubmitted.run();
+                        throw new ShellWorkNotDispatchedException(operation, id,
+                                new java.io.InterruptedIOException("Export detached before dispatch"));
+                    }
                     executor.execute(candidate);
                     future = candidate;
                     pendingShellCalls.put(key, candidate);

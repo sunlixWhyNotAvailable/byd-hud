@@ -48,7 +48,7 @@ public final class WazeCameraDiagnosticsReceiver extends BroadcastReceiver {
             int seconds = intent.hasExtra("time_s") ? intent.getIntExtra("time_s", -1) : -1;
             // Runtime consumption must precede diagnostic coalescing.
             NavHudLiveSender.onWazeCamera(context, new CruiseTrafficLight.Event(event, id,
-                    incomingGeneration, incomingSequence, observed, valid, meters, seconds));
+                    incomingGeneration, incomingSequence, observed, valid, meters, seconds, route));
             boolean detailed = HudPrefs.isDetailedDebugArtifactsEnabled(context);
             if (update) {
                 String metricKey = validityPresent + ":" + valid + ":" + intent.hasExtra("distance_m")

@@ -260,7 +260,7 @@ final class NavigatorAssetManager {
                 1030736L,
                 "com.waze",
                 NavigatorAssetSignerCatalog.WAZE_PROJECT_SIGNER,
-                "5FEBDFF53C7C086CDFB424632A25F782CD288C904D3BA3772A13C16460DEB9BA",
+                "9C5E3D7AB02EB35644BE77DDD9ABC648795E7FB5B1B42DBA1AB917C6EA2653E7",
                 "https://github.com/sunlixWhyNotAvailable/byd-hud/releases/download/"
                         + "navigator-assets-v4/waze-5.25.0.1-direct-v4.apk",
                 "waze-5.25.0.1-direct-v4.apk",

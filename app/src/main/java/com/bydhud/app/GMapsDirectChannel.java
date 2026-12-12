@@ -318,6 +318,16 @@ final class GMapsDirectChannel {
             return true;
         }
 
+        boolean fromPreviousRoute(long current, long incoming, String digest) {
+            return current >= 0 && incoming >= 0 && current != incoming && acceptedPayloads.containsKey(digest);
+        }
+
+        void rememberPartial(long revision, String digest) {
+            // A partial frame can change the revision without advancing the step.
+            if (revision >= 0 && digest != null && !digest.isEmpty() && !"unavailable".equals(digest))
+                acceptedPayloads.put(digest, -1);
+        }
+
         void reset() {
             acceptedPayloads.clear();
             lastAcceptedPayloadDigest = "";
@@ -830,8 +840,24 @@ final class GMapsDirectChannel {
                 finishNavigation("terminal-shape");
                 return;
             }
+            long nextNativeRevision = longValue(summary.get("routeRevision"), -1);
+            String payloadDigest = sha256(payload);
+            if (routePayloadFence.fromPreviousRoute(nativeRouteRevision, nextNativeRevision, payloadDigest)) {
+                listener.onLog("frame ignored reason=previous-route sequence=" + sequence);
+                return;
+            }
+            if (nextNativeRevision >= 0 && nativeRouteRevision != nextNativeRevision) {
+                if (nativeRouteRevision >= 0) {
+                    currentFrame = null;
+                    clearGuidance(sequence, "route-revision-changed");
+                }
+                incidentState.reset();
+                handler.removeCallbacks(incidentExpiry);
+                nativeRouteRevision = nextNativeRevision;
+            }
             if (!"route_state".equals(shape)) {
                 if ("route_without_state".equals(shape)) {
+                    routePayloadFence.rememberPartial(nextNativeRevision, payloadDigest);
                     clearGuidance(sequence, "no-current-step:" + shape);
                 } else {
                     listener.onLog("frame ignored sequence=" + sequence + " shape=" + shape);
@@ -839,13 +865,13 @@ final class GMapsDirectChannel {
                 return;
             }
             if (!Boolean.TRUE.equals(summary.get("currentStepAvailable"))) {
+                routePayloadFence.rememberPartial(nextNativeRevision, payloadDigest);
                 clearGuidance(sequence, "no-current-step:" + shape);
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
             Integer stepIndex = integerValue(summary.get("currentStepIndex"));
             boolean stepIndexPresent = Boolean.TRUE.equals(summary.get("currentStepIndexPresent"));
-            String payloadDigest = sha256(payload);
             if (!routePayloadFence.accepts(stepIndex, stepIndexPresent, payloadDigest)) {
                 listener.onLog("frame ignored reason=payload-resurrection sequence="
                         + sequence + " currentStepIndex=" + stepIndex
@@ -1009,12 +1035,6 @@ final class GMapsDirectChannel {
             currentFallbackPng = fallbackPng;
             currentInstructionFallbackSource = mapping.fallbackSource;
             currentManeuverQualifierText = maneuverQualifierText;
-            long nextNativeRevision = longValue(summary.get("routeRevision"), -1);
-            if (nativeRouteRevision != nextNativeRevision) {
-                incidentState.reset();
-                handler.removeCallbacks(incidentExpiry);
-            }
-            nativeRouteRevision = nextNativeRevision;
             List<DirectTbtFrame.Lane> lanes = mapLanes(laneState.route(summary), true);
             currentFrame = new DirectTbtFrame(
                     wireValue,

@@ -489,11 +489,12 @@ final class ArchiveDocumentSave {
                 && !PROCESS_SESSION.equals(picker.processSession);
     }
 
-    static boolean wasInterrupted(String id) { return hasOutcome(id, "INTERRUPTED"); }
+    static boolean wasInterrupted(String id) { return hasOutcome(id, "INTERRUPTED") || hasOutcome(id, "UNVERIFIED"); }
     static boolean wasSaved(String id) { return hasOutcome(id, "SAVED"); }
 
     static String recoveryDetail(String id) {
         JSONObject outcome = readOutcome(id);
+        if (outcome != null && "UNVERIFIED".equals(outcome.optString("status"))) return UNVERIFIED_DETAIL;
         return outcome != null && outcome.optBoolean("deleteFailed", false)
                 ? "Document copy interrupted; partial document could not be removed"
                 : "Document copy interrupted";
@@ -616,6 +617,32 @@ final class ArchiveDocumentSave {
         WORKER.execute(() -> recover(app));
     }
 
+    private static final String UNVERIFIED_DETAIL =
+            "Save confirmation unavailable. Check the destination before saving again.";
+
+    private static boolean confirmedPartial(Context app, JSONObject copy) {
+        if ("CLEANUP".equals(copy.optString("phase"))) return true;
+        long expected = copy.optLong("expectedBytes", -1);
+        Uri uri = parseUri(copy);
+        if (expected <= 0 || uri == null) return false;
+        try (android.database.Cursor cursor = app.getContentResolver().query(uri,
+                new String[]{android.provider.OpenableColumns.SIZE}, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst() || cursor.isNull(0)) return false;
+            long actual = cursor.getLong(0);
+            return actual >= 0 && actual < expected;
+        } catch (RuntimeException error) {
+            saveDiagnostic(app, copy.optString("id"), "provider-size", error);
+            return false;
+        }
+    }
+
+    private static void saveDiagnostic(Context app, String id, String stage, Exception failure) {
+        String detail = FailureDiagnostics.format(failure, "archive-save-" + id, stage);
+        android.util.Log.w("BydHudArchive", detail);
+        try { AppEventLogger.event(app, detail); }
+        catch (RuntimeException error) { android.util.Log.w("BydHudArchive", "Log failed", error); }
+    }
+
     private static void recover(Context app) {
         try {
             SharedPreferences prefs = preferences(app);
@@ -634,6 +661,11 @@ final class ArchiveDocumentSave {
                         if (currentCopy)
                             callbackFinished(copyId, copy.optBoolean("configuration"), true, false, "");
                         releasePermission(app, parseUri(copy), copy.optInt("persistedFlags", 0));
+                    } else if (!confirmedPartial(app, copy)) {
+                        saveOutcome(prefs, copyId, copyAttempt, "UNVERIFIED", false);
+                        releasePermission(app, parseUri(copy), copy.optInt("persistedFlags", 0));
+                        if (currentCopy) callbackFinished(copyId, copy.optBoolean("configuration"),
+                                false, false, UNVERIFIED_DETAIL);
                     } else {
                         boolean deleted = deleteCopyRecordDocument(app, copy);
                         saveOutcome(prefs, copyId, copyAttempt, "INTERRUPTED", !deleted);
@@ -643,9 +675,11 @@ final class ArchiveDocumentSave {
                                             : "Document copy interrupted; partial document could not be removed");
                         else if (!deleted) MainActivity.showArchiveDocumentCleanupWarning(app);
                     }
-                    clearRecordIfMatches(prefs, KEY_COPY, copyId, copyAttempt);
+                    // Retire duplicate picker/cleanup records before forgetting the copy evidence.
                     PickerRequest picker = pendingPicker(app);
                     if (picker != null && sameAttempt(picker, copyId, copyAttempt)) clearPicker(app, picker);
+                    prefs.edit().remove(cleanupKey(copyId, copyAttempt)).commit();
+                    clearRecordIfMatches(prefs, KEY_COPY, copyId, copyAttempt);
                 } finally {
                     if (currentCopy) RECOVERING_ATTEMPTS.remove(recoveryKey);
                 }
@@ -669,7 +703,7 @@ final class ArchiveDocumentSave {
 
             recoverCleanupRecords(app, prefs);
         } catch (Exception error) {
-            AppEventLogger.event(app, "archive_document_recovery_failed error=" + error.getClass().getSimpleName());
+            saveDiagnostic(app, "recovery", "restore", error);
         } finally { recoveryPending = false; }
     }
 
@@ -746,6 +780,7 @@ final class ArchiveDocumentSave {
         boolean success = false;
         boolean cancelled = false;
         boolean cleanupFailed = false;
+        String stage = "copy";
         OutputStream output = null;
         ShellWorkFiles.OperationLock artifactLock = null;
         JSONObject record = null;
@@ -791,29 +826,37 @@ final class ArchiveDocumentSave {
             LongConsumer progress = bytes -> callbackProgress(work.id, work.configuration,
                     bytes, work.plan.totalBytes);
             copied = ArchiveDocumentCopy.copy(work.plan, output, work.cancelled, progress);
-            checkCancelled(work);
-            output.close();
-            output = null;
             synchronized (work.terminalLock) {
-                if (work.cancelled.get() || Thread.currentThread().isInterrupted())
-                    throw new InterruptedIOException("save cancelled");
+                // The copy has verified the byte count and flushed. Claim finalization
+                // before close so a late cancellation cannot close or delete the document.
+                checkCancelled(work);
                 work.terminalState.set(COPY_TERMINAL);
                 work.output = null;
             }
-            record = copyRecord(work, "COMPLETE_SUCCESS", copied);
-            if (!preferences(work.app).edit().putString(KEY_COPY, record.toString()).commit())
-                throw new IOException("save result could not be persisted");
+            stage = "close";
+            OutputStream completedStream = output;
+            output = null;
+            completedStream.close();
+            // Provider close and the full byte count determine the copy result. A local
+            // checkpoint failure must never authorize deleting the user's document.
             success = true;
+            try {
+                record = copyRecord(work, "COMPLETE_SUCCESS", copied);
+                if (!preferences(work.app).edit().putString(KEY_COPY, record.toString()).commit())
+                    throw new IOException("save result could not be persisted");
+            } catch (Exception error) { saveDiagnostic(work.app, work.id, "checkpoint", error); }
         } catch (Exception error) {
             cancelled = work.cancelled.get() || error instanceof InterruptedIOException
                     || Thread.currentThread().isInterrupted();
             failure = safeFailure(error);
+            saveDiagnostic(work.app, work.id, stage, error);
         } finally {
             if (output != null) {
                 try { output.close(); }
                 catch (IOException closeFailure) {
                     success = false;
-                    if (failure.isEmpty()) failure = "Unable to close saved document";
+                    saveDiagnostic(work.app, work.id, "close", closeFailure);
+                    if (failure.isEmpty()) failure = safeFailure(closeFailure);
                 }
             }
             synchronized (work.terminalLock) {
@@ -891,6 +934,7 @@ final class ArchiveDocumentSave {
                     .put("configuration", work.configuration).put("displayName", work.displayName)
                     .put("expiresAt", work.expiresAtMs).put("session", PROCESS_SESSION)
                     .put("phase", phase).put("bytes", bytes)
+                    .put("expectedBytes", work.plan.totalBytes)
                     .put("persistedFlags", persistedFlags(work.app, work.id, work.attemptToken));
         } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
     }
@@ -1039,8 +1083,11 @@ final class ArchiveDocumentSave {
             JSONObject outcome = new JSONObject().put("id", id).put("attemptToken", attemptToken)
                     .put("status", status)
                     .put("deleteFailed", deleteFailed).put("at", System.currentTimeMillis());
-            prefs.edit().putString(outcomeKey(id), outcome.toString()).commit();
-        } catch (JSONException | RuntimeException ignored) { }
+            if (!prefs.edit().putString(outcomeKey(id), outcome.toString()).commit())
+                android.util.Log.w("BydHudArchive", "Outcome checkpoint failed id=" + id);
+        } catch (JSONException | RuntimeException error) {
+            android.util.Log.w("BydHudArchive", FailureDiagnostics.format(error, id, "save-outcome"));
+        }
     }
 
     private static boolean hasOutcome(String id, String expected) {

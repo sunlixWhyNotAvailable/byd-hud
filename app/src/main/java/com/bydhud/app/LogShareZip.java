@@ -61,6 +61,10 @@ final class LogShareZip {
 
     private static final Set<String> UNCERTAIN_EXPORT_PINS = ConcurrentHashMap.newKeySet();
 
+    static void releaseResolvedPin(String operationId, List<String> days) {
+        if (UNCERTAIN_EXPORT_PINS.remove(operationId)) NavigationLogStorage.unpinExportDays(days);
+    }
+
     enum CollectionOutcome { FULL, PARTIAL, FAILED, UNKNOWN }
 
     static final class Result {
@@ -165,7 +169,8 @@ final class LogShareZip {
         }
     }
 
-    static Result createIndependent(Context context, List<String> days, String uploadId, String operationId) {
+    static Result createIndependent(Context context, List<String> days, String uploadId, String operationId,
+            LogMailboxSnapshot mailbox) {
         File job = null;
         boolean pinned = false;
         Exception prepareRetryable = null;
@@ -216,6 +221,7 @@ final class LogShareZip {
                     sources.put(source);
                 }
                 JSONObject health = freezeIncidentSources(context, days, job, sources, omissions);
+                if (mailbox != null) mailbox.writeTo(health);
                 JSONObject input = new JSONObject()
                         .put("sources", sources).put("reports", reports).put("health", health)
                         .put("checkpoint", checkpoint).put("days", new org.json.JSONArray(days))
@@ -248,7 +254,7 @@ final class LogShareZip {
                     new File(result.getString("file")), result.optString("detail"), result.optBoolean("incompleteReports"));
         } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException error) {
             Log.e(TAG, "shell export result unknown id=" + operationId, error);
-            if (pinned) {
+            if (pinned && !ShellWorkClient.exportDetached(context)) {
                 UNCERTAIN_EXPORT_PINS.add(operationId);
                 pinned = false;
             }
@@ -264,7 +270,7 @@ final class LogShareZip {
             }
             if (retain) {
                 Log.e(TAG, "shell export interrupted with persisted request id=" + operationId, error);
-                if (pinned) {
+                if (pinned && !ShellWorkClient.exportDetached(context)) {
                     UNCERTAIN_EXPORT_PINS.add(operationId);
                     pinned = false;
                 }
@@ -757,7 +763,7 @@ final class LogShareZip {
         }
     }
 
-    private static NavigatorPatchReportStore.ExportResult writeZip(
+    static NavigatorPatchReportStore.ExportResult writeZip(
             File part, List<SnapshotFile> files, Context context, JSONObject reportSnapshot)
             throws IOException {
         byte[] buffer = new byte[BUFFER_BYTES];

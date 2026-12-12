@@ -21,13 +21,14 @@ final class CruiseTrafficLight {
     private long discardedThroughMs = -1;
 
     static final class Event {
-        final String kind, id;
+        final String kind, id, routeState;
         final long generation, sequence, sourceMs;
         final boolean valid;
         final long meters, seconds;
 
         Event(String kind, String id, long generation, long sequence, long sourceMs,
-                boolean valid, long meters, long seconds) {
+                boolean valid, long meters, long seconds, String routeState) {
+            this.routeState = routeState;
             this.kind = kind;
             this.id = id;
             this.generation = generation;
@@ -53,6 +54,7 @@ final class CruiseTrafficLight {
         final String id;
         long order;
         long lifecycleMs = -1;
+        long endedMs = -1;
         long metricMs = -1;
         long meters = -1;
         long seconds = -1;
@@ -75,6 +77,16 @@ final class CruiseTrafficLight {
             generation = event.generation;
         }
         sequence = event.sequence;
+        if ("active".equals(event.routeState)) {
+            // A route notification can precede the local navigation lifecycle callback.
+            discardedThroughMs = Math.max(discardedThroughMs, event.sourceMs);
+            cameras.values().removeIf(c -> c.lifecycleMs <= discardedThroughMs && c.metricMs <= discardedThroughMs);
+            for (Camera c : cameras.values()) {
+                if (c.lifecycleMs <= discardedThroughMs) c.active = false;
+                if (c.metricMs <= discardedThroughMs) c.meters = c.seconds = -1;
+            }
+            return true;
+        }
         if ("coverage".equals(event.kind) || "sound".equals(event.kind)) return true;
         Camera camera = cameras.get(event.id);
         if (camera == null) {
@@ -89,7 +101,13 @@ final class CruiseTrafficLight {
             camera = new Camera(event.id);
             cameras.put(event.id, camera);
         }
-        if ("repository".equals(event.kind)) {
+        if ("end".equals(event.kind)) {
+            camera.endedMs = Math.max(camera.endedMs, event.sourceMs);
+            if (camera.metricMs <= camera.endedMs) camera.meters = camera.seconds = -1;
+            if (camera.lifecycleMs <= camera.endedMs) camera.active = false;
+        } else if (event.sourceMs <= camera.endedMs) {
+            return false;
+        } else if ("repository".equals(event.kind)) {
             if (event.sourceMs >= camera.metricMs) {
                 camera.metricMs = event.sourceMs;
                 camera.meters = event.valid ? event.meters : -1;
@@ -100,8 +118,6 @@ final class CruiseTrafficLight {
             if ("start".equals(event.kind)) {
                 if (!camera.active) camera.order = ++activationOrder;
                 camera.active = true;
-            } else if ("end".equals(event.kind)) {
-                camera.active = false;
             }
         }
         return true;

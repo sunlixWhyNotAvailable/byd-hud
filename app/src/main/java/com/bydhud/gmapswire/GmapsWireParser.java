@@ -142,6 +142,7 @@ public final class GmapsWireParser {
         }
 
         List<Field> route = parse(routeBytes);
+        result.put("routeRevision", firstVarint(route, 1, -1L));
         List<byte[]> routeLegBytes = allBytes(route, 2);
         if (routeLegBytes.isEmpty()) return shape(result, "route_without_state");
         if (routeLegBytes.size() > MAX_ROUTE_LEGS) throw new IOException("too many route legs");
@@ -152,7 +153,6 @@ public final class GmapsWireParser {
         List<byte[]> steps = currentLeg.steps;
         int currentIndex = currentLeg.currentIndex;
         shape(result, "route_state");
-        result.put("routeRevision", firstVarint(route, 1, -1L));
         result.put("routeLegCount", routeLegs.size());
         result.put("stepCount", steps.size());
         result.put("currentStepIndex", currentIndex);

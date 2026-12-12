@@ -45,6 +45,10 @@ final class ShellWorkExports {
             if (prepareRetryable != null) awaitFailure.addSuppressed(prepareRetryable);
             throw awaitFailure;
         }
+        return configurationResult(job, completed);
+    }
+
+    static VehicleConfigurationZip.Result configurationResult(File job, JSONObject completed) throws Exception {
         List<File> volumes = new ArrayList<>();
         for (String path : ShellWorkEntryPoint.strings(completed.getJSONArray("volumes")))
             volumes.add(ShellWorkFiles.inside(job, path));
@@ -65,7 +69,7 @@ final class ShellWorkExports {
     }
 
     static SentryLogUploader.Result upload(Context context, File archive, List<String> days,
-            String id, SentryLogReport report) throws Exception {
+            String id, SentryLogReport report, LogMailboxSnapshot mailbox) throws Exception {
         String workId = uploadWorkId(id);
         File job = ShellWorkClient.job(context, "upload", workId);
         Exception prepareRetryable = null;
@@ -73,6 +77,7 @@ final class ShellWorkExports {
             JSONObject input = new JSONObject().put("operation", id)
                     .put("archive", archive.getPath()).put("days", new JSONArray(days))
                     .put("title", report.getTitle()).put("comment", report.getComment());
+            if (mailbox != null) mailbox.writeTo(input);
             try {
                 ShellWorkClient.prepare(context, "upload", workId, input);
             } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
@@ -91,6 +96,10 @@ final class ShellWorkExports {
             if (prepareRetryable != null) awaitFailure.addSuppressed(prepareRetryable);
             throw awaitFailure;
         }
+        return uploadResult(result);
+    }
+
+    static SentryLogUploader.Result uploadResult(JSONObject result) throws Exception {
         return new SentryLogUploader.Result(result.getBoolean("sent"), result.optString("event"),
                 result.optString("detail"), result.optBoolean("deliveryUnconfirmed"));
     }

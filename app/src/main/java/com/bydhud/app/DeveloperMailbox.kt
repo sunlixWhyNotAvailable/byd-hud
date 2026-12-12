@@ -77,6 +77,7 @@ internal object DeveloperMailbox {
     val nickname get() = state?.name.orEmpty()
     val vehicleDescription get() = state?.description.orEmpty()
     val active get() = state?.active==true && !withdrawing
+    fun logExportSnapshot() = LogMailboxSnapshot.capture(ready, state, withdrawing)
     val announcements get() = state?.news==true
     val banner get() = state?.banner==true
     var ready by mutableStateOf(false)
@@ -443,8 +444,35 @@ internal object DeveloperMailbox {
     fun setRead(ids: Set<String>,value: Boolean) = edit("read-local",false) { store.setRead(ids,value) }
     fun trash(ids: Set<String>,value: Boolean) = edit("folder") { store.folder(ids,if(value) "trash" else "restore") }
     fun deleteFromTrash(ids: Set<String>) = edit("purge") { store.folder(ids,"purge") }
-    fun send(subject: String,body: String, saved: ()->Unit) = edit("queue-send") {
-        if(store.enqueue(subject,body,System.currentTimeMillis())) { log("stage=send/queued"); main.post(saved) }
+    var pendingDraft by mutableStateOf<String?>(null)
+        private set
+
+    fun send(id: String,subject: String,body: String) {
+        if(pendingDraft!=null) return
+        pendingDraft=id
+        local.execute {
+            try {
+                val now=System.currentTimeMillis()
+                val queued=store.enqueue(subject,body,now,id)
+                publish()
+                if(queued) {
+                    log("stage=send/queued")
+                    main.post { status=""; automaticBlocked=false; sync() }
+                } else {
+                    val account=store.account()
+                    val reason=when {
+                        account?.active!=true -> MailFailure("queue-send","consent_inactive")
+                        account.sendAfter>now -> MailFailure("queue-send","send_quota",
+                            waitSeconds=(account.sendAfter-now+999)/1000)
+                        !MailStore.validText(subject,200) || !MailStore.validText(body,4000) ->
+                            MailFailure("queue-send","invalid_draft")
+                        else -> MailFailure("queue-send","draft_conflict")
+                    }
+                    failed("queue-send",reason)
+                }
+            } catch(e: Exception) { failed("queue-send",e) }
+            finally { main.post { pendingDraft=null } }
+        }
     }
 
     private fun log(event: String) = AppEventLogger.event(ctx,"developer-mail $event ${syncTrace.get().orEmpty()} utc=${java.time.Instant.now()} elapsedMs=${MailEvents.monotonic()}")
@@ -454,6 +482,8 @@ internal object DeveloperMailbox {
         log("stage=${f?.stage ?: stage} reason=${f?.reason ?: "local_error"} http=${f?.status ?: 0} request=${f?.request.orEmpty()} waitSeconds=${f?.waitSeconds ?: 0} ${f?.detail.orEmpty()} causes=$stack")
         val l=language()
         val message=when(f?.reason) {
+            "invalid_draft" -> l.choose("Перевірте тему й текст листа","Check the subject and message","Проверьте тему и текст письма")
+            "draft_conflict" -> l.choose("Чернетка з іншим текстом уже в черзі","This draft was queued with different text","Этот черновик уже в очереди с другим текстом")
             "dilink_empty" -> l.choose("Авто повернуло порожній DiLink ID","The vehicle returned an empty DiLink ID","Автомобиль вернул пустой DiLink ID")
             "dilink_denied" -> l.choose("Немає доступу до DiLink ID","Access to DiLink ID was denied","Нет доступа к DiLink ID")
             "dilink_unavailable" -> l.choose("Не вдалося прочитати DiLink ID","DiLink ID could not be read","Не удалось прочитать DiLink ID")

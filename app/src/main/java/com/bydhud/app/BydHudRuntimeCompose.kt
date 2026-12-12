@@ -5376,6 +5376,10 @@ private fun OperationProgressStack(
                 StorageLogSharePhase.UPLOADING -> shareCopy.uploading
                 StorageLogSharePhase.SENT -> shareCopy.success
                 StorageLogSharePhase.FAILED -> shareCopy.failure
+                    StorageLogSharePhase.OUTCOME_UNKNOWN -> language.choose(
+                        "Результат невідомий", "Outcome unknown", "Результат неизвестен")
+                    StorageLogSharePhase.ARCHIVE_READY -> language.choose(
+                        "Архів готовий", "Archive ready", "Архив готов")
                 StorageLogSharePhase.DELIVERY_UNCONFIRMED -> language.choose(
                     "Доставку не підтверджено", "Delivery not confirmed", "Доставка не подтверждена")
                 StorageLogSharePhase.CANCELLING -> language.choose("Зупинення", "Stopping", "Остановка")
@@ -5448,6 +5452,12 @@ private fun OperationProgressStack(
                 stopActionText = if (state.destination == ArchiveExportDestination.SAVE_AS) {
                     language.choose("Скасувати", "Cancel", "Отмена")
                 } else "",
+                    primaryActionText = if (state.phase == StorageLogSharePhase.ARCHIVE_READY) {
+                        if (state.destination == ArchiveExportDestination.SAVE_AS)
+                            language.choose("Зберегти як…", "Save as…", "Сохранить как…")
+                        else language.choose("Поділитися", "Share", "Поделиться")
+                    } else "",
+                    onPrimary = { StorageLogShareWorkflow.useRecoveredArchive(state.operationId) },
                 onStop = { onCancelShare(state.operationId) },
                 onClose = { onCloseShare(state.operationId) }
             ))
@@ -5461,6 +5471,8 @@ private fun OperationProgressStack(
                 ConfigurationExportPhase.ARCHIVING -> language.choose("Архівування", "Archiving", "Архивирование")
                 ConfigurationExportPhase.READY, ConfigurationExportPhase.WAITING_FOR_SHARE ->
                     language.choose("Готово", "Ready", "Готово")
+                ConfigurationExportPhase.OUTCOME_UNKNOWN -> language.choose(
+                    "Результат невідомий", "Outcome unknown", "Результат неизвестен")
                 ConfigurationExportPhase.EXPIRED -> language.choose("Строк минув · архів недоступний", "Expired · archive unavailable", "Срок истёк · архив недоступен")
                 ConfigurationExportPhase.FAILED -> language.choose("Помилка експорту", "Export failed", "Ошибка экспорта")
                 ConfigurationExportPhase.CANCELLING -> language.choose("Скасування", "Cancelling", "Отмена")
@@ -5475,7 +5487,9 @@ private fun OperationProgressStack(
                     else -> language.choose("Не вдалося зберегти", "Save failed", "Не удалось сохранить")
                 }
             }
-            val summary = if (busy) state.detail.ifBlank { state.currentFile } else if (state.expiresAtEpochMs > 0) {
+            val summary = if (state.phase == ConfigurationExportPhase.OUTCOME_UNKNOWN)
+                language.choose("Перевіримо після відновлення зв’язку", "Checking again on reconnect", "Проверим после восстановления связи")
+            else if (busy) state.detail.ifBlank { state.currentFile } else if (state.expiresAtEpochMs > 0) {
                 val deadline = configurationExportDateTime(state.expiresAtEpochMs)
                 language.choose("Видалення: $deadline", "Deletion: $deadline", "Удаление: $deadline")
             } else language.choose("Щоб поділитися, сформуйте новий архів.", "Create a new archive to share it.", "Для отправки сформируйте новый архив.")
@@ -5704,7 +5718,7 @@ private fun storageLogShareBusy(phase: StorageLogSharePhase): Boolean = when (ph
     StorageLogSharePhase.SAVING_DOCUMENT -> true
     StorageLogSharePhase.WAITING_FOR_SHARE, StorageLogSharePhase.READY, StorageLogSharePhase.OVERSIZED, StorageLogSharePhase.SENT,
     StorageLogSharePhase.FAILED, StorageLogSharePhase.DELIVERY_UNCONFIRMED, StorageLogSharePhase.CANCELLED,
-    StorageLogSharePhase.SAVE_RESULT -> false
+    StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY, StorageLogSharePhase.SAVE_RESULT -> false
 }
 
 private fun storageLogSharePreparationBusy(phase: StorageLogSharePhase): Boolean = when (phase) {
@@ -5715,7 +5729,7 @@ private fun storageLogSharePreparationBusy(phase: StorageLogSharePhase): Boolean
     StorageLogSharePhase.WAITING_FOR_SHARE, StorageLogSharePhase.READY,
     StorageLogSharePhase.UPLOADING, StorageLogSharePhase.SENT,
     StorageLogSharePhase.FAILED, StorageLogSharePhase.DELIVERY_UNCONFIRMED, StorageLogSharePhase.CANCELLED,
-    StorageLogSharePhase.SAVE_RESULT -> false
+    StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY, StorageLogSharePhase.SAVE_RESULT -> false
 }
 
 private fun configurationExportBusy(phase: ConfigurationExportPhase): Boolean = when (phase) {

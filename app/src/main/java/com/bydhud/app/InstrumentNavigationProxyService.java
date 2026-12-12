@@ -133,9 +133,51 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private volatile boolean stopped;
     private IBinder.DeathRecipient clientDeath;
     private final Runnable recoverClient = this::recoverClient;
+    private static final long[] RECOVERY_DELAYS = {2_000L, 5_000L, 10_000L, 30_000L, 60_000L};
+    private int recoveryStep;
+    private int busyAttempts;
+    private String lastRequestFailure = "";
+    private int requestFailures;
+    private boolean listeningForWake;
+    private final android.content.BroadcastReceiver recoveryWake = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) restartRecovery();
+        }
+    };
+
+    // Registration, wake and all retry timers run on the recovery handler.
+    private void restartRecovery() {
+        if (stopped || connected || !recoveryEnabled) return;
+        recoveryHandler.removeCallbacks(recoverClient);
+        recoveryStep = 0;
+        lastRequestFailure = "";
+        requestFailures = 0;
+        if (!listeningForWake) {
+            try {
+                systemContext.registerReceiver(recoveryWake, new android.content.IntentFilter(Intent.ACTION_SCREEN_ON));
+                listeningForWake = true;
+            } catch (RuntimeException error) { Log.w(TAG, "Recovery wake listener", error); }
+        }
+        recoveryHandler.post(recoverClient);
+    }
+
+    private void stopRecoveryTimer() {
+        recoveryHandler.removeCallbacks(recoverClient);
+        recoveryHandler.post(() -> {
+            if (!stopped && !connected && recoveryEnabled) return;
+            recoveryStep = 0;
+            busyAttempts = 0;
+            if (!listeningForWake) return;
+            try { systemContext.unregisterReceiver(recoveryWake); }
+            catch (RuntimeException error) { Log.w(TAG, "Recovery wake cleanup", error); }
+            listeningForWake = false;
+        });
+    }
     private final ShellLogcatCapture logcatCapture = new ShellLogcatCapture();
     private final ShellRecoveryCommand recoveryCommand;
     private final Object recoveryLogLock = new Object();
+    private final java.util.concurrent.atomic.AtomicBoolean recoveryDiagnosticTaken =
+            new java.util.concurrent.atomic.AtomicBoolean();
     private final java.util.Map<String, java.lang.Process> workProcesses = new java.util.concurrent.ConcurrentHashMap<>();
 
     InstrumentNavigationProxyService(
@@ -146,7 +188,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         this.allowedUid = allowedUid;
         this.launchToken = launchToken;
         this.appVersionCode = appVersionCode;
-        recoveryCommand = new ShellRecoveryCommand(10_000L, this::logRecovery);
+        recoveryCommand = new ShellRecoveryCommand(10_000L, this::logRecovery, this::collectRecoveryFailure);
         this.systemContext = systemContext;
     }
 
@@ -238,7 +280,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                         connected = client == requestClient && requestClient.asBinder().isBinderAlive();
                     }
                     if (connected) {
-                        recoveryHandler.removeCallbacks(recoverClient);
+                        stopRecoveryTimer();
                         recoveryCommand.cancel("client_connected");
                         logRecovery("client_connected");
                     }
@@ -1974,8 +2016,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         if (!recoveryEnabled) { stop("client died"); return; }
         // The shell runtime and its owned outputs survive. Only Android bindings reattach.
         Log.i(TAG, "client detached; retaining runtime generation=" + generation);
-        recoveryHandler.removeCallbacks(recoverClient);
-        recoveryHandler.post(recoverClient);
+        recoveryHandler.post(this::restartRecovery);
     }
 
     private void recoverClient() {
@@ -2001,7 +2042,10 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     : ProcessBuilder.Redirect.appendTo(commandLog));
             synchronized (operationLock) {
                 if (stopped || connected || !recoveryEnabled) return;
-                recoveryCommand.start(command);
+                if (!recoveryCommand.start(command)) {
+                    busyAttempts++;
+                    return;
+                }
             }
             Intent handoff = new Intent(InstrumentProxyContract.ACTION_CONNECTED)
                     .setComponent(new ComponentName("com.bydhud.app", "com.bydhud.app.InstrumentProxyReceiver"))
@@ -2010,19 +2054,96 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     .putExtra(InstrumentProxyContract.EXTRA_GENERATION, generation)
                     .putExtra(InstrumentProxyContract.EXTRA_NONCE, nonce)
                     .putExtra(InstrumentProxyContract.EXTRA_BINDER, new InstrumentProxyBinder(asBinder()));
+            if (connected || stopped || !recoveryEnabled) return;
             systemContext.sendBroadcast(handoff);
-            logRecovery("handoff_requested");
+            lastRequestFailure = "";
+            requestFailures = 0;
+            if (recoveryStep == 0 || busyAttempts != 0) {
+                logRecovery("handoff_requested busySkipped=" + busyAttempts);
+                busyAttempts = 0;
+            }
         } catch (Exception error) {
-            Log.w(TAG, "background recovery failed", error);
-            logRecovery("request_failed error=" + error.getClass().getSimpleName()
-                    + " message=" + String.valueOf(error.getMessage()).replace('\n', ' ').replace('\r', ' '));
+            String failure = FailureDiagnostics.format(error, "shell-recovery", "request");
+            if (!failure.equals(lastRequestFailure)) {
+                lastRequestFailure = failure;
+                requestFailures = 1;
+                logRecovery("request_failed " + failure);
+                collectRecoveryFailure("request_failed " + failure);
+            } else if (++requestFailures % 10 == 0) {
+                logRecovery("request_failed repeated=" + requestFailures);
+            }
             if (error instanceof PackageManager.NameNotFoundException) { stop("owner removed"); return; }
+        } finally {
+            synchronized (operationLock) {
+                if (!stopped && !connected && recoveryEnabled) {
+                    recoveryHandler.removeCallbacks(recoverClient);
+                    recoveryHandler.postDelayed(recoverClient, RECOVERY_DELAYS[recoveryStep]);
+                    recoveryStep = Math.min(recoveryStep + 1, RECOVERY_DELAYS.length - 1);
+                }
+            }
         }
-        if (!stopped && !connected && recoveryEnabled) recoveryHandler.postDelayed(recoverClient, 2_000L);
     }
 
     boolean isConnected() {
         return connected;
+    }
+
+    private void collectRecoveryFailure(String failure) {
+        if (!recoveryDiagnosticTaken.compareAndSet(false, true)) return;
+        Thread diagnostic = new Thread(() -> {
+            logRecovery("first_failure_context uid=" + Process.myUid() + " pid=" + Process.myPid()
+                    + " androidUser=" + (Process.myUid() / 100000) + " allowedUid=" + allowedUid
+                    + " package=" + systemContext.getPackageName()
+                    + " opPackage=" + systemContext.getOpPackageName() + " " + failure);
+            java.lang.Process process = null;
+            Thread reader = null;
+            try {
+                process = new ProcessBuilder("/system/bin/sh", "-c",
+                        "id; cat /proc/self/attr/current; "
+                        + "logcat -b main -b system -b events -d -t 120 -v threadtime "
+                        + "ActivityManager:I ActivityTaskManager:I '*:S'; "
+                        + "dumpsys activity services com.bydhud.app; dumpsys package com.bydhud.app")
+                        .redirectErrorStream(true).start();
+                java.lang.Process current = process;
+                reader = new Thread(() -> {
+                    try (java.io.InputStream input = current.getInputStream()) {
+                        byte[] buffer = new byte[4096];
+                        int remaining = 64 * 1024;
+                        while (remaining > 0) {
+                            int count = input.read(buffer, 0, Math.min(buffer.length, remaining));
+                            if (count < 0) break;
+                            logRecovery("context " + new String(buffer, 0, count,
+                                    java.nio.charset.StandardCharsets.UTF_8));
+                            remaining -= count;
+                        }
+                        if (remaining == 0) {
+                            logRecovery("context truncated maxBytes=65536");
+                            current.destroyForcibly();
+                        }
+                    } catch (Exception error) {
+                        logRecovery("context_reader_failed " + android.util.Log.getStackTraceString(error));
+                    }
+                }, "shell-recovery-context-reader");
+                reader.setDaemon(true);
+                reader.start();
+                if (!process.waitFor(3_000L, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    logRecovery("context timeoutMs=3000");
+                    process.destroyForcibly();
+                } else logRecovery("context exitCode=" + process.exitValue());
+                reader.join(500L);
+            } catch (Exception error) {
+                logRecovery("context_failed " + android.util.Log.getStackTraceString(error));
+                if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+            } finally {
+                if (process != null) {
+                    if (process.isAlive()) process.destroyForcibly();
+                    try { process.getInputStream().close(); }
+                    catch (java.io.IOException error) { logRecovery("context_close_failed " + error); }
+                }
+            }
+        }, "shell-recovery-context");
+        diagnostic.setDaemon(true);
+        diagnostic.start();
     }
 
     private java.io.File recoveryLogFile() {
@@ -2045,7 +2166,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     private void logRecovery(String event) {
-        String line = "shell_runtime_recovery generation=" + generation + " " + event;
+        String line = "shell_runtime_recovery generation=" + generation + " " + FailureDiagnostics.redact(event);
         Log.i(TAG, line);
         synchronized (recoveryLogLock) {
             try {
@@ -2079,7 +2200,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private void stop(String reason) {
         stopped = true;
         recoveryEnabled = false;
-        recoveryHandler.removeCallbacks(recoverClient);
+        stopRecoveryTimer();
         recoveryCommand.close();
         Bundle capture = logcatCapture.state();
         if (capture.getBoolean("running")) logcatCapture.stop(capture.getString("id", ""));

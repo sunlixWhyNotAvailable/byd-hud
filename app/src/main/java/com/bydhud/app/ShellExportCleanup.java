@@ -20,6 +20,12 @@ final class ShellExportCleanup {
 
     static JSONArray run(Context app, int uid, int version, JSONObject selection,
             Map<String, Process> processes) throws Exception {
+        if (selection.has("unstartedExport")) {
+            // This is a single detached observer, not a sweep. Leave every artifact
+            // in place until the app consumes the result through workState.
+            finishUnstarted(app, uid, version, selection.getString("unstartedExport"), processes);
+            return new JSONArray();
+        }
         JSONArray jobs = selection.getJSONArray("jobs");
         JSONArray paths = selection.getJSONArray("retained");
         if (jobs.length() > 128 || paths.length() > 256) throw new IOException("cleanup_batch_oversized");
@@ -59,6 +65,39 @@ final class ShellExportCleanup {
             results.put(result);
         }
         return results;
+    }
+
+    private static void finishUnstarted(Context app, int uid, int version, String name,
+            Map<String, Process> processes) throws Exception {
+        if (!name.matches("(?:log|upload|configuration)-[A-Za-z0-9_-]{1,80}"))
+            throw new IOException("invalid_cleanup_identity");
+        String type = name.substring(0, name.indexOf('-'));
+        String id = name.substring(type.length() + 1);
+        // Register and launch both acquire this lock. A launch that won the race
+        // owns RUNNING; a later launch will see our terminal state and return.
+        try (ShellWorkFiles.OperationLock admission = ShellWorkFiles.lockOperation(id)) {
+            File control = ShellWorkFiles.controlJob(id);
+            JSONObject request = ShellWorkFiles.readManifest(ExportArtifactFiles.child(control, "request.json"));
+            int boot = ShellWorkEntryPoint.bootCount();
+            if (boot < 0 || !current(request, version, boot, app.getApplicationInfo().sourceDir)
+                    || request.optInt("uid", -1) != uid || !id.equals(request.optString("id"))
+                    || !type.equals(request.optString("type"))
+                    || !ExportArtifactFiles.child(ShellWorkFiles.root(app), name).getAbsolutePath()
+                            .equals(request.optString("artifact")))
+                throw new IOException("ownership_mismatch");
+            Process process = processes.get(id);
+            if (process != null && process.isAlive()) return;
+            try (RandomAccessFile owner = new RandomAccessFile(ExportArtifactFiles.child(control, "owner.lock"), "rw");
+                 FileLock lock = owner.getChannel().tryLock()) {
+                if (lock == null || new File(control, "started.json").exists()) return;
+                String phase = ShellWorkFiles.read(ExportArtifactFiles.child(control, "state.json")).optString("state");
+                if (!"REGISTERING".equals(phase) && !"REGISTERED".equals(phase)) return;
+                InstrumentNavigationProxyService.writeWorkState(control, new JSONObject()
+                        .put("id", id).put("state", "INTERRUPTED")
+                        .put("result", new JSONObject().put("ok", false)
+                                .put("error", "Export interrupted before worker launch (" + phase + ")")));
+            }
+        }
     }
 
     private static void retire(int uid, int version, int boot, String apk,
@@ -139,6 +178,19 @@ final class ShellExportCleanup {
             result.put("reason", "orphan_retired");
         }
         result.put("settled", true).put("state", state.optString("state", "INTERRUPTED"));
+        if (trusted && "upload".equals(type)) {
+            // The owner and operation locks are held and the caller no longer has a
+            // pending workflow. Keep the terminal ID fence without the report text.
+            File manifest = ExportArtifactFiles.child(control, "request.json");
+            JSONObject request = ShellWorkFiles.readManifest(manifest);
+            if (request.has("input") || request.has("workerInput")) {
+                ShellWorkFiles.write(ExportArtifactFiles.child(control, "retired.json"), new JSONObject()
+                        .put("id", id).put("type", type).put("uid", uid).put("retiredAt", System.currentTimeMillis()));
+                request.remove("input");
+                request.remove("workerInput");
+                ShellWorkFiles.write(manifest, request);
+            }
+        }
         cleanCopies(type, control, artifact, removed);
         File shares = ExportArtifactFiles.child(artifact, "cache/log-shares");
         if ("log".equals(type)) {

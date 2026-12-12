@@ -90,10 +90,11 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
     var selected by rememberSaveable { mutableStateOf("") }
     var subject by rememberSaveable { mutableStateOf("") }
     var body by rememberSaveable { mutableStateOf("") }
+    var draftId by rememberSaveable { mutableStateOf("") }
     val letter = mail.letters.find { it.id == selected }
     val ctx = LocalContext.current
     fun back() { if (page == MailPage.List) onClose() else page = MailPage.List }
-    fun draft(title: String) { subject = title; body = ""; page = MailPage.Compose }
+    fun draft(title: String) { draftId = java.util.UUID.randomUUID().toString(); subject = title; body = ""; page = MailPage.Compose }
 
     Dialog(onDismissRequest = { back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         val dialogView=LocalView.current
@@ -269,6 +270,10 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                     }
                 }
                 MailPage.Compose -> {
+                    val queued = mail.letters.any { it.sent && it.id == draftId }
+                    LaunchedEffect(draftId, queued) {
+                        if (queued) { page = MailPage.List; folder = MailFolder.Sent }
+                    }
                     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
                     val wait = mail.waitMillis(now)
                     LaunchedEffect(wait > 0) {
@@ -278,14 +283,14 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(t("Кому: ", "To: ", "Кому: ") + developer, color = p.muted)
-                        MailField(subject, { if (it.codePointCount(0, it.length) <= 200) subject = it }, t("Тема", "Subject", "Тема"), p, true)
-                        MailField(body, { if (it.codePointCount(0, it.length) <= 4000) body = it },
+                        MailField(subject, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 200) subject = it }, t("Тема", "Subject", "Тема"), p, true)
+                        MailField(body, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 4000) body = it },
                             t("Текст листа", "Message body", "Текст письма"), p, false)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         MailButton(t("Надіслати", "Send", "Отправить"), p, true,
-                            enabled = mail.active && wait == 0L && subject.isNotBlank() && body.isNotBlank()) {
-                            mail.send(subject, body) { page = MailPage.List; folder = MailFolder.Sent }
+                            enabled = mail.active && !queued && mail.pendingDraft == null && wait == 0L && subject.isNotBlank() && body.isNotBlank()) {
+                            mail.send(draftId, subject, body)
                         }
                         Text("${body.codePointCount(0, body.length)} / 4000", color = p.muted)
                         if (wait > 0) {

@@ -170,6 +170,9 @@ class MailStoreTest {
         JdbcMailSql(file).use { db ->
             val s=MailStore(db)
             assertEquals(request,s.outgoing())
+            assertTrue(s.enqueue("subject","body",101,request.id))
+            assertFalse(s.enqueue("other","body",102,request.id))
+            assertEquals(listOf(request),s.visible())
             val before=s.account()!!
             s.consent(false)
             s.consent(true)

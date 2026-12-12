@@ -72,7 +72,7 @@ final class NavHudLiveSender {
                 target.lightDiagnostic("cruise_rejected:stale_or_capacity");
                 return;
             }
-            if (!target.maneuverLightTickPending || "end".equals(event.kind)) {
+            if (!target.maneuverLightTickPending || "active".equals(event.routeState) || "end".equals(event.kind)) {
                 target.refreshManeuverLight();
             }
         });

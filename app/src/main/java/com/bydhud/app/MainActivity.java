@@ -2305,6 +2305,11 @@ public final class MainActivity extends ComponentActivity {
 
     static void releaseShareOperation() { SHARE_OPERATION.set(false); }
 
+    static boolean hasPendingShare(String operationId) {
+        PendingShare pending = PENDING_SHARE.get();
+        return pending != null && operationId.equals(pending.operationId);
+    }
+
     static void queueConfigurationShare(List<File> files, String operationId) {
         queuePendingShare(files, Collections.emptyList(), ShareOwner.CONFIGURATION, operationId);
     }

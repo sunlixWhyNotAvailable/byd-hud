@@ -12,7 +12,7 @@ import java.util.Objects;
 
 /** Waze 5.25 only. Hooks run on Waze's main callbacks; native queries use its own scheduler. */
 public final class WazeRouteExport {
-    public static final int PAYLOAD_REVISION = 7;
+    public static final int PAYLOAD_REVISION = 8;
     private static volatile String cameraRouteState = "unknown";
     private static volatile java.lang.reflect.Method setManeuverSeconds;
     private static boolean maneuverTimeErrorLogged;
@@ -31,6 +31,8 @@ public final class WazeRouteExport {
     private static long generation;
     private static boolean queryPending;
     private static long querySerial;
+    private static boolean refreshItemsAfterQuery;
+    private static String lastStepRefreshKey = "";
     private static Runnable queryTimeout;
     private static Runnable retryTask;
     private static final WazeManeuverRecovery recovery = new WazeManeuverRecovery();
@@ -71,6 +73,7 @@ public final class WazeRouteExport {
     public static synchronized void route(Object owner, Object route) {
         try {
             manager = owner;
+            Object previousRoute = sourceRoute;
             sourceRoute = route;
             if (route == null) {
                 reset("no_source_route");
@@ -78,13 +81,34 @@ public final class WazeRouteExport {
             }
             String id = (String) RouteExport.call(route, "getRouteUUID");
             Object line = RouteExport.call(route, "getGeometry");
-            if (id.equals(routeId) && line.equals(geometry)) return;
+            if (id.equals(routeId) && line.equals(geometry)) {
+                if (previousRoute != null && sameRouteInstructions(previousRoute, route)) return;
+                refreshRouteItems();
+                return;
+            }
             routeId = id;
             replaceGeometry(line);
         } catch (Exception e) {
             reset("route_unavailable");
             failed("route", e);
         }
+    }
+
+    private static boolean sameRouteInstructions(Object left, Object right) throws Exception {
+        if (left == right) return true;
+        List<?> before = (List<?>) RouteExport.call(left, "getSegmentsList");
+        List<?> after = (List<?>) RouteExport.call(right, "getSegmentsList");
+        if (before.size() != after.size()) return false;
+        for (int i = 0; i < before.size(); i++) {
+            Object a = before.get(i), b = after.get(i);
+            if (a == b) continue;
+            // ETA/traffic updates alone do not replace the route. These are the
+            // source intervals used to locate and validate its maneuvers.
+            if (!Objects.equals(RouteExport.call(a, "hasLengthMeters"), RouteExport.call(b, "hasLengthMeters"))
+                    || !Objects.equals(RouteExport.call(a, "getLengthMeters"), RouteExport.call(b, "getLengthMeters"))
+                    || !Objects.equals(RouteExport.call(a, "getInstruction"), RouteExport.call(b, "getInstruction"))) return false;
+        }
+        return true;
     }
 
     public static synchronized void geometry(Object owner, Object line) {
@@ -103,6 +127,10 @@ public final class WazeRouteExport {
             return;
         }
         geometry = line;
+        refreshRouteItems();
+    }
+
+    private static void refreshRouteItems() throws Exception {
         maneuvers = new RouteData.Maneuver[0];
         maneuversAvailable = false;
         maneuversComplete = false;
@@ -110,7 +138,10 @@ public final class WazeRouteExport {
         generation++;
         resetRecovery();
         failedStages.clear();
+        // A changed source interval table invalidates the old numeric association.
         currentSegment = nextSegment = currentInstruction = nextInstruction = -1;
+        refreshItemsAfterQuery = false;
+        lastStepRefreshKey = "";
         publish();
         requestItems();
     }
@@ -170,8 +201,33 @@ public final class WazeRouteExport {
         data.putInt("nextInstruction", nextInstruction);
         // Preserve raw indices until their association with NavigationItem is verified on-device.
         data.putString("association", "source_indices");
-        output.step(currentSegment + ":" + nextSegment + ":" + currentInstruction
-                + ":" + nextInstruction, data);
+        String key = currentSegment + ":" + nextSegment + ":" + currentInstruction + ":" + nextInstruction;
+        output.step(key, data);
+        boolean compatible = currentStepMatchesItems();
+        String refreshKey = currentSegment + ":" + currentInstruction;
+        if (compatible) lastStepRefreshKey = "";
+        if (maneuversAvailable && currentSegment >= 0 && currentInstruction >= 0
+                && !refreshKey.equals(lastStepRefreshKey) && !compatible) {
+            lastStepRefreshKey = refreshKey;
+            long token = generation;
+            MAIN.post(() -> {
+                synchronized (WazeRouteExport.class) {
+                    if (token != generation || !active || !refreshKey.equals(lastStepRefreshKey)
+                            || currentStepMatchesItems()) return;
+                    if (queryPending) refreshItemsAfterQuery = true;
+                    else { resetRecovery(); requestItems(); }
+                }
+            });
+        }
+    }
+
+    private static boolean currentStepMatchesItems() {
+        if (currentSegment < 0 || currentInstruction < 0) return false;
+        for (RouteData.Maneuver item : maneuvers) {
+            if (item.instructionSegmentIndex >= currentSegment)
+                return Integer.toString(currentInstruction).equals(item.type);
+        }
+        return false;
     }
 
     private static void reset(String reason) {
@@ -184,6 +240,8 @@ public final class WazeRouteExport {
         maneuversComplete = false;
         routePublished = false;
         routeId = "";
+        refreshItemsAfterQuery = false;
+        lastStepRefreshKey = "";
         currentSegment = nextSegment = currentInstruction = nextInstruction = -1;
         if (output != null) output.clear(reason);
         sourceRoute = null;
@@ -293,8 +351,9 @@ public final class WazeRouteExport {
                 routePublished = false;
                 publish();
             }
-            finishItemsAttempt(token, incomplete || WazeManeuverRecovery.needsRetry(received),
-                    received.length == 0 ? "empty_list" : "response",
+            boolean conflict = !lastStepRefreshKey.isEmpty() && !currentStepMatchesItems();
+            finishItemsAttempt(token, conflict || incomplete || WazeManeuverRecovery.needsRetry(received),
+                    conflict ? "guidance_conflict" : received.length == 0 ? "empty_list" : "response",
                     received.length, available);
         } catch (Exception e) {
             failed("items", e);
@@ -319,6 +378,15 @@ public final class WazeRouteExport {
 
     private static void finishItemsAttempt(long token, boolean retryNeeded, String reason,
             int itemCount, int availableCoordinateCount) {
+        if (token != generation || !active) return;
+        if (refreshItemsAfterQuery) {
+            refreshItemsAfterQuery = false;
+            if (!currentStepMatchesItems()) {
+                resetRecovery();
+                requestItems();
+                return;
+            }
+        }
         long now = SystemClock.uptimeMillis();
         recovery.finishAttempt(now, retryNeeded);
         int attempt = recovery.attempts();

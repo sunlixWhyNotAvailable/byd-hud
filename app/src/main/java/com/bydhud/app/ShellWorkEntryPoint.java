@@ -161,7 +161,8 @@ public final class ShellWorkEntryPoint {
                 File archive = ShellWorkFiles.inside(ShellWorkFiles.controlRoot(), input.getString("archive"));
                 SentryLogUploader.Result result = SentryLogUploader.upload(context, archive,
                         strings(input.getJSONArray("days")), input.getString("operation"),
-                        new SentryLogReport(input.optString("comment", ""), input.getString("title")));
+                        new SentryLogReport(input.optString("comment", ""), input.getString("title")),
+                        LogMailboxSnapshot.readFrom(input));
                 return new JSONObject().put("sent", result.ok).put("event", result.eventId)
                         .put("detail", result.detail).put("deliveryUnconfirmed", result.unconfirmed);
             }

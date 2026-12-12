@@ -27,6 +27,15 @@ public final class GMapsDirectChannelGuidanceTest {
 
         assertTrue(fence.accepts(step1000First, true, "A"));
         assertTrue(fence.accepts(step1000Second, true, "B"));
+        assertTrue(fence.fromPreviousRoute(2, 1, "A"));
+        assertFalse(fence.fromPreviousRoute(2, -1, "A"));
+        assertFalse(fence.fromPreviousRoute(2, 2, "A"));
+        fence.rememberPartial(2, "missing-leg");
+        assertFalse(fence.fromPreviousRoute(2, 2, "missing-leg"));
+        assertEquals(1000, fence.lastAcceptedCurrentStepIndex());
+        assertTrue(fence.fromPreviousRoute(3, 2, "missing-leg"));
+        fence.rememberPartial(-1, "no-revision");
+        assertFalse(fence.fromPreviousRoute(3, 2, "no-revision"));
         assertTrue(fence.accepts(step1000Third, true, "A"));
         assertTrue(fence.accepts(step1000Third, true, "A"));
         assertTrue(fence.accepts(1001, true, "C"));

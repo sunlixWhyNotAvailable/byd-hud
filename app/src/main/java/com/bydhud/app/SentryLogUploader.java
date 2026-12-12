@@ -80,17 +80,17 @@ final class SentryLogUploader {
         return upload(context, archive,
                 "BYD HUD manual navigation log upload",
                 "navigation_logs",
-                days == null ? "" : String.join(",", days), uploadId, null);
+                days == null ? "" : String.join(",", days), uploadId, null, null);
     }
 
     static Result upload(Context context, File archive, List<String> days, String uploadId,
-            SentryLogReport report) {
+            SentryLogReport report, LogMailboxSnapshot mailbox) {
         return upload(context, archive, report.getTitle(), "navigation_logs",
-                days == null ? "" : String.join(",", days), uploadId, report.getComment());
+                days == null ? "" : String.join(",", days), uploadId, report.getComment(), mailbox);
     }
 
     private static Result upload(Context context, File archive, String messageText,
-            String uploadType, String selectedDays, String uploadId, String userComment) {
+            String uploadType, String selectedDays, String uploadId, String userComment, LogMailboxSnapshot mailbox) {
         String validation = validate(BuildConfig.SENTRY_DSN, archive);
         if (!validation.isEmpty()) {
             LogShareZip.deleteArtifact(archive);
@@ -103,7 +103,7 @@ final class SentryLogUploader {
             client = new SentryClient(options);
 
             SentryEvent event = buildManualUploadEvent(
-                    messageText, uploadType, selectedDays, uploadId, userComment);
+                    messageText, uploadType, selectedDays, uploadId, userComment, mailbox);
 
             Hint hint = new Hint();
             // The SDK sends asynchronously; it must not retain a path deleted after a timeout.
@@ -167,11 +167,11 @@ final class SentryLogUploader {
 
     static SentryEvent buildManualUploadEvent(
             String messageText, String uploadType, String selectedDays, String uploadId) {
-        return buildManualUploadEvent(messageText, uploadType, selectedDays, uploadId, null);
+        return buildManualUploadEvent(messageText, uploadType, selectedDays, uploadId, null, null);
     }
 
     static SentryEvent buildManualUploadEvent(String messageText, String uploadType,
-            String selectedDays, String uploadId, String userComment) {
+            String selectedDays, String uploadId, String userComment, LogMailboxSnapshot mailbox) {
         SentryEvent event = new SentryEvent();
         Message message = new Message();
         message.setMessage(messageText);
@@ -190,6 +190,13 @@ final class SentryLogUploader {
         }
         if (userComment != null) {
             event.setExtra("user_comment", userComment);
+        }
+        if (mailbox != null) {
+            event.setTag("mailbox_active", Boolean.toString(mailbox.getActive()));
+            if (mailbox.getActive()) {
+                event.setTag("mailbox_id", mailbox.getId());
+                event.setExtra("mailbox_nickname", mailbox.getNickname());
+            }
         }
         return event;
     }

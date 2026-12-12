@@ -21,6 +21,14 @@ public final class CruiseTrafficLightTest {
         assertEquals(Arrays.asList(id), lights.frame(settings, 1_200).ids);
         lights.accept(event("end", id, 1, 3, 1_300, -1, -1));
         assertFalse(lights.hasActive());
+        lights.accept(event("start", id, 1, 4, 1_450, -1, -1));
+        lights.accept(event("repository", id, 1, 5, 1_300, 87, 10));
+        assertTrue(lights.frame(settings, 1_500).ids.isEmpty());
+        lights.accept(event("repository", id, 1, 6, 1_400, 60, 8));
+        assertEquals(60, lights.frame(settings, 1_500).values[1]);
+        lights.accept(new CruiseTrafficLight.Event("repository", id, 1, 7, 1_600, true, 35, 4, "active"));
+        lights.accept(event("start", id, 1, 8, 1_650, -1, -1));
+        assertTrue(lights.frame(settings, 1_700).ids.isEmpty());
     }
 
     @Test public void lifecycleRanksUpToThreeAndBuildsDistinctNativeGroups() {
@@ -73,6 +81,6 @@ public final class CruiseTrafficLightTest {
 
     private static CruiseTrafficLight.Event event(String kind, String id, long generation,
             long sequence, long at, long meters, long seconds) {
-        return new CruiseTrafficLight.Event(kind, id, generation, sequence, at, true, meters, seconds);
+        return new CruiseTrafficLight.Event(kind, id, generation, sequence, at, true, meters, seconds, "unknown");
     }
 }

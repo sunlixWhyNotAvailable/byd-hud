@@ -114,11 +114,13 @@ internal class MailStore(private val db: MailSql) {
     @Synchronized fun bannerShown(ids: List<String>) = db.atomic {
         for (id in ids) db.exec("UPDATE letter SET notify=0 WHERE id=?",id)
     }
-    @Synchronized fun enqueue(subject: String, body: String, now: Long): Boolean {
+    @Synchronized fun enqueue(subject: String, body: String, now: Long, requestId: String=UUID.randomUUID().toString()): Boolean {
+        val previous=db.rows("SELECT subject,body FROM letter WHERE id=? AND sent=1",requestId).firstOrNull()
+        if(previous!=null) return previous==listOf(subject.trim(),body.trim())
         val a=account() ?: return false
         if (!a.active || a.sendAfter>now || !validText(subject,200) || !validText(body,4000)) return false
         db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery)
-            VALUES(?,?,?,?,1,1,0,'queued')""",UUID.randomUUID().toString(),subject.trim(),body.trim(),now.toString())
+            VALUES(?,?,?,?,1,1,0,'queued')""",requestId,subject.trim(),body.trim(),now.toString())
         return true
     }
     private fun letters(where: String) = db.rows("""SELECT id,subject,body,stamp,sent,seen,trash,news,delivery
