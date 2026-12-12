@@ -18,7 +18,7 @@ android {
         minSdk = 29
         targetSdk = 29
         versionCode = 133
-        versionName = "3.7.2-beta.6"
+        versionName = "3.7.2-beta.5"
         buildConfigField(
             "String",
             "UPDATE_RELEASE_API_URL",
