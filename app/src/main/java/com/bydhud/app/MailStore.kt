@@ -30,7 +30,13 @@ internal class MailStore(private val db: MailSql) {
                 cursor TEXT DEFAULT '', sendAfter INTEGER DEFAULT 0, registerAfter INTEGER DEFAULT 0, registerAttempted INTEGER DEFAULT 0)""")
             db.exec("""CREATE TABLE IF NOT EXISTS letter (id TEXT PRIMARY KEY, serverId TEXT UNIQUE, subject TEXT,
                 body TEXT, stamp INTEGER, sent INTEGER, seen INTEGER, trash INTEGER DEFAULT 0, news INTEGER,
-                delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0)""")
+                delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0,
+                readReceipt TEXT NOT NULL DEFAULT 'new')""")
+            if (db.rows("PRAGMA table_info(letter)").none { it[1] == "readReceipt" }) {
+                db.exec("ALTER TABLE letter ADD COLUMN readReceipt TEXT NOT NULL DEFAULT 'new'")
+                // Previously read letters stay local even if marked unread and opened again.
+                db.exec("UPDATE letter SET readReceipt='closed' WHERE seen=1 OR purged=1")
+            }
             db.exec("CREATE TABLE IF NOT EXISTS control (seq INTEGER PRIMARY KEY AUTOINCREMENT, active INTEGER, news INTEGER)")
             db.exec("CREATE TABLE IF NOT EXISTS folder (seq INTEGER PRIMARY KEY, id TEXT, action TEXT)")
         }
@@ -57,6 +63,7 @@ internal class MailStore(private val db: MailSql) {
         if (!active) {
             db.exec("UPDATE letter SET delivery='held' WHERE delivery='queued'")
             db.exec("UPDATE letter SET notify=0")
+            cancelReadReceipts()
         }
     }
     @Synchronized fun banner(value: Boolean) = db.atomic {
@@ -81,7 +88,10 @@ internal class MailStore(private val db: MailSql) {
         if (firstControl() == null) {
             db.exec("UPDATE account SET active=?,news=CASE WHEN ?='1' THEN ? ELSE news END,epoch=epoch+1",
                 active.bit(),active.bit(),news.bit())
-            if (!active) db.exec("UPDATE letter SET delivery=CASE WHEN delivery='queued' THEN 'held' ELSE delivery END,ack=0,notify=0")
+            if (!active) {
+                cancelReadReceipts()
+                db.exec("UPDATE letter SET delivery=CASE WHEN delivery='queued' THEN 'held' ELSE delivery END,ack=0,notify=0")
+            }
         }
     }
     private fun current(a: MailAccount): Boolean {
@@ -106,6 +116,19 @@ internal class MailStore(private val db: MailSql) {
     @Synchronized fun ackIds() = db.rows("SELECT serverId FROM letter WHERE ack=1 ORDER BY rowid LIMIT 100").map { it[0] }
     @Synchronized fun acknowledged(ids: List<String>) = db.atomic {
         for (id in ids) db.exec("UPDATE letter SET ack=0 WHERE serverId=?",id)
+    }
+    @Synchronized fun unavailable(id: String) {
+        db.exec("UPDATE letter SET ack=0,readReceipt='closed' WHERE serverId=?",id)
+    }
+    private fun cancelReadReceipts() {
+        // Withdrawal also retires unacknowledged deliveries on the server.
+        db.exec("UPDATE letter SET readReceipt='closed' WHERE readReceipt='pending' OR ack=1")
+    }
+    @Synchronized fun pendingReads() = db.rows("""SELECT serverId FROM letter
+        WHERE readReceipt='pending' AND ack=0 AND sent=0 ORDER BY rowid LIMIT 100""").map { it[0] }
+
+    @Synchronized fun finishReads(ids: List<String>) = db.atomic {
+        for (id in ids) db.exec("UPDATE letter SET readReceipt='closed' WHERE serverId=? AND readReceipt='pending'",id)
     }
     @Synchronized fun pendingBanner(): List<MailLetter> =
         if (account()?.let { current(it) && it.banner } == true)
@@ -141,8 +164,21 @@ internal class MailStore(private val db: MailSql) {
     @Synchronized fun cooldown(register: Boolean, until: Long) {
         db.exec(if (register) "UPDATE account SET registerAfter=?" else "UPDATE account SET sendAfter=?",until.toString())
     }
-    @Synchronized fun setRead(ids: Set<String>, read: Boolean) = db.atomic {
-        for (id in ids) db.exec("UPDATE letter SET seen=?,notify=0 WHERE id=? AND sent=0",read.bit(),id)
+    @Synchronized fun setRead(ids: Set<String>, read: Boolean): Boolean = db.atomic {
+        val active = read && account()?.active == true
+        var queued = false
+        for (id in ids) {
+            // The local unread toggle never resets the one-time receipt.
+            if (read && db.rows("""SELECT 1 FROM letter WHERE id=? AND sent=0 AND purged=0
+                    AND seen=0 AND readReceipt='new'""",id).isNotEmpty()) {
+                db.exec("UPDATE letter SET seen=1,notify=0,readReceipt=? WHERE id=?",
+                    if (active) "pending" else "closed",id)
+                queued = active
+            } else {
+                db.exec("UPDATE letter SET seen=?,notify=0 WHERE id=? AND sent=0 AND purged=0",read.bit(),id)
+            }
+        }
+        queued
     }
     @Synchronized fun folder(ids: Set<String>, action: String) = db.atomic {
         for (id in ids) {

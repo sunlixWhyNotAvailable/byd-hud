@@ -70,6 +70,39 @@ class MailStoreTest {
             assertEquals(0,s.acceptPage(s.account()!!,page,"opaque"))
         }
     }
+    @Test fun firstReadSurvivesOfflineTogglesAndWaitsForDeliveryAcrossRestarts() {
+        val file=temp.newFile()
+        val ids=setOf("31","32")
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db); newBox(s)
+            s.acceptPage(s.account()!!,listOf(
+                MailIncoming("31",1,"Personal","Body",false),
+                MailIncoming("32",2,"Announcement","Body",true)),"page")
+            assertTrue(s.setRead(setOf("31"),true))
+            assertTrue(s.setRead(ids,true))
+            s.setRead(ids,false)
+            assertTrue(s.pendingReads().isEmpty())
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db)
+            s.acknowledged(s.ackIds())
+            assertEquals(ids,s.pendingReads().toSet())
+            assertFalse(s.setRead(ids,true))
+            s.finishReads(listOf("31"))
+            assertEquals(listOf("32"),s.pendingReads())
+            s.consent(false)
+            s.completeControl(s.firstControl()!!,2)
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db)
+            s.consent(true)
+            s.completeControl(s.firstControl()!!,3)
+            s.setRead(ids,false)
+            assertFalse(s.setRead(ids,true))
+            assertTrue(s.visible().all { it.read })
+            assertTrue(s.pendingReads().isEmpty())
+        }
+    }
     @Test fun showingOneBatchDoesNotConsumeNewMailAndDismissalDoesNotMarkRead() {
         val file=temp.newFile()
         JdbcMailSql(file).use { db ->

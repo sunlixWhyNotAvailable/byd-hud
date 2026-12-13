@@ -352,7 +352,7 @@ internal object DeveloperMailbox {
         }
     }
     fun receive() { userFetch=true; automaticBlocked=false; eventsBlocked=false; sync() }
-    private fun sync(automatic: Boolean=false) {
+    private fun sync(automatic: Boolean=false, receiptsOnly: Boolean=false) {
         if(!ready || (state==null && !signupPending)) return
         if(!online()) return
         if(automatic && automaticBlocked) return
@@ -370,7 +370,7 @@ internal object DeveloperMailbox {
             var warning: MailFailure?=null
             val reconcile=reconcileRequested.getAndSet(false)
             try {
-                count=exchange.sync(::refreshed,{ warning=it; failed("exchange",it) },{ !withdrawing },reconcile)
+                count=exchange.sync(::refreshed,{ warning=it; failed("exchange",it) },{ !withdrawing },reconcile,receiptsOnly)
             } catch(e: Exception) { error=e; failed("exchange",e); if(reconcile) reconcileRequested.set(true) }
             finally {
                 log("stage=sync/end received=$count failed=${error!=null} warning=${warning?.reason.orEmpty()}")
@@ -441,7 +441,11 @@ internal object DeveloperMailbox {
     }
     fun setNewsEnabled(value: Boolean) = edit("subscription") { if(store.account()?.active==true) store.consent(true,value) }
     fun setBannerEnabled(value: Boolean) = edit("banner",false) { store.banner(value) }
-    fun setRead(ids: Set<String>,value: Boolean) = edit("read-local",false) { store.setRead(ids,value) }
+    fun setRead(ids: Set<String>,value: Boolean) = edit("read-local",false) {
+        if (store.setRead(ids,value)) main.post {
+            if (active && eligible()) sync(automatic=true, receiptsOnly=eventsAdmitted && !controlPending)
+        }
+    }
     fun trash(ids: Set<String>,value: Boolean) = edit("folder") { store.folder(ids,if(value) "trash" else "restore") }
     fun deleteFromTrash(ids: Set<String>) = edit("purge") { store.folder(ids,"purge") }
     var pendingDraft by mutableStateOf<String?>(null)

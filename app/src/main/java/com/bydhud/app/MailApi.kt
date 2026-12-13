@@ -91,7 +91,7 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
                     when (stage) {
                         "register","state","consent" -> require(json.getString("mailboxId")==a.id &&
                             json.getLong("revision")>0 && json.has("active") && json.has("announcements"))
-                        "ack","folder" -> require(json.getBoolean("ok"))
+                        "ack","read","folder" -> require(json.getBoolean("ok"))
                         "send" -> require(json.getString("messageId").matches(messageIdPattern))
                     }
                     log("stage=$stage/response request=$request http=$code durationMs=${MailEvents.monotonic()-began}")
@@ -109,6 +109,7 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
         .put("previousRevision",a.revision).put("active",c.active).put("announcements",c.news))
     fun fetch(a: MailAccount) = call(a,"receive","GET","/messages?cursor="+URLEncoder.encode(a.cursor,"UTF-8"),true)
     fun ack(a: MailAccount, ids: List<String>) = call(a,"ack","POST","/ack",true,JSONObject().put("messageIds",JSONArray(ids)))
+    fun read(a: MailAccount, ids: List<String>) = call(a,"read","POST","/read",true,JSONObject().put("messageIds",JSONArray(ids)))
     fun folder(a: MailAccount, ops: List<MailFolderOp>) = call(a,"folder","POST","/folder",true,
         JSONObject().put("messageIds",JSONArray(ops.map { it.serverId }.distinct())).put("action",ops.first().action))
     fun send(a: MailAccount, letter: MailLetter) = call(a,"send","POST","/messages",true,
@@ -119,7 +120,7 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
 
 internal class MailExchange(private val store: MailStore,private val api: MailApi, private val log: (String)->Unit = {}) {
     fun sync(changed: ()->Unit, warning: (MailFailure)->Unit, mailAllowed: ()->Boolean,
-        reconcile: Boolean = false): Int {
+        reconcile: Boolean = false, receiptsOnly: Boolean = false): Int {
         var received=0
         var conflicts=0
         var checkState=reconcile
@@ -168,30 +169,41 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                     continue
                 }
                 if (!mailAllowed() || !store.valid(a)) return received
-                fun ackPending() {
-                    while (mailAllowed() && store.valid(a)) {
-                        val ids=store.ackIds()
-                        if(ids.isEmpty()) break
-                        try {
+                fun deliver(ids: List<String>, read: Boolean) {
+                    if (!mailAllowed() || !store.valid(a)) return
+                    try {
+                        if (read) {
+                            api.read(a,ids); store.finishReads(ids)
+                            log("stage=read/stored count=${ids.size}")
+                        } else {
                             api.ack(a,ids); store.acknowledged(ids)
                             log("stage=ack/stored messages=${ids.joinToString(",")}")
                         }
-                        catch(e: MailFailure) {
-                            if(e.reason!="message_not_available") throw e
-                            // A subscription change can invalidate only part of an offered page.
-                            for (id in ids) {
-                                if (!mailAllowed() || !store.valid(a)) break
-                                try { api.ack(a,listOf(id)) }
-                                catch(single: MailFailure) { if(single.reason!="message_not_available") throw single; warning(single) }
-                                store.acknowledged(listOf(id))
-                                log("stage=ack/resolved message=$id")
-                            }
+                    } catch (e: MailFailure) {
+                        if (e.reason!="message_not_available") throw e
+                        // The server rejects the entire batch if one delivery is unavailable.
+                        if (ids.size > 1) {
+                            for (id in ids) deliver(listOf(id), read)
+                        } else {
+                            store.unavailable(ids.single())
+                            warning(e)
                         }
                     }
                 }
-                ackPending()
+                fun flushReceipts(read: Boolean) {
+                    while (mailAllowed() && store.valid(a)) {
+                        val ids = if (read) store.pendingReads() else store.ackIds()
+                        if (ids.isEmpty()) break
+                        deliver(ids, read)
+                    }
+                }
+                flushReceipts(read=false)
                 if (!mailAllowed()) return received
                 if (!store.valid(a)) continue
+                if (receiptsOnly && !reconcile) {
+                    flushReceipts(read=true)
+                    return received
+                }
                 val page=api.fetch(a)
                 check(page.getLong("revision")==a.revision)
                 val messages=page.getJSONArray("messages")
@@ -214,7 +226,7 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                 received+=accepted
                 log("stage=receive/stored messages=${items.joinToString(",") { it.id }} added=$accepted more=$more revision=${a.revision}")
                 if(items.isNotEmpty()) changed()
-                ackPending()
+                flushReceipts(read=false)
                 if(more || !store.valid(a)) continue
                 while(mailAllowed() && store.valid(a) && (store.account()?.sendAfter ?: 0)<=System.currentTimeMillis()) {
                     val out=store.outgoing() ?: break
@@ -251,6 +263,7 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                         }
                     }
                 }
+                flushReceipts(read=true)
                 return received
             } catch(e: MailFailure) {
                 if(e.reason=="registration_quota" && e.status==429) {

@@ -38,7 +38,11 @@ or upload this history automatically.
 
 Mail is off until you register. Registration sends the nickname you enter, optional vehicle description, a public mailbox UUID and the DiLink ID to the developer’s HTTPS service. The server uses the vehicle ID for binding and a shared sending quota. The mailbox has a separate access secret, encrypted on the device using Android Keystore. Uninstalling removes local messages and this credential. The vehicle ID cannot restore access.
 
-The service stores the letters you exchange. The device acknowledges delivery after it saves an incoming letter. Opening a letter and marking it read or unread are local actions. Announcements require a separate subscription. Deleting your copy from Trash does not remove the developer's copy.
+The service stores the letters you exchange. The device acknowledges delivery after it saves an incoming letter.
+
+With mail enabled, the first time you open an unread incoming message or mark it as read, the app sends its message ID to the service after delivery is confirmed. The developer sees the read status and the time the service received it. Offline receipts wait for a connection. Withdrawing consent discards pending receipts. Marking a message unread changes only its local status and does not trigger another receipt when you read it again. The update does not report previously read messages.
+
+Announcements require a separate subscription. Deleting your copy from Trash does not remove the developer's copy.
 
 Withdrawing consent immediately stops local exchange and preserves saved letters. If you withdraw while offline, the app sends the change to the service before resuming mail exchange. Renewing consent keeps the same mailbox and restores the saved announcements preference. Messages from the inactive period are not delivered. Mail diagnostics and app exports exclude the mailbox secret, letter contents and the raw DiLink ID read by mail.
 

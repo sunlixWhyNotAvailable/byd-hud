@@ -307,9 +307,9 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(t("Листування з розробником", "Mail with the developer", "Переписка с разработчиком"), color = p.text,
                             fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
-                        Text(t("При підключенні застосунок передає DiLink ID для прив’язки до авто та спільного ліміту. Розробник побачить твій нік, ID скриньки та опис авто, якщо ти його додаси. Згоду можна відкликати, зберігши листи.",
-                            "Setup sends your DiLink ID for vehicle binding and a shared quota. The developer will see your nickname, mailbox ID and any vehicle description you add. You can withdraw consent and keep your messages.",
-                            "При подключении приложение передаёт DiLink ID для привязки к авто и общей квоты. Разработчик увидит твой ник, ID ящика и описание авто, если ты его добавишь. Согласие можно отозвать, сохранив письма."), color = p.muted)
+                        Text(t("При підключенні застосунок передає DiLink ID для прив’язки до авто та спільного ліміту. Розробник побачить твій нік, ID скриньки та опис авто, якщо ти його додаси. Коли ти відкриєш лист або позначиш його прочитаним, розробник отримає одне підтвердження. Позначка «Непрочитане» діє лише на пристрої. Згоду можна відкликати, зберігши листи.",
+                            "Setup sends your DiLink ID for vehicle binding and a shared quota. The developer will see your nickname, mailbox ID and any vehicle description you add. When you open a message or mark it as read, the developer receives one read receipt. Marking it unread only affects this device. You can withdraw consent and keep your messages.",
+                            "При подключении приложение передаёт DiLink ID для привязки к авто и общей квоты. Разработчик увидит твой ник, ID ящика и описание авто, если ты его добавишь. Когда ты откроешь письмо или отметишь его прочитанным, разработчик получит одно подтверждение. Отметка «Непрочитанное» действует только на устройстве. Согласие можно отозвать, сохранив письма."), color = p.muted)
                         if (mail.nickname.isEmpty()) {
                             MailField(nickname, { if (it.codePointCount(0, it.length) <= DeveloperMailbox.MAX_NICKNAME) nickname = it },
                                 t("Нік (обов’язково)", "Nickname (required)", "Ник (обязательно)"), p, true)
