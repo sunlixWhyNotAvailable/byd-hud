@@ -102,7 +102,7 @@ internal object DeveloperMailbox {
             try {
                 store=MailStore(AndroidMailSql(ctx))
                 api=MailApi(URL("https://api.sunlix-heim.com/v1"),"BYD-HUD/"+BuildConfig.VERSION_NAME,MailVault::open,::log)
-                exchange=MailExchange(store,api,::log)
+                exchange=MailExchange(store,api,{ MailVault.seal(MailVehicle.read(ctx)) },::log)
                 publish()
                 main.post { ready=true; schedule() }
             } catch(e: Exception) { failed("storage",e) }
@@ -502,7 +502,7 @@ internal object DeveloperMailbox {
                 (f?.status?.takeIf { it>0 }?.let { " (HTTP $it)" }.orEmpty())
         }
         main.post {
-            if ((!stage.startsWith("events") && f?.status in setOf(400,401,405,413,415)) || f?.reason in setOf("invalid_credentials","mailbox_id_taken","vehicle_mismatch","request_id_conflict"))
+            if ((!stage.startsWith("events") && f?.status in setOf(400,401,405,413,415)) || f?.reason in setOf("invalid_credentials","mailbox_id_taken","vehicle_mismatch","app_mismatch","request_id_conflict"))
                 automaticBlocked=true
             status=message
         }

@@ -196,15 +196,19 @@ class MailStoreTest {
     @Test fun outboundKeepsSameRequestAcrossReopenAndWithdrawalFencesPreviousWork() {
         val file=temp.newFile()
         val request=JdbcMailSql(file).use { db ->
-            val s=MailStore(db); newBox(s)
+            val s=MailStore(db,"3.7.2-beta.5"); newBox(s)
             assertTrue(s.enqueue("subject","body",100))
             s.outgoing()!!
         }
         JdbcMailSql(file).use { db ->
-            val s=MailStore(db)
+            val s=MailStore(db,"3.7.2-beta.6")
             assertEquals(request,s.outgoing())
             assertTrue(s.enqueue("subject","body",101,request.id))
             assertFalse(s.enqueue("other","body",102,request.id))
+            val payload=s.outgoing()!!.submission()
+            assertEquals("byd-hud",payload.getString("appId"))
+            assertEquals("3.7.2-beta.5",payload.getString("appVersion"))
+            assertEquals(request.id,payload.getString("requestId"))
             assertEquals(listOf(request),s.visible())
             val before=s.account()!!
             s.consent(false)
@@ -224,6 +228,41 @@ class MailStoreTest {
             assertEquals("held",s.visible().single().delivery)
             assertEquals(request.body,s.visible().single().body)
             assertNull(s.outgoing())
+        }
+    }
+    @Test fun versionConfirmationPreservesMailboxAndCannotRaceWithdrawal() {
+        val file=temp.newFile()
+        val id=UUID.randomUUID().toString()
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"1.0")
+            s.register(id,"sealed-token","sealed-binding","driver","")
+            s.registered(1)
+            s.reconcile(1,true,false)
+            s.acceptPage(s.account()!!,listOf(MailIncoming("7",5,"Hello","Body",false)),"page")
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"1.1")
+            val a=s.account()!!
+            assertEquals("sealed-binding",a.binding)
+            assertEquals("1.0",a.lastReportedVersion)
+            s.consent(false)
+            s.versionReported(a,a.binding)
+            assertEquals("1.0",s.account()!!.lastReportedVersion)
+            s.completeControl(s.firstControl()!!,2)
+            s.consent(true)
+            s.completeControl(s.firstControl()!!,3)
+            s.versionReported(s.account()!!,s.account()!!.binding)
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"1.0")
+            val a=s.account()!!
+            assertEquals("1.1",a.lastReportedVersion)
+            assertEquals("sealed-binding",a.binding)
+            s.versionReported(a,a.binding)
+            assertEquals(a.copy(lastReportedVersion="1.0"),s.account())
+            assertEquals(id,a.id)
+            assertEquals("page",a.cursor)
+            assertEquals("7",s.visible().single().id)
         }
     }
 }

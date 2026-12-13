@@ -2,6 +2,8 @@ package com.bydhud.app
 
 import java.util.UUID
 
+internal const val MAIL_APP_ID = "byd-hud"
+
 internal interface MailSql {
     fun exec(sql: String, vararg args: String)
     fun rows(sql: String, vararg args: String): List<List<String>>
@@ -9,11 +11,12 @@ internal interface MailSql {
 }
 
 internal data class MailLetter(val id: String, val subject: String, val body: String, val date: Long,
-    val sent: Boolean, val read: Boolean, val trash: Boolean, val announcement: Boolean, val delivery: String)
+    val sent: Boolean, val read: Boolean, val trash: Boolean, val announcement: Boolean, val delivery: String,
+    val appId: String, val appVersion: String)
 internal data class MailAccount(val id: String, val credential: String, val binding: String,
     val name: String, val description: String, val active: Boolean, val news: Boolean,
     val banner: Boolean, val revision: Long, val epoch: Long, val cursor: String, val sendAfter: Long,
-    val registerAfter: Long, val registerAttempted: Boolean)
+    val registerAfter: Long, val registerAttempted: Boolean, val lastReportedVersion: String)
 internal data class MailControl(val sequence: String, val active: Boolean, val news: Boolean)
 internal data class MailFolderOp(val sequence: String, val localId: String, val serverId: String, val action: String)
 internal data class MailIncoming(val id: String, val date: Long, val subject: String, val body: String, val news: Boolean)
@@ -21,30 +24,38 @@ internal data class MailIncoming(val id: String, val date: Long, val subject: St
 private fun Boolean.bit() = if (this) "1" else "0"
 
 // One database per installation, which owns exactly one mailbox. The account primary key enforces that invariant.
-internal class MailStore(private val db: MailSql) {
+internal class MailStore(private val db: MailSql, val appVersion: String = BuildConfig.VERSION_NAME) {
     init {
         db.atomic {
             db.exec("""CREATE TABLE IF NOT EXISTS account (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                 uuid TEXT UNIQUE, credential TEXT, binding TEXT, name TEXT, description TEXT, active INTEGER,
                 news INTEGER DEFAULT 0, banner INTEGER DEFAULT 0, rev INTEGER DEFAULT 0, epoch INTEGER DEFAULT 0,
-                cursor TEXT DEFAULT '', sendAfter INTEGER DEFAULT 0, registerAfter INTEGER DEFAULT 0, registerAttempted INTEGER DEFAULT 0)""")
+                cursor TEXT DEFAULT '', sendAfter INTEGER DEFAULT 0, registerAfter INTEGER DEFAULT 0, registerAttempted INTEGER DEFAULT 0,
+                lastReportedVersion TEXT NOT NULL DEFAULT '')""")
+            if (db.rows("PRAGMA table_info(account)").none { it[1] == "lastReportedVersion" }) {
+                db.exec("ALTER TABLE account ADD COLUMN lastReportedVersion TEXT NOT NULL DEFAULT ''")
+            }
             db.exec("""CREATE TABLE IF NOT EXISTS letter (id TEXT PRIMARY KEY, serverId TEXT UNIQUE, subject TEXT,
                 body TEXT, stamp INTEGER, sent INTEGER, seen INTEGER, trash INTEGER DEFAULT 0, news INTEGER,
                 delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0,
-                readReceipt TEXT NOT NULL DEFAULT 'new')""")
-            if (db.rows("PRAGMA table_info(letter)").none { it[1] == "readReceipt" }) {
+                readReceipt TEXT NOT NULL DEFAULT 'new', appId TEXT NOT NULL DEFAULT '', appVersion TEXT NOT NULL DEFAULT '')""")
+            val columns = db.rows("PRAGMA table_info(letter)").map { it[1] }
+            if ("readReceipt" !in columns) {
                 db.exec("ALTER TABLE letter ADD COLUMN readReceipt TEXT NOT NULL DEFAULT 'new'")
                 // Previously read letters stay local even if marked unread and opened again.
                 db.exec("UPDATE letter SET readReceipt='closed' WHERE seen=1 OR purged=1")
             }
+            // Letters already queued by a legacy build have no known creation version.
+            if ("appId" !in columns) db.exec("ALTER TABLE letter ADD COLUMN appId TEXT NOT NULL DEFAULT ''")
+            if ("appVersion" !in columns) db.exec("ALTER TABLE letter ADD COLUMN appVersion TEXT NOT NULL DEFAULT ''")
             db.exec("CREATE TABLE IF NOT EXISTS control (seq INTEGER PRIMARY KEY AUTOINCREMENT, active INTEGER, news INTEGER)")
             db.exec("CREATE TABLE IF NOT EXISTS folder (seq INTEGER PRIMARY KEY, id TEXT, action TEXT)")
         }
     }
 
-    @Synchronized fun account(): MailAccount? = db.rows("SELECT uuid,credential,binding,name,description,active,news,banner,rev,epoch,cursor,sendAfter,registerAfter,registerAttempted FROM account").firstOrNull()?.let {
+    @Synchronized fun account(): MailAccount? = db.rows("SELECT uuid,credential,binding,name,description,active,news,banner,rev,epoch,cursor,sendAfter,registerAfter,registerAttempted,lastReportedVersion FROM account").firstOrNull()?.let {
         MailAccount(it[0],it[1],it[2],it[3],it[4],it[5]=="1",it[6]=="1",it[7]=="1",it[8].toLong(),
-            it[9].toLong(),it[10],it[11].toLong(),it[12].toLong(),it[13]=="1")
+            it[9].toLong(),it[10],it[11].toLong(),it[12].toLong(),it[13]=="1",it[14])
     }
 
     @Synchronized fun register(id: String, credential: String, binding: String, name: String, description: String) {
@@ -75,7 +86,14 @@ internal class MailStore(private val db: MailSql) {
     }
     @Synchronized fun registering() { db.exec("UPDATE account SET registerAttempted=1") }
     @Synchronized fun remoteState(revision: Long) {
-        db.exec("UPDATE account SET rev=?, binding='',registerAfter=0", revision.toString())
+        db.exec("UPDATE account SET rev=?,registerAfter=0", revision.toString())
+    }
+    @Synchronized fun registered(revision: Long) {
+        db.exec("UPDATE account SET rev=?,registerAfter=0,lastReportedVersion=?",revision.toString(),appVersion)
+    }
+    @Synchronized fun versionReported(a: MailAccount, sealedBinding: String) {
+        if (!current(a)) return
+        db.exec("UPDATE account SET binding=?,lastReportedVersion=? WHERE uuid=?",sealedBinding,appVersion,a.id)
     }
     @Synchronized fun completeControl(control: MailControl, revision: Long) = db.atomic {
         if (revision > 0) remoteState(revision)
@@ -142,13 +160,13 @@ internal class MailStore(private val db: MailSql) {
         if(previous!=null) return previous==listOf(subject.trim(),body.trim())
         val a=account() ?: return false
         if (!a.active || a.sendAfter>now || !validText(subject,200) || !validText(body,4000)) return false
-        db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery)
-            VALUES(?,?,?,?,1,1,0,'queued')""",requestId,subject.trim(),body.trim(),now.toString())
+        db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery,appId,appVersion)
+            VALUES(?,?,?,?,1,1,0,'queued',?,?)""",requestId,subject.trim(),body.trim(),now.toString(),MAIL_APP_ID,appVersion)
         return true
     }
-    private fun letters(where: String) = db.rows("""SELECT id,subject,body,stamp,sent,seen,trash,news,delivery
+    private fun letters(where: String) = db.rows("""SELECT id,subject,body,stamp,sent,seen,trash,news,delivery,appId,appVersion
         FROM letter WHERE $where ORDER BY stamp,rowid""").map {
-        MailLetter(it[0],it[1],it[2],it[3].toLong(),it[4]=="1",it[5]=="1",it[6]=="1",it[7]=="1",it[8])
+        MailLetter(it[0],it[1],it[2],it[3].toLong(),it[4]=="1",it[5]=="1",it[6]=="1",it[7]=="1",it[8],it[9],it[10])
     }
     @Synchronized fun visible() = letters("purged=0")
     @Synchronized fun outgoing() = letters("delivery='queued' AND trash=0 AND purged=0").firstOrNull()

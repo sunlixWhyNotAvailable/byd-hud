@@ -36,7 +36,9 @@ or upload this history automatically.
 
 ## Optional developer mailbox
 
-Mail is off until you register. Registration sends the nickname you enter, optional vehicle description, a public mailbox UUID and the DiLink ID to the developer’s HTTPS service. The server uses the vehicle ID for binding and a shared sending quota. The mailbox has a separate access secret, encrypted on the device using Android Keystore. Uninstalling removes local messages and this credential. The vehicle ID cannot restore access.
+Mail is off until you register. Registration sends your nickname, optional vehicle description, public mailbox UUID, DiLink ID, app ID and app version to the developer’s service over HTTPS. With active consent, BYD HUD repeats this request for the same mailbox when first reporting the version or when it changes. Each new message to the developer includes the app ID and the version used to compose it.
+
+The service uses the DiLink ID to bind the mailbox to your vehicle. Registration limits apply across apps on the vehicle. Sending limits apply separately to each app on that vehicle. BYD HUD encrypts the DiLink ID and a separate access secret using Android Keystore and keeps them while the mailbox is stored on this device. For an older mailbox without a saved DiLink ID, the app reads it from the vehicle and saves it after the server confirms the binding. Uninstalling removes the local copy of the ID, messages and secret. The DiLink ID alone cannot restore access.
 
 The service stores the letters you exchange. The device acknowledges delivery after it saves an incoming letter.
 
