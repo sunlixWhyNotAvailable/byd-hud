@@ -35,8 +35,39 @@ internal class JdbcMailSql(file: File): MailSql, Closeable {
 class MailStoreTest {
     @get:Rule val temp=TemporaryFolder()
     private fun newBox(s: MailStore) {
-        s.register(UUID.randomUUID().toString(),"sealed-token","sealed-binding","driver","")
-        s.remoteState(1)
+        s.register(UUID.randomUUID().toString(),"sealed-token","sealed-binding","driver","",initialNews=false)
+        s.registered(MailServerState(1,true,false,false))
+    }
+    @Test fun anOfflineEditAfterRegistrationSurvivesRestartAndALateConfirmation() {
+        val file=temp.newFile()
+        val id=UUID.randomUUID().toString()
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db)
+            s.register(id,"sealed-token","sealed-binding","driver","")
+            assertTrue(s.account()!!.news)
+            assertNull(s.firstControl())
+            assertFalse(s.valid(s.account()!!))
+            assertTrue(s.registering(s.account()!!))
+            s.consent(true,false)
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db)
+            assertEquals(true,s.account()!!.initialNews)
+            val choice=s.firstControl()!!
+            assertFalse(choice.news)
+            s.registered(MailServerState(1,true,true,false))
+            assertFalse(s.account()!!.news)
+            assertTrue(s.account()!!.server.news)
+            assertEquals(choice,s.firstControl())
+            s.completeControl(choice,MailServerState(2,true,false,false))
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db)
+            assertEquals(id,s.account()!!.id)
+            assertFalse(s.account()!!.news)
+            assertEquals(MailServerState(2,true,false,false),s.account()!!.server)
+            assertNull(s.firstControl())
+        }
     }
     @Test fun pageAndPendingAckSurviveReopenWithoutDuplicateLetterOrBanner() {
         val file=temp.newFile()
@@ -91,12 +122,12 @@ class MailStoreTest {
             s.finishReads(listOf("31"))
             assertEquals(listOf("32"),s.pendingReads())
             s.consent(false)
-            s.completeControl(s.firstControl()!!,2)
+            s.completeControl(s.firstControl()!!,MailServerState(2,false,false,false))
         }
         JdbcMailSql(file).use { db ->
             val s=MailStore(db)
             s.consent(true)
-            s.completeControl(s.firstControl()!!,3)
+            s.completeControl(s.firstControl()!!,MailServerState(3,true,false,false))
             s.setRead(ids,false)
             assertFalse(s.setRead(ids,true))
             assertTrue(s.visible().all { it.read })
@@ -131,7 +162,7 @@ class MailStoreTest {
             val withdrawal=s.firstControl()!!
             assertFalse(withdrawal.active)
             assertFalse(withdrawal.news)
-            s.completeControl(oldGrant,2)
+            s.completeControl(oldGrant,MailServerState(2,true,true,false))
             assertEquals(withdrawal,s.firstControl())
             assertFalse(s.account()!!.active)
             assertTrue(s.account()!!.news)
@@ -143,7 +174,7 @@ class MailStoreTest {
             JdbcMailSql(file).use { db ->
                 val s=MailStore(db); newBox(s)
                 s.consent(true,choice)
-                s.firstControl()?.let { s.completeControl(it,2) }
+                s.firstControl()?.let { s.completeControl(it,MailServerState(2,true,choice,false)) }
                 s.consent(false)
                 assertFalse(s.enqueue("subject","body",100))
             }
@@ -152,8 +183,8 @@ class MailStoreTest {
                 val withdrawal=s.firstControl()!!
                 assertFalse(withdrawal.active)
                 assertFalse(withdrawal.news)
-                s.completeControl(withdrawal,3)
-                s.reconcile(3,false,false)
+                s.completeControl(withdrawal,MailServerState(3,false,false,false))
+                s.reconcile(MailServerState(3,false,false,false))
                 assertFalse(s.account()!!.active)
                 assertEquals(choice,s.account()!!.news)
                 s.consent(true)
@@ -163,8 +194,8 @@ class MailStoreTest {
                 val renewal=s.firstControl()!!
                 assertTrue(renewal.active)
                 assertEquals(choice,renewal.news)
-                s.completeControl(renewal,4)
-                s.reconcile(4,true,choice)
+                s.completeControl(renewal,MailServerState(4,true,choice,false))
+                s.reconcile(MailServerState(4,true,choice,false))
                 assertTrue(s.account()!!.active)
                 assertEquals(choice,s.account()!!.news)
                 s.consent(true,!choice)
@@ -220,10 +251,10 @@ class MailStoreTest {
             val s=MailStore(db)
             val revoke=s.firstControl()!!
             assertFalse(revoke.active)
-            s.completeControl(revoke,2)
+            s.completeControl(revoke,MailServerState(2,false,false,false))
             val renew=s.firstControl()!!
             assertTrue(renew.active)
-            s.completeControl(renew,3)
+            s.completeControl(renew,MailServerState(3,true,false,false))
             assertTrue(s.account()!!.active)
             assertEquals("held",s.visible().single().delivery)
             assertEquals(request.body,s.visible().single().body)
@@ -235,9 +266,8 @@ class MailStoreTest {
         val id=UUID.randomUUID().toString()
         JdbcMailSql(file).use { db ->
             val s=MailStore(db,"1.0")
-            s.register(id,"sealed-token","sealed-binding","driver","")
-            s.registered(1)
-            s.reconcile(1,true,false)
+            s.register(id,"sealed-token","sealed-binding","driver","",initialNews=false)
+            s.registered(MailServerState(1,true,false,false))
             s.acceptPage(s.account()!!,listOf(MailIncoming("7",5,"Hello","Body",false)),"page")
         }
         JdbcMailSql(file).use { db ->
@@ -246,19 +276,20 @@ class MailStoreTest {
             assertEquals("sealed-binding",a.binding)
             assertEquals("1.0",a.lastReportedVersion)
             s.consent(false)
-            s.versionReported(a,a.binding)
+            s.versionReported(a,a.binding,a.server)
             assertEquals("1.0",s.account()!!.lastReportedVersion)
-            s.completeControl(s.firstControl()!!,2)
+            s.completeControl(s.firstControl()!!,MailServerState(2,false,false,false))
             s.consent(true)
-            s.completeControl(s.firstControl()!!,3)
-            s.versionReported(s.account()!!,s.account()!!.binding)
+            s.completeControl(s.firstControl()!!,MailServerState(3,true,false,false))
+            val renewed=s.account()!!
+            s.versionReported(renewed,renewed.binding,renewed.server)
         }
         JdbcMailSql(file).use { db ->
             val s=MailStore(db,"1.0")
             val a=s.account()!!
             assertEquals("1.1",a.lastReportedVersion)
             assertEquals("sealed-binding",a.binding)
-            s.versionReported(a,a.binding)
+            s.versionReported(a,a.binding,a.server)
             assertEquals(a.copy(lastReportedVersion="1.0"),s.account())
             assertEquals(id,a.id)
             assertEquals("page",a.cursor)

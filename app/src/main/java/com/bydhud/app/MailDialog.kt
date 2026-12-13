@@ -90,6 +90,7 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
     var selected by rememberSaveable { mutableStateOf("") }
     var subject by rememberSaveable { mutableStateOf("") }
     var body by rememberSaveable { mutableStateOf("") }
+    var initialNews by rememberSaveable { mutableStateOf(true) }
     var draftId by rememberSaveable { mutableStateOf("") }
     val letter = mail.letters.find { it.id == selected }
     val ctx = LocalContext.current
@@ -320,20 +321,27 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                                 color = p.text, fontWeight = FontWeight.SemiBold)
                         }
                         if (mail.id.isNotEmpty()) Text("ID: " + mail.id, color = p.text, fontSize = 14.sp)
+                        if (mail.id.isEmpty()) {
+                            MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
+                                t("Увімкнено за замовчуванням. Можеш вимкнути оголошення зараз або пізніше в налаштуваннях пошти. Особисті листи надходитимуть і далі.",
+                                    "On by default. You can turn announcements off now or later in Mail settings. You’ll still receive personal messages.",
+                                    "Включены по умолчанию. Можно отключить объявления сейчас или позже в настройках почты. Личные письма продолжат приходить."),
+                                initialNews, mail.ready && !mail.signupPending, p) { initialNews = it }
+                        }
                         if (!mail.active || mail.nickname.isEmpty()) {
                             MailButton(when {
                                 mail.active -> t("Зберегти профіль", "Save profile", "Сохранить профиль")
                                 mail.id.isEmpty() -> t("Згенерувати ID і передати розробнику", "Generate ID and share with developer", "Создать ID и передать разработчику")
                                 else -> t("Відновити згоду", "Renew consent", "Возобновить согласие")
                             }, p, true, enabled = mail.ready && !mail.signupPending && nickname.isNotBlank()) {
-                                mail.confirmProfile(nickname, description)
+                                mail.confirmProfile(nickname, description, initialNews)
                             }
                         }
                         if (mail.active) MailButton(t("Відкликати згоду", "Withdraw consent", "Отозвать согласие"), p, false) {
                             mail.revoke { page = MailPage.List; folder = MailFolder.Inbox }
                         }
                     }
-                    MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
+                    if (mail.id.isNotEmpty()) MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
                         t("Отримувати розсилки розробника для всіх підписаних. Особисті листи надходять незалежно від цієї опції.",
                             "Receive developer announcements sent to all subscribers. Personal messages arrive regardless of this setting.",
                             "Получать рассылки разработчика для всех подписавшихся. Личные письма приходят независимо от этой настройки."),

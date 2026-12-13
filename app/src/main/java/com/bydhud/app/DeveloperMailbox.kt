@@ -173,7 +173,7 @@ internal object DeveloperMailbox {
             state=account; letters=messages
             bannerPending=pendingBanner
             observePower()
-            if(stream!=null && (account?.epoch!=streamEpoch || account.revision!=streamRevision || !active || pending)) {
+            if(stream!=null && (account?.epoch!=streamEpoch || account.revision!=streamRevision || account.server.blocked || !active || pending)) {
                 stopEvents("account-change")
                 if(!active || pending) eventsAdmitted=false
             }
@@ -409,7 +409,7 @@ internal object DeveloperMailbox {
             } catch(e: Exception) { main.post { changingConsent=false }; failed(stage,e) }
         }
     }
-    fun confirmProfile(name: String, description: String) {
+    fun confirmProfile(name: String, description: String, initialNews: Boolean) {
         if(!ready || signupPending || !MailStore.validText(name,MAX_NICKNAME) ||
             '\u0000' in description || description.codePointCount(0,description.length)>MAX_DESCRIPTION) return
         signupPending=true
@@ -417,7 +417,8 @@ internal object DeveloperMailbox {
             try {
                 if(store.account()==null) {
                     val vehicle=MailVehicle.read(ctx)
-                    store.register(UUID.randomUUID().toString(),MailVault.seal(MailVault.newSecret()),MailVault.seal(vehicle),name.trim(),description.trim())
+                    store.register(UUID.randomUUID().toString(),MailVault.seal(MailVault.newSecret()),MailVault.seal(vehicle),
+                        name.trim(),description.trim(),initialNews)
                 } else store.consent(true)
                 main.post { status="" }
             } finally { main.post { signupPending=false } }

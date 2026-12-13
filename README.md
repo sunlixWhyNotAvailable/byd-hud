@@ -108,7 +108,7 @@ The navigator download area offers `Download`, then `Install`. `Installed` can a
 
 Open the envelope in the header and choose `Set up mail`. In `Mail settings`, enter a nickname and, optionally, a vehicle description, then confirm consent. Registration requires a readable DiLink ID. Use `Compose` to write to the developer.
 
-Use `Receive` in `Inbox` to check for mail manually. Automatic receiving works with an internet connection while the tablet screen is on and BYD HUD is visible or its background service is running. Enable `Developer announcements` to get general announcements. The incoming mail pop-up has its own switch. Receiving a letter or tapping to dismiss the pop-up leaves the letter unread.
+Use `Receive` in `Inbox` to check for mail manually. Automatic receiving works with an internet connection while the tablet screen is on and BYD HUD is visible or its background service is running. `Developer announcements` is on by default for new mailboxes. You can turn it off before registering or later in `Mail settings`. Personal messages will still arrive. The incoming mail pop-up has its own switch. Receiving a letter or tapping to dismiss the pop-up leaves the letter unread.
 
 Select letters to mark them read or unread in `Inbox`, or to move them from `Inbox` or `Sent` to `Trash`. In `Trash`, restore selected letters to their original folders or permanently delete the selected copies from your mailbox.
 

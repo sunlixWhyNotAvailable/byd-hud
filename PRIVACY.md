@@ -44,7 +44,7 @@ The service stores the letters you exchange. The device acknowledges delivery af
 
 With mail enabled, the first time you open an unread incoming message or mark it as read, the app sends its message ID to the service after delivery is confirmed. The developer sees the read status and the time the service received it. Offline receipts wait for a connection. Withdrawing consent discards pending receipts. Marking a message unread changes only its local status and does not trigger another receipt when you read it again. The update does not report previously read messages.
 
-Announcements require a separate subscription. Deleting your copy from Trash does not remove the developer's copy.
+Developer announcements are on by default for new mailboxes. You can turn them off before registering or later in Mail settings. Personal messages will still arrive. Deleting your copy from Trash does not remove the developer's copy.
 
 Withdrawing consent immediately stops local exchange and preserves saved letters. If you withdraw while offline, the app sends the change to the service before resuming mail exchange. Renewing consent keeps the same mailbox and restores the saved announcements preference. Messages from the inactive period are not delivered. Mail diagnostics and app exports exclude the mailbox secret, letter contents and the raw DiLink ID read by mail.
 

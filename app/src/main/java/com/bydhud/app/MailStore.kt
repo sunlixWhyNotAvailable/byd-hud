@@ -13,10 +13,14 @@ internal interface MailSql {
 internal data class MailLetter(val id: String, val subject: String, val body: String, val date: Long,
     val sent: Boolean, val read: Boolean, val trash: Boolean, val announcement: Boolean, val delivery: String,
     val appId: String, val appVersion: String)
+internal data class MailServerState(val revision: Long, val active: Boolean, val news: Boolean, val blocked: Boolean)
 internal data class MailAccount(val id: String, val credential: String, val binding: String,
     val name: String, val description: String, val active: Boolean, val news: Boolean,
-    val banner: Boolean, val revision: Long, val epoch: Long, val cursor: String, val sendAfter: Long,
-    val registerAfter: Long, val registerAttempted: Boolean, val lastReportedVersion: String)
+    val banner: Boolean, val server: MailServerState, val epoch: Long, val cursor: String, val sendAfter: Long,
+    val registerAfter: Long, val registerAttempted: Boolean, val lastReportedVersion: String,
+    val initialNews: Boolean?) {
+    val revision get() = server.revision
+}
 internal data class MailControl(val sequence: String, val active: Boolean, val news: Boolean)
 internal data class MailFolderOp(val sequence: String, val localId: String, val serverId: String, val action: String)
 internal data class MailIncoming(val id: String, val date: Long, val subject: String, val body: String, val news: Boolean)
@@ -31,10 +35,17 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
                 uuid TEXT UNIQUE, credential TEXT, binding TEXT, name TEXT, description TEXT, active INTEGER,
                 news INTEGER DEFAULT 0, banner INTEGER DEFAULT 0, rev INTEGER DEFAULT 0, epoch INTEGER DEFAULT 0,
                 cursor TEXT DEFAULT '', sendAfter INTEGER DEFAULT 0, registerAfter INTEGER DEFAULT 0, registerAttempted INTEGER DEFAULT 0,
-                lastReportedVersion TEXT NOT NULL DEFAULT '')""")
-            if (db.rows("PRAGMA table_info(account)").none { it[1] == "lastReportedVersion" }) {
+                lastReportedVersion TEXT NOT NULL DEFAULT '', initialNews INTEGER,
+                serverActive INTEGER, serverNews INTEGER, blocked INTEGER NOT NULL DEFAULT 0)""")
+            val accountColumns = db.rows("PRAGMA table_info(account)").map { it[1] }
+            if ("lastReportedVersion" !in accountColumns) {
                 db.exec("ALTER TABLE account ADD COLUMN lastReportedVersion TEXT NOT NULL DEFAULT ''")
             }
+            // A legacy registration omitted announcements. Never infer its initial choice from a pending edit.
+            if ("initialNews" !in accountColumns) db.exec("ALTER TABLE account ADD COLUMN initialNews INTEGER")
+            if ("serverActive" !in accountColumns) db.exec("ALTER TABLE account ADD COLUMN serverActive INTEGER")
+            if ("serverNews" !in accountColumns) db.exec("ALTER TABLE account ADD COLUMN serverNews INTEGER")
+            if ("blocked" !in accountColumns) db.exec("ALTER TABLE account ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0")
             db.exec("""CREATE TABLE IF NOT EXISTS letter (id TEXT PRIMARY KEY, serverId TEXT UNIQUE, subject TEXT,
                 body TEXT, stamp INTEGER, sent INTEGER, seen INTEGER, trash INTEGER DEFAULT 0, news INTEGER,
                 delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0,
@@ -53,14 +64,19 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
         }
     }
 
-    @Synchronized fun account(): MailAccount? = db.rows("SELECT uuid,credential,binding,name,description,active,news,banner,rev,epoch,cursor,sendAfter,registerAfter,registerAttempted,lastReportedVersion FROM account").firstOrNull()?.let {
-        MailAccount(it[0],it[1],it[2],it[3],it[4],it[5]=="1",it[6]=="1",it[7]=="1",it[8].toLong(),
-            it[9].toLong(),it[10],it[11].toLong(),it[12].toLong(),it[13]=="1",it[14])
+    @Synchronized fun account(): MailAccount? = db.rows("""SELECT uuid,credential,binding,name,description,
+        active,news,banner,rev,epoch,cursor,sendAfter,registerAfter,registerAttempted,lastReportedVersion,
+        COALESCE(initialNews,-1),COALESCE(serverActive,0),COALESCE(serverNews,0),blocked FROM account""").firstOrNull()?.let {
+        val initialNews = when (it[15]) { "1" -> true; "0" -> false; else -> null }
+        val server = MailServerState(it[8].toLong(),it[16]=="1",it[17]=="1",it[18]=="1")
+        MailAccount(it[0],it[1],it[2],it[3],it[4],it[5]=="1",it[6]=="1",it[7]=="1",server,
+            it[9].toLong(),it[10],it[11].toLong(),it[12].toLong(),it[13]=="1",it[14],initialNews)
     }
 
-    @Synchronized fun register(id: String, credential: String, binding: String, name: String, description: String) {
-        db.exec("INSERT INTO account(singleton,uuid,credential,binding,name,description,active) VALUES(1,?,?,?,?,?,1)",
-            id,credential,binding,name,description)
+    @Synchronized fun register(id: String, credential: String, binding: String, name: String, description: String,
+        initialNews: Boolean = true) {
+        db.exec("""INSERT INTO account(singleton,uuid,credential,binding,name,description,active,news,initialNews)
+            VALUES(1,?,?,?,?,?,1,?,?)""",id,credential,binding,name,description,initialNews.bit(),initialNews.bit())
     }
 
     @Synchronized fun consent(active: Boolean, news: Boolean? = null) = db.atomic {
@@ -84,37 +100,47 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
     @Synchronized fun firstControl() = db.rows("SELECT seq,active,news FROM control ORDER BY seq LIMIT 1").firstOrNull()?.let {
         MailControl(it[0],it[1]=="1",it[2]=="1")
     }
-    @Synchronized fun registering() { db.exec("UPDATE account SET registerAttempted=1") }
-    @Synchronized fun remoteState(revision: Long) {
-        db.exec("UPDATE account SET rev=?,registerAfter=0", revision.toString())
+    @Synchronized fun registering(a: MailAccount): Boolean {
+        val now = account() ?: return false
+        if (!now.active || now.revision!=0L || now.epoch!=a.epoch || firstControl()?.active==false) return false
+        db.exec("UPDATE account SET registerAttempted=1")
+        return true
     }
-    @Synchronized fun registered(revision: Long) {
-        db.exec("UPDATE account SET rev=?,registerAfter=0,lastReportedVersion=?",revision.toString(),appVersion)
+    @Synchronized fun registered(state: MailServerState) = db.atomic {
+        applyState(state)
+        db.exec("UPDATE account SET lastReportedVersion=?",appVersion)
     }
-    @Synchronized fun versionReported(a: MailAccount, sealedBinding: String) {
-        if (!current(a)) return
+    @Synchronized fun versionReported(a: MailAccount, sealedBinding: String, state: MailServerState) = db.atomic {
+        if (!current(a)) return@atomic
+        applyState(state)
         db.exec("UPDATE account SET binding=?,lastReportedVersion=? WHERE uuid=?",sealedBinding,appVersion,a.id)
     }
-    @Synchronized fun completeControl(control: MailControl, revision: Long) = db.atomic {
-        if (revision > 0) remoteState(revision)
+    @Synchronized fun completeControl(control: MailControl, state: MailServerState?) = db.atomic {
         db.exec("DELETE FROM control WHERE seq=?", control.sequence)
+        if (state != null) applyState(state)
         if (!control.active) db.exec("UPDATE letter SET ack=0,notify=0")
     }
-    // Adopt a remote withdrawal after state reconciliation. Never silently manufacture a grant.
-    @Synchronized fun reconcile(revision: Long, active: Boolean, news: Boolean) = db.atomic {
-        remoteState(revision)
-        if (firstControl() == null) {
-            db.exec("UPDATE account SET active=?,news=CASE WHEN ?='1' THEN ? ELSE news END,epoch=epoch+1",
-                active.bit(),active.bit(),news.bit())
-            if (!active) {
-                cancelReadReceipts()
-                db.exec("UPDATE letter SET delivery=CASE WHEN delivery='queued' THEN 'held' ELSE delivery END,ack=0,notify=0")
-            }
+    @Synchronized fun reconcile(state: MailServerState) = db.atomic { applyState(state) }
+
+    // Keep the confirmed snapshot separate from later offline choices and the preference saved for renewal.
+    private fun applyState(state: MailServerState) {
+        val previous = checkNotNull(account())
+        db.exec("UPDATE account SET rev=?,serverActive=?,serverNews=?,blocked=?,registerAfter=0",
+            state.revision.toString(),state.active.bit(),state.news.bit(),state.blocked.bit())
+        if (firstControl() != null) return
+        val news = if (state.active) state.news else previous.news
+        if (previous.active!=state.active || previous.news!=news || previous.server.blocked!=state.blocked) {
+            db.exec("UPDATE account SET active=?,news=?,epoch=epoch+1",state.active.bit(),news.bit())
+        }
+        if (!state.active) {
+            cancelReadReceipts()
+            db.exec("UPDATE letter SET delivery=CASE WHEN delivery='queued' THEN 'held' ELSE delivery END,ack=0,notify=0")
         }
     }
     private fun current(a: MailAccount): Boolean {
         val now = account() ?: return false
-        return now.active && now.epoch==a.epoch && now.revision==a.revision && firstControl()==null
+        return now.active && now.revision>0 && !now.server.blocked && now.epoch==a.epoch &&
+            now.revision==a.revision && firstControl()==null
     }
     @Synchronized fun valid(a: MailAccount) = current(a)
 

@@ -89,8 +89,9 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
                 }
                 JSONObject(text.toString()).also { json ->
                     when (stage) {
-                        "register","state","consent" -> require(json.getString("mailboxId")==a.id &&
-                            json.getLong("revision")>0 && json.has("active") && json.has("announcements"))
+                        "register","state","consent" -> require((code==200 || (stage=="register" && code==201)) &&
+                            json.getString("mailboxId")==a.id && json.getLong("revision")>0 &&
+                            json.get("active") is Boolean && json.get("announcements") is Boolean && json.get("blocked") is Boolean)
                         "ack","read","folder" -> require(json.getBoolean("ok"))
                         "send" -> require(json.getString("messageId").matches(messageIdPattern))
                     }
@@ -102,12 +103,18 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
         finally { connection.disconnect() }
     }
 
+    private fun JSONObject.mailState() = MailServerState(getLong("revision"),getBoolean("active"),
+        getBoolean("announcements"),getBoolean("blocked"))
+
     fun register(a: MailAccount, version: String) = call(a,"register","PUT",data=JSONObject()
         .put("appId",MAIL_APP_ID).put("appVersion",version)
-        .put("nickname",a.name).put("description",a.description).put("consent",true).put("dilinkId",decrypt(a.binding)))
-    fun state(a: MailAccount) = call(a,"state","GET")
+        .put("nickname",a.name).put("description",a.description).put("consent",true).put("dilinkId",decrypt(a.binding))
+        .also { data ->
+            if (a.revision==0L) a.initialNews?.let { data.put("announcements",it) }
+        }).mailState()
+    fun state(a: MailAccount) = call(a,"state","GET").mailState()
     fun consent(a: MailAccount, c: MailControl) = call(a,"consent","PUT","/consent",data=JSONObject()
-        .put("previousRevision",a.revision).put("active",c.active).put("announcements",c.news))
+        .put("previousRevision",a.revision).put("active",c.active).put("announcements",c.news)).mailState()
     fun fetch(a: MailAccount) = call(a,"receive","GET","/messages?cursor="+URLEncoder.encode(a.cursor,"UTF-8"),true)
     fun ack(a: MailAccount, ids: List<String>) = call(a,"ack","POST","/ack",true,JSONObject().put("messageIds",JSONArray(ids)))
     fun read(a: MailAccount, ids: List<String>) = call(a,"read","POST","/read",true,JSONObject().put("messageIds",JSONArray(ids)))
@@ -130,20 +137,23 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
     private fun reportVersion(a: MailAccount, stateChecked: Boolean, mailAllowed: ()->Boolean, changed: ()->Unit) {
         if (a.lastReportedVersion == store.appVersion || MailEvents.monotonic() < versionRetryAt) return
         fun allowed() = mailAllowed() && store.valid(a)
-        fun confirmed(state: JSONObject): Boolean {
-            if (!allowed()) return false
-            if (state.getBoolean("blocked")) throw MailFailure("version/state","mailbox_blocked")
-            if (state.getBoolean("active") && state.getLong("revision")==a.revision) return true
-            store.reconcile(state.getLong("revision"),state.getBoolean("active"),state.getBoolean("announcements"))
-            changed()
-            return false
-        }
         try {
-            if (!allowed() || (!stateChecked && !confirmed(api.state(a)))) return
+            if (!allowed()) return
+            if (!stateChecked) {
+                val state=api.state(a)
+                if (state!=a.server || state.news!=a.news || !state.active) {
+                    store.reconcile(state)
+                    changed()
+                }
+                if (state.blocked) throw MailFailure("version/state","mailbox_blocked")
+                if (!state.active || !allowed()) return
+            }
             val binding = a.binding.ifEmpty { readSealedBinding() }
             if (!allowed()) return
             val result = api.register(a.copy(binding=binding),store.appVersion)
-            if (confirmed(result)) store.versionReported(a,binding)
+            store.versionReported(a,binding,result)
+            changed()
+            if (result.blocked) throw MailFailure("version/register","mailbox_blocked")
         } catch (e: Exception) {
             val f = e as? MailFailure
             if (f?.reason in setOf("invalid_credentials","mailbox_blocked","consent_inactive","app_mismatch")) throw e
@@ -169,47 +179,53 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                 if (a.revision==0L) {
                     // A register reply may have been lost before an offline withdrawal.
                     if (control!=null && !control.active) {
-                        try { store.remoteState(api.state(a).getLong("revision")) }
+                        try { store.reconcile(api.state(a)) }
                         catch(e: MailFailure) {
                             if (e.reason!="invalid_credentials") throw e
                             when {
-                                !a.registerAttempted -> store.completeControl(control,0)
+                                !a.registerAttempted -> store.completeControl(control,null)
                                 a.active && a.registerAfter<=System.currentTimeMillis() -> {
                                     // Explicit renewal also resolves a registration whose response was lost.
-                                    store.registered(api.register(a,store.appVersion).getLong("revision"))
+                                    store.registered(api.register(a,store.appVersion))
                                 }
                                 else -> return received // Keep withdrawal until a later state check confirms it.
                             }
                         }
                         continue
                     }
-                    if ((!a.active && control==null) || a.registerAfter>System.currentTimeMillis()) return received
-                    store.registering()
+                    if (!a.active || a.registerAfter>System.currentTimeMillis()) return received
+                    if (!store.registering(a)) continue
                     val registered=api.register(a,store.appVersion)
-                    store.registered(registered.getLong("revision"))
-                    if (!registered.getBoolean("active") && store.firstControl()==null)
-                        store.reconcile(registered.getLong("revision"),false,false)
+                    store.registered(registered)
                     changed()
-                    if (registered.getBoolean("blocked")) throw MailFailure("register","mailbox_blocked")
+                    checkState=false
+                    if (registered.blocked && store.firstControl()?.active!=false) throw MailFailure("register","mailbox_blocked")
                     continue
                 }
                 if (control!=null) {
                     verifiedEpoch=null
                     val result=api.consent(a,control)
-                    store.completeControl(control,result.getLong("revision"))
+                    store.completeControl(control,result)
                     changed()
                     continue
                 }
-                if (checkState && a.revision>0) {
+                if (checkState || a.server.blocked) {
                     checkState=false
                     val s=api.state(a)
-                    store.reconcile(s.getLong("revision"),s.getBoolean("active"),s.getBoolean("announcements"))
+                    store.reconcile(s)
                     changed()
-                    if (s.getBoolean("blocked")) throw MailFailure("state","mailbox_blocked")
-                    if (s.getBoolean("active")) verifiedEpoch=store.account()?.epoch
+                    if (s.blocked) throw MailFailure("state","mailbox_blocked")
+                    if (s.active) verifiedEpoch=store.account()?.epoch
                     continue
                 }
                 if (!mailAllowed() || !store.valid(a)) return received
+                // Drain withdrawals and verify the server grant before reporting a changed version.
+                // A queued letter may carry an older version and must keep its original request body.
+                if (!receiptsOnly || reconcile) {
+                    reportVersion(a,verifiedEpoch==a.epoch,mailAllowed,changed)
+                    if (!mailAllowed()) return received
+                    if (!store.valid(a)) continue
+                }
                 fun deliver(ids: List<String>, read: Boolean) {
                     if (!mailAllowed() || !store.valid(a)) return
                     try {
@@ -305,7 +321,6 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                     }
                 }
                 flushReceipts(read=true)
-                reportVersion(a,verifiedEpoch==a.epoch,mailAllowed,changed)
                 return received
             } catch(e: MailFailure) {
                 if(e.reason=="registration_quota" && e.status==429) {
@@ -313,14 +328,12 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                     changed()
                 }
                 if(e.reason=="revision_conflict" && conflicts++<2) {
-                    val s=api.state(a)
-                    store.reconcile(s.getLong("revision"),s.getBoolean("active"),s.getBoolean("announcements"))
+                    store.reconcile(api.state(a))
                     changed()
                     continue
                 }
                 if(e.reason=="consent_inactive" && store.firstControl()==null) {
-                    val s=api.state(a)
-                    store.reconcile(s.getLong("revision"),s.getBoolean("active"),s.getBoolean("announcements"))
+                    store.reconcile(api.state(a))
                     changed()
                 }
                 throw e
