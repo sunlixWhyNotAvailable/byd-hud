@@ -2121,8 +2121,13 @@ final class NavHudLiveSender {
 
                     @Override
                     public void onLog(String message) {
-                        String line = "waze_direct " + normalizeString(message);
-                        eventWazeDirectSession("channel", message);
+                        DirectSessionLog session = wazeDirectSession;
+                        String detail = normalizeString(message);
+                        boolean recorded = session != null && session.event("channel", detail);
+                        if (recorded && (detail.startsWith("routing sequence=") || detail.startsWith("routing_next:")
+                                || detail.startsWith("lanes preserved ") || detail.equals("callback success=getTemplate"))
+                                && !HudPrefs.isDetailedDebugArtifactsEnabled(context)) return;
+                        String line = "waze_direct " + detail;
                         Log.i(TAG, line);
                         WazeCaptureDebugWriter.get().appEvent(
                                 context, "nav_live " + line);
@@ -3919,13 +3924,13 @@ final class NavHudLiveSender {
     private void logWazeDirectTiming(WazeRouteTiming.Frame timing,
             long tbtDispatchElapsedMs, long hudDispatchElapsedMs,
             boolean tbtDispatched, boolean hudDispatched) {
-        if (timing == null || !timing.shouldLog(
-                HudPrefs.isDetailedDebugArtifactsEnabled(context),
-                tbtDispatchElapsedMs, hudDispatchElapsedMs)) {
-            return;
+        if (timing == null) return;
+        if (HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+            log(timing.line(tbtDispatchElapsedMs, hudDispatchElapsedMs, tbtDispatched, hudDispatched));
+        } else {
+            String summary = timing.summary(tbtDispatchElapsedMs, hudDispatchElapsedMs);
+            if (summary != null) log(summary);
         }
-        log(timing.line(tbtDispatchElapsedMs, hudDispatchElapsedMs,
-                tbtDispatched, hudDispatched));
     }
 
     private long lastWazeFrameHealthMs, lastMapsFrameHealthMs;

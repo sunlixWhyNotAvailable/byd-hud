@@ -180,6 +180,8 @@ final class HudOutputCoordinator {
     private Runnable mapProfileCalibrationChanged;
     private int navigatorMapMode = HudMapSettings.OFF;
     private long mapRevision = -1L;
+    private int loggedMapMode = -1;
+    private HudMapProfile.Source loggedMapSource;
     private byte[] navigatorMapPng = new byte[0];
     private byte[] nativeMapPayload = new byte[0];
     private boolean nativeMapMayBeVisible;
@@ -1769,6 +1771,8 @@ final class HudOutputCoordinator {
         }
         NavigatorMapCapture.Snapshot snapshot = NavigatorMapCapture.snapshot();
         if (mapRevision != snapshot.revision()) {
+            boolean hadFrame = navigatorMapPng.length != 0;
+            boolean initial = mapRevision < 0;
             mapRevision = snapshot.revision();
             byte[] frame = snapshot.png();
             navigatorMapPng = expectedSource == null || snapshot.source() == expectedSource
@@ -1780,8 +1784,14 @@ final class HudOutputCoordinator {
                 nativeMapClearPending = true;
                 nativeMapAttemptAtMs = -1L;
             }
-            log("navigator_map content revision=" + mapRevision + " bytes="
-                    + navigatorMapPng.length + " mode=" + mode);
+            if (AppEventLogger.routine(context, "navigator_map_frame") || initial
+                    || hadFrame != (navigatorMapPng.length != 0) || mode != loggedMapMode
+                    || loggedMapSource != snapshot.source()) {
+                log("navigator_map content revision=" + mapRevision + " bytes="
+                        + navigatorMapPng.length + " mode=" + mode + " source=" + snapshot.source());
+            }
+            loggedMapMode = mode;
+            loggedMapSource = snapshot.source();
         }
     }
 

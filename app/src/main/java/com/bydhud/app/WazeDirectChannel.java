@@ -156,6 +156,9 @@ public final class WazeDirectChannel {
     private boolean unavailableBindFailureReported;
     private String bindDeferredReason = "";
     private int routingSequence;
+    private int loggedTemplateGeneration = -1, loggedRoutingGeneration = -1, loggedRoutingState = -1;
+    private int loggedNextRaw = Integer.MIN_VALUE, loggedNextLanes, preservedRaw = Integer.MIN_VALUE;
+    private CarText loggedNextRoad, loggedNextCue;
     private Connection connection;
     private ICarApp carApp;
     private IAppManager appManager;
@@ -778,8 +781,15 @@ public final class WazeDirectChannel {
             return;
         }
         Step current = routing.getCurrentStep();
-        log("routing sequence=" + sequence + " current=" + (current != null)
-                + " next=" + (routing.getNextStep() != null));
+        int routingState = (current == null ? 0 : 1) | (routing.getNextStep() == null ? 0 : 2);
+        boolean changed = loggedRoutingGeneration != sessionGeneration || routingState != loggedRoutingState;
+        if (AppEventLogger.routine(context, "waze_routing") || changed) {
+            log("routing sequence=" + sequence + " current=" + (current != null)
+                    + " next=" + (routing.getNextStep() != null));
+        }
+        if (changed) loggedNextRaw = Integer.MIN_VALUE;
+        loggedRoutingGeneration = sessionGeneration;
+        loggedRoutingState = routingState;
         if (current == null) {
             invalidateGuidance(ingress, "routing_current_step_missing");
         } else {
@@ -797,7 +807,7 @@ public final class WazeDirectChannel {
                             step.rawType, step.lanes.hasGuidance, false, null,
                             lightUpdate(step, meters(distance), ingress.elapsedTimeMs)));
         }
-        logNextStep(routing.getNextStep(), "routing_next:" + sequence);
+        logNextStep(routing.getNextStep(), sequence);
     }
 
     private void onBindingLost(int expectedGeneration, Connection source, String reason) {
@@ -1038,6 +1048,8 @@ public final class WazeDirectChannel {
             return;
         }
 
+        loggedRoutingState = -1;
+        preservedRaw = Integer.MIN_VALUE;
         boolean notifyListener = !guidanceUnavailable || guidanceUnavailableReason.isEmpty();
         String safeReason = safeText(reason);
         if (!guidanceUnavailable || guidanceUnavailableReason.isEmpty()) {
@@ -1106,10 +1118,14 @@ public final class WazeDirectChannel {
         repeatedGuidanceUnavailableCount = 0;
         int nextRaw = snapshot.step.rawType;
         if (nextRaw >= 0) lastKnownRawManeuverType = nextRaw;
-        if (snapshot.laneDisposition == WazeTripStateQueue.LANES_PRESERVE
-                && !next.hasLaneGuidance() && navigationFrame.hasLaneGuidance()) {
+        boolean preserving = snapshot.laneDisposition == WazeTripStateQueue.LANES_PRESERVE
+                && !next.hasLaneGuidance() && navigationFrame.hasLaneGuidance();
+        if (!preserving) preservedRaw = Integer.MIN_VALUE;
+        if (preserving) {
             next = next.withLanesFrom(navigationFrame);
-            log("lanes preserved source=trip raw=" + next.getRawManeuverType());
+            if (AppEventLogger.routine(context, "waze_lanes_preserved") || preservedRaw != next.getRawManeuverType())
+                log("lanes preserved source=trip raw=" + next.getRawManeuverType());
+            preservedRaw = next.getRawManeuverType();
         } else if (snapshot.laneDisposition == WazeTripStateQueue.LANES_CLEAR
                 && navigationFrame.hasLaneGuidance()) {
             log("lanes cleared source=waze_ingress");
@@ -1371,16 +1387,19 @@ public final class WazeDirectChannel {
         return out;
     }
 
-    private void logNextStep(Step step, String source) {
-        if (step == null) {
-            log(source + " absent");
-            return;
-        }
-        Maneuver maneuver = step.getManeuver();
-        log(source + " rawType=" + (maneuver == null ? -1 : maneuver.getType())
-                + " road=" + text(step.getRoad())
-                + " cue=" + text(step.getCue())
-                + " lanes=" + (step.getLanes() == null ? 0 : step.getLanes().size()));
+    private void logNextStep(Step step, int sequence) {
+        int raw = step == null ? -2 : step.getManeuver() == null ? -1 : step.getManeuver().getType();
+        int lanes = step == null || step.getLanes() == null ? 0 : step.getLanes().size();
+        CarText road = step == null ? null : step.getRoad();
+        CarText cue = step == null ? null : step.getCue();
+        if (!AppEventLogger.routine(context, "waze_next") && raw == loggedNextRaw && lanes == loggedNextLanes
+                && java.util.Objects.equals(road, loggedNextRoad) && java.util.Objects.equals(cue, loggedNextCue)) return;
+        loggedNextRaw = raw;
+        loggedNextLanes = lanes;
+        loggedNextRoad = road;
+        loggedNextCue = cue;
+        log("routing_next:" + sequence + (step == null ? " absent" : " rawType=" + raw
+                + " road=" + text(road) + " cue=" + text(cue) + " lanes=" + lanes));
     }
 
     private byte[] renderIcon(CarIcon icon, String kind) {
@@ -2822,7 +2841,13 @@ public final class WazeDirectChannel {
                     if (completion != null) completion.run();
                     return;
                 }
-                log("callback success=" + name);
+                if (!"getTemplate".equals(name)) {
+                    log("callback success=" + name);
+                } else {
+                    if (AppEventLogger.routine(context, "waze_template") || loggedTemplateGeneration != sessionGeneration)
+                        log("callback success=getTemplate");
+                    loggedTemplateGeneration = sessionGeneration;
+                }
                 try {
                     if (ingressSuccess != null) ingressSuccess.run(response, ingress);
                     else if (success != null) success.run(response);
@@ -2856,6 +2881,7 @@ public final class WazeDirectChannel {
                     return;
                 }
                 try {
+                    if ("getTemplate".equals(name)) loggedTemplateGeneration = -1;
                     if (success == null && ingressSuccess == null) {
                         log("callback failure=" + name + " detail=" + finalPayload);
                     } else {
