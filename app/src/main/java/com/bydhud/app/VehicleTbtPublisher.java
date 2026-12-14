@@ -732,7 +732,7 @@ final class VehicleTbtPublisher {
                 && pendingPromotion.owner.equals(owner);
     }
 
-    boolean finishHudClaim(HudPromotion claim) {
+    boolean confirmHudClaim(HudPromotion claim) {
         if (pendingPromotion != claim) return false;
         pendingPromotion = null;
         return true;

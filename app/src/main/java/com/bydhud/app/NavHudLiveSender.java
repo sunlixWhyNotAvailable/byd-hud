@@ -6256,13 +6256,15 @@ final class NavHudLiveSender {
                 ownerPackage, sessionGeneration,
                 "hud-promoted:" + safeReason(reason),
                 claimed -> handler.post(() -> {
-                    if (!tbtPublisher.finishHudClaim(promotion) || !isHudOutputOwner(ownerPackage)
+                    // A rejected claim must not let a subsequent TBT frame promote this session.
+                    if (!isHudOutputOwner(ownerPackage)
                             || !acceptsDirectPromotionForTest(
                                     claimed, active,
                                     sourceSwitchInProgress || stopInProgress || runtimeReinitInProgress,
                                     activePackage,
                                     directSessionGeneration(ownerPackage),
-                                    ownerPackage, sessionGeneration)) {
+                                    ownerPackage, sessionGeneration)
+                            || !tbtPublisher.confirmHudClaim(promotion)) {
                         log("direct route promotion rejected or stale package="
                                 + ownerPackage + " session=" + sessionGeneration
                                 + " claimed=" + claimed);
