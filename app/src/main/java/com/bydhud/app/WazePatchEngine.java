@@ -318,7 +318,7 @@ final class WazePatchEngine {
     static final String UNSUPPORTED = "UNSUPPORTED";
     static final int ROUTE_EXPORT_PAYLOAD_REVISION =
             com.bydhud.navexport.WazeRouteExport.PAYLOAD_REVISION;
-    static final int ROUTE_EXPORT_HOOK_COUNT = 13;
+    static final int ROUTE_EXPORT_HOOK_COUNT = 14;
     private static final String STEP_ESTIMATE = "Landroidx/car/app/navigation/model/TravelEstimate";
     private static final String ALERTER_ID = "Lcom/waze/jni/protos/alerters/AlerterId;";
     private static final ImmutableMethodReference STEP_SECONDS = new ImmutableMethodReference(
@@ -1654,6 +1654,10 @@ final class WazePatchEngine {
                 name = "nextStreet";
                 source = Collections.singletonList("Lcom/waze/jni/protos/navigate/NextStreetNameUpdate;");
                 target = Collections.singletonList("Ljava/lang/Object;");
+                break;
+            case "onCurrentEtaSecondsChanged":
+                name = "currentEtaSeconds";
+                source = target = Collections.singletonList("I");
                 break;
             case "onCurrentInstructionChanged":
                 name = "currentInstruction";

@@ -2664,9 +2664,14 @@ public final class WazeDirectChannel {
                 : route.header.producerEpoch + ":" + route.header.routeRevision;
         String indices = ManeuverTrafficLight.wazeStepIdentity(sessionGeneration,
                 route == null ? null : route.header, route == null ? null : route.step, at);
+        ManeuverTrafficLight.Reading reading = step.lightReading(meters, at);
+        if (route != null && ManeuverTrafficLight.unboundWazeStep(route.header, route.step, at)) {
+            // An explicit unavailable step invalidates cached seconds, even for older Waze.
+            reading = new ManeuverTrafficLight.Reading(reading.direction, meters, at, -1, at);
+        }
         return new ManeuverTrafficLight.WazeUpdate(ManeuverTrafficLight.wazeManeuverIdentity(
                 step.rawType, step.roundaboutExit, step.road, step.cue), routeKey, indices,
-                step.lightReading(meters, at));
+                reading);
     }
 
     private void ingestTrip(int expectedGeneration,
@@ -2702,7 +2707,8 @@ public final class WazeDirectChannel {
                 WazeStepData step = steps == null || steps.isEmpty() ? null
                         : WazeStepData.from(steps.get(0),
                                 estimate == null ? -1L : estimate.getRemainingTimeSeconds(),
-                                ingress.elapsedTimeMs);
+                                estimate == null || estimate.getRemainingTimeSeconds() < 0
+                                        ? -1L : ingress.elapsedTimeMs);
                 Distance distance = step == null || estimate == null
                         ? null : estimate.getRemainingDistance();
                 if (step != null && distance == null) {

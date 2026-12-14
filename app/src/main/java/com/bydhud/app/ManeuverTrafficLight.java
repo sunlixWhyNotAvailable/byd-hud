@@ -13,6 +13,14 @@ final class ManeuverTrafficLight {
 
     private ManeuverTrafficLight() {}
 
+    static boolean unboundWazeStep(NavigatorRouteData.Header header,
+            NavigatorRouteStore.CurrentStep step, long now) {
+        return header != null && step != null && "waze-5.25.0.1".equals(header.navigator)
+                && header.sameSnapshot(step.header) && "source_indices".equals(step.association)
+                && step.stepElapsedMs <= now && step.currentSegmentIndex == -1
+                && Integer.valueOf(5).equals(step.currentInstruction);
+    }
+
     static String wazeStepIdentity(long session, NavigatorRouteData.Header header,
             NavigatorRouteStore.CurrentStep step, long now) {
         if (session < 0 || header == null || step == null

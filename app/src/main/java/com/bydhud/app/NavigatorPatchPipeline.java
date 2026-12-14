@@ -2315,6 +2315,7 @@ final class NavigatorPatchPipeline {
             return !geometryInvalid && geometryTargetCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT
                     && (retiredNoaHookCount == 0 || retiredNoaHookCount == 4)
                     && (geometryHookCount == 8 || geometryHookCount == 12
+                            || geometryHookCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT - 1
                             || geometryHookCount == WazePatchEngine.ROUTE_EXPORT_HOOK_COUNT) && geometryPayloadCount == 1
                     && geometryPayloadRevision >= 0
                     && geometryPayloadRevision < WazePatchEngine.ROUTE_EXPORT_PAYLOAD_REVISION

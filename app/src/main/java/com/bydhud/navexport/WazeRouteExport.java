@@ -12,7 +12,7 @@ import java.util.Objects;
 
 /** Waze 5.25 only. Hooks run on Waze's main callbacks; native queries use its own scheduler. */
 public final class WazeRouteExport {
-    public static final int PAYLOAD_REVISION = 8;
+    public static final int PAYLOAD_REVISION = 9;
     private static volatile String cameraRouteState = "unknown";
     private static volatile java.lang.reflect.Method setManeuverSeconds;
     private static boolean maneuverTimeErrorLogged;
@@ -48,8 +48,21 @@ public final class WazeRouteExport {
         context = value.getApplicationContext();
     }
 
-    public static void maneuverTime(Object builder, Long seconds) {
-        if (builder == null || seconds == null || seconds < 0) return;
+    // The AndroidX Trip builder also runs for street, lane and distance changes.
+    // Only a new native sample can supply a time, once, for the same current step.
+    private static long etaAt = -1;
+    private static int etaSeconds;
+    private static boolean segmentReported;
+
+    public static synchronized void currentEtaSeconds(int seconds) {
+        etaSeconds = seconds;
+        etaAt = seconds < 0 || (segmentReported && currentSegment == -1 && currentInstruction == 5)
+                ? -1 : SystemClock.elapsedRealtime();
+    }
+
+    public static synchronized void maneuverTime(Object builder, Long seconds) {
+        if (builder == null || seconds == null || seconds < 0 || etaAt < 0
+                || seconds.longValue() != etaSeconds || SystemClock.elapsedRealtime() - etaAt > 5_000L) return;
         try {
             java.lang.reflect.Method setter = setManeuverSeconds;
             if (setter == null) {
@@ -57,6 +70,7 @@ public final class WazeRouteExport {
                 setManeuverSeconds = setter;
             }
             setter.invoke(builder, seconds);
+            etaAt = -1;
         } catch (ReflectiveOperationException | RuntimeException error) {
             if (!maneuverTimeErrorLogged) {
                 maneuverTimeErrorLogged = true;
@@ -138,6 +152,8 @@ public final class WazeRouteExport {
         generation++;
         resetRecovery();
         failedStages.clear();
+        etaAt = -1;
+        segmentReported = false;
         // A changed source interval table invalidates the old numeric association.
         currentSegment = nextSegment = currentInstruction = nextInstruction = -1;
         refreshItemsAfterQuery = false;
@@ -162,10 +178,15 @@ public final class WazeRouteExport {
 
     public static synchronized void currentStreet(Object update) {
         try {
-            currentSegment = ((Number) RouteExport.call(update, "getSegmentIdx")).intValue();
+            int segment = ((Number) RouteExport.call(update, "getSegmentIdx")).intValue();
+            if (segment != currentSegment || !segmentReported) etaAt = -1;
+            currentSegment = segment;
+            segmentReported = true;
             step();
         } catch (Exception e) {
             currentSegment = -1;
+            segmentReported = false;
+            etaAt = -1;
             step();
             failed("current_street", e);
         }
@@ -183,6 +204,7 @@ public final class WazeRouteExport {
     }
 
     public static synchronized void currentInstruction(int value) {
+        if (currentInstruction != value) etaAt = -1;
         currentInstruction = value;
         step();
     }
@@ -231,6 +253,8 @@ public final class WazeRouteExport {
     }
 
     private static void reset(String reason) {
+        etaAt = -1;
+        segmentReported = false;
         generation++;
         resetRecovery();
         failedStages.clear();
