@@ -18,6 +18,7 @@ import java.util.List;
 import java.util.TimeZone;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 /** Publishes the normalized route frame to the dashboard TBT compatibility planes. */
 final class VehicleTbtPublisher {
@@ -76,6 +77,8 @@ final class VehicleTbtPublisher {
     private String lastManeuverMappingLogKey = "";
     private boolean teardownEligible;
     private boolean ownerHasHudPriority;
+    private long activeStatusProxy = -1L;
+    private volatile String activeStatusTx;
     private volatile long routeToken;
     private String teardownOwner = "";
     private long teardownGeneration = Long.MIN_VALUE;
@@ -303,11 +306,7 @@ final class VehicleTbtPublisher {
             boolean generationChanged = shouldClearGuidanceForGenerationReplacementForTest(
                     routeActive, ownerPackage, ownerGeneration, owner, generation);
             instrument.setOutputDemand(true, "route:" + sourceForOwner(owner));
-            boolean gainedHudPriority = !ownerHasHudPriority && hasHudPriority;
-            if (generationChanged || !hasHudPriority) {
-                stopStatusWatch(generationChanged ? "generation-changed" : "hud-off");
-            }
-            ownerHasHudPriority = hasHudPriority;
+            boolean gainedHudPriority = changeHudPriority(hasHudPriority, generationChanged);
             if (generationChanged) {
                 Trace replaced = trace(
                         ownerPackage, ownerGeneration,
@@ -709,15 +708,28 @@ final class VehicleTbtPublisher {
     void updateOwnerHudPriority(String packageName, long generation,
             boolean hasHudPriority, boolean switchDashboard) {
         if (matches(packageName, generation)) {
-            boolean gainedHudPriority = !ownerHasHudPriority && hasHudPriority;
-            if (!hasHudPriority) stopStatusWatch("hud-off");
-            ownerHasHudPriority = hasHudPriority;
+            boolean gainedHudPriority = changeHudPriority(hasHudPriority, false);
             if (switchDashboard && gainedHudPriority) {
                 dispatchDashboard(ownerPackage, ownerGeneration,
                         trace(ownerPackage, ownerGeneration,
                                 "hud-priority-gained", null, null), null);
             }
         }
+    }
+
+    private boolean changeHudPriority(boolean priority, boolean newGeneration) {
+        boolean gained = priority && !ownerHasHudPriority;
+        ownerHasHudPriority = priority;
+        if (newGeneration || !priority) {
+            stopStatusWatch(newGeneration ? "generation-changed" : "hud-off");
+        } else if (gained && routeActive && isDirectOwner(ownerPackage)
+                && !hudCheckTransitionPending) {
+            // A retained observer can be promoted either through beginRoute or a live frame.
+            // Restoring Instrument state is independent of the optional dashboard switch.
+            sendStatus(STATUS_ACTIVE, trace(ownerPackage, ownerGeneration,
+                    "hud-priority-gained", null, null));
+        }
+        return gained;
     }
 
     static boolean shouldClearGuidanceForGenerationReplacementForTest(
@@ -937,16 +949,35 @@ final class VehicleTbtPublisher {
             if (completion != null) completion.run();
             return;
         }
-        instrument.sendNavigationStatus(status, recovery == null ? null : recovery::admitted,
+        boolean activatingHud = status == STATUS_ACTIVE && recovery == null
+                && ownerHasHudPriority && isDirectOwner(trace.owner);
+        BooleanSupplier admitted = recovery == null ? null : recovery::admitted;
+        if (activatingHud) {
+            long proxy = instrument.navigationStatusGeneration(false);
+            if (proxy < 0) {
+                // hasInstrumentStatus and lastInstrumentStatus are retained for the ready callback.
+                log("nav_status deferred owner=" + trace.owner + " generation=" + trace.generation
+                        + " reason=proxy-not-ready trigger=" + trace.reason);
+                if (completion != null) completion.run();
+                return;
+            }
+            stopStatusWatch("active-replay");
+            activeStatusProxy = proxy;
+            activeStatusTx = trace.transactionId;
+            admitted = () -> trace.transactionId.equals(activeStatusTx)
+                    && instrument.navigationStatusGeneration(false) == proxy;
+            log("nav_status activate owner=" + trace.owner + " generation=" + trace.generation
+                    + " proxy=" + proxy + " reason=" + trace.reason + " tx=" + trace.transactionId);
+        }
+        instrument.sendNavigationStatus(status, admitted,
                 result -> ownerHandler.post(() -> {
                     recordInstrumentResult(result, trace, status, 0, -1, "");
                     if (recovery != null) recovery.recordWrite(result, trace.transactionId);
                     if (completion != null) completion.run();
                 }));
         log("tbt_status=" + status);
-        if (status == STATUS_ACTIVE && recovery == null && isDirectOwner(trace.owner)) {
+        if (activatingHud) {
             // The first read runs behind the initial write on the serial Proxy worker.
-            stopStatusWatch("active-replay");
             startStatusWatch(trace.reason);
         }
     }
@@ -974,6 +1005,8 @@ final class VehicleTbtPublisher {
     }
 
     private void stopStatusWatch(String reason) {
+        activeStatusTx = null;
+        activeStatusProxy = -1L;
         StatusWatch old = statusWatch;
         if (old == null) return;
         statusWatch = null;
@@ -2163,7 +2196,12 @@ final class VehicleTbtPublisher {
                         lastInstrumentIcon, 0, 0, true));
         trace.routeToken = routeToken;
         trace.hudCheck = latestHudCheck;
-        if (hasInstrumentStatus) {
+        // A start or promotion may have queued status after the handshake but before
+        // this callback. Still replay guidance, without sending a second activation.
+        boolean alreadyActivated = ownerHasHudPriority && isDirectOwner(owner)
+                && lastInstrumentStatus == STATUS_ACTIVE && activeStatusProxy >= 0
+                && activeStatusProxy == instrument.navigationStatusGeneration(false);
+        if (hasInstrumentStatus && !alreadyActivated) {
             sendStatus(lastInstrumentStatus, trace);
         }
         if (hasInstrumentGuidance) {
