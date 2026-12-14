@@ -161,6 +161,11 @@ public final class HudRuntimeService extends Service {
         return service != null && !service.runtimeDestroyed && service.periodicMaintenance.isPaused();
     }
 
+    static boolean navigationStatusChecksAllowed() {
+        HudRuntimeService service = activeService;
+        return service != null && !service.runtimeDestroyed && !service.periodicMaintenance.isPaused();
+    }
+
     // Called on the main thread by the existing power monitor, before its consumers can detach.
     static void onVehiclePowerChanged(int raw) {
         HudRuntimeService service = activeService;
@@ -172,6 +177,7 @@ public final class HudRuntimeService extends Service {
 
     private void reconcilePeriodicMaintenance(boolean wasPaused) {
         if (wasPaused == periodicMaintenance.isPaused()) return;
+        NavHudLiveSender.onStatusChecksAllowed(!periodicMaintenance.isPaused());
         heartbeatHandler.removeCallbacks(heartbeatRunnable);
         if (!periodicMaintenance.isPaused()) {
             HudRuntimeState.markHeartbeat(this, "maintenance-resumed");
@@ -388,6 +394,7 @@ public final class HudRuntimeService extends Service {
                 HudRuntimeService::onVehiclePositionProviderStateChanged);
         vehiclePositionController.setRouteSource(requestedVehiclePositionRouteSource);
         activeService = this;
+        NavHudLiveSender.onStatusChecksAllowed(!periodicMaintenance.isPaused());
         startWatchingLocationAppOps();
         IntentFilter providerFilter = new IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION);
         providerFilter.addAction(Intent.ACTION_SCREEN_OFF);
@@ -541,7 +548,10 @@ public final class HudRuntimeService extends Service {
         vehiclePositionPermissionGranted = false;
         showLocationAccessNotification(false);
         requestedVehiclePositionRouteSource = null;
-        if (activeService == this) activeService = null;
+        if (activeService == this) {
+            activeService = null;
+            NavHudLiveSender.onStatusChecksAllowed(false);
+        }
         if (vehiclePositionController != null) vehiclePositionController.clear();
         locationFgsStartedWhileUiVisible = false;
         locationForegroundActive = false;

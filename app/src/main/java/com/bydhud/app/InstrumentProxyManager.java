@@ -754,15 +754,40 @@ final class InstrumentProxyManager {
                 "superseded by navigation output policy change");
     }
 
+    long navigationStatusGeneration(boolean requireRead) {
+        synchronized (lock) {
+            return state == State.READY && navigationOutputReady && !shanghaiSuspended
+                    && (!requireRead || directFidCapable)
+                    && proxy != null && proxyBinder != null && proxyBinder.isBinderAlive()
+                    ? generation : -1L;
+        }
+    }
+
+    void readNavigationStatus(long expectedGeneration, BooleanSupplier admitted,
+            ResultCallback callback) {
+        long outputGeneration = navigationOutputGenerationSnapshot();
+        submitCall("navigation_status_read", callback, (current, currentGeneration) ->
+                currentGeneration == expectedGeneration
+                        && navigationStatusGeneration(true) == expectedGeneration
+                        && isNavigationOutputGenerationCurrent(outputGeneration)
+                        && admitted.getAsBoolean()
+                        ? current.readNavigationStatus(currentGeneration)
+                        : staleNavigationOutputResult());
+    }
+
     void sendNavigationStatus(int status, ResultCallback callback) {
+        sendNavigationStatus(status, null, callback);
+    }
+
+    void sendNavigationStatus(int status, BooleanSupplier admitted, ResultCallback callback) {
         if (!InstrumentProxyContract.validStatus(status)) {
             deliver(callback, Result.unavailable("invalid navigation status"));
             return;
         }
         long outputGeneration = navigationOutputGenerationSnapshot();
         submitCall("navigation_status", callback,
-                (current, currentGeneration) -> isNavigationOutputGenerationCurrent(
-                        outputGeneration)
+                (current, currentGeneration) -> isNavigationOutputGenerationCurrent(outputGeneration)
+                        && (admitted == null || admitted.getAsBoolean())
                         ? current.sendNavigationStatus(currentGeneration, status)
                         : staleNavigationOutputResult());
     }
@@ -1625,7 +1650,8 @@ final class InstrumentProxyManager {
         try {
             result = Result.from(remoteCall.invoke(current, currentGeneration));
         } catch (RemoteException | RuntimeException error) {
-            result = Result.unavailable("naviauto_layout".equals(operation)
+            result = Result.unavailable(operation.startsWith("navigation_status")
+                    || "naviauto_layout".equals(operation)
                     ? FailureDiagnostics.format(error, operation, "IPC")
                     : "vehicle_power".equals(operation)
                     ? "vehicle_power IPC: " + Log.getStackTraceString(error)
@@ -3009,6 +3035,7 @@ final class InstrumentProxyManager {
         final String skipReason;
         final String navigationDetail;
         NativeSpeedLimitEngine.Result nativeSpeed;
+        Integer navigationStatus;
         int vehiclePower = -1;
 
         private Result(boolean available,
@@ -3031,6 +3058,9 @@ final class InstrumentProxyManager {
                     InstrumentProxyContract.skipReason(result),
                     InstrumentProxyContract.navigationDetail(result));
             if (result != null && error.isEmpty()) {
+                if (result.containsKey(InstrumentProxyContract.KEY_NAV_STATUS)) {
+                    parsed.navigationStatus = result.getInt(InstrumentProxyContract.KEY_NAV_STATUS);
+                }
                 parsed.vehiclePower = result.getInt("vehicle_power", -1);
             }
             if (result != null && result.containsKey("native_started")) {

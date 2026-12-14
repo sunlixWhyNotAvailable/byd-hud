@@ -35,6 +35,7 @@ import java.io.PrintWriter;
 import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 /** Shell-UID implementation of the fixed BYD Instrument navigation contract. */
@@ -347,6 +348,33 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     @Override
+    public Bundle readNavigationStatus(long requestGeneration) {
+        enforceSession(requestGeneration);
+        synchronized (operationLock) {
+            long identity = Binder.clearCallingIdentity();
+            try {
+                if (outputSuspended) return outputSuspendedResult();
+                if (!hasCapability(InstrumentProxyContract.CAP_DIRECT_FID)) {
+                    return InstrumentProxyContract.operationResult(
+                            Collections.emptyList(), "direct FID capability unavailable");
+                }
+                InstrumentApi api = instrument();
+                if (api == null) throw new IllegalStateException("Instrument API unavailable");
+                int status = api.readNavigationStatus();
+                Bundle result = InstrumentProxyContract.operationResult(Collections.emptyList(), "");
+                result.putInt(InstrumentProxyContract.KEY_NAV_STATUS, status);
+                return result;
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                // A failed read is not a failed navigation write or a dead Binder.
+                return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                        FailureDiagnostics.format(failure, "navigation_status", "Instrument.get"));
+            } finally {
+                Binder.restoreCallingIdentity(identity);
+            }
+        }
+    }
+
+    @Override
     public Bundle sendNavigationStatus(long requestGeneration, int status) {
         enforceSession(requestGeneration);
         if (!InstrumentProxyContract.validStatus(status)) {
@@ -364,7 +392,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                 if (hasCapability(InstrumentProxyContract.CAP_DIRECT_FID)) {
                     fidIndex = operations.size();
                     InstrumentProxyContract.Operation operation =
-                            setInt(FID_NAV_STATUS, status);
+                            setFeature(FID_NAV_STATUS, status, null, true);
                     operations.add(operation);
                     statusSucceeded = succeeded(operation);
                     if (!statusSucceeded) {
@@ -1904,7 +1932,8 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             return operation(name, resultCode(result), startedAt,
                     success(result) ? "" : "call returned failure");
         } catch (Throwable error) {
-            return operation(name, -1, startedAt, describe(error));
+            return operation(name, -1, startedAt, "instrument_sdk:sendAutoNaviStatus".equals(name)
+                    ? FailureDiagnostics.format(error, name, "invoke") : describe(error));
         }
     }
 
@@ -2310,20 +2339,24 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             return writer != null && writer.intArrayField != null;
         }
 
-        Readiness probeFidReadiness() {
+        int readNavigationStatus() throws ReflectiveOperationException {
             if (device == null || reader == null || writer == null) {
-                return new Readiness(false, "direct FID API unavailable");
+                throw new IllegalStateException("direct FID API unavailable");
             }
+            Object value = reader.invoke(device, new int[]{FID_NAV_STATUS}, Integer.TYPE);
+            int current = writer.intField.getInt(value);
+            if (!validVendorRead(current)) {
+                throw new IllegalStateException("navigation_status=" + current);
+            }
+            return current;
+        }
+
+        Readiness probeFidReadiness() {
             try {
-                Object value = reader.invoke(
-                        device, new int[]{FID_NAV_STATUS}, Integer.TYPE);
-                int current = writer.intField.getInt(value);
-                if (!validVendorRead(current)) {
-                    return new Readiness(false, "navigation_status=" + current);
-                }
-                return new Readiness(true, "navigation_status=" + current);
+                return new Readiness(true, "navigation_status=" + readNavigationStatus());
             } catch (Throwable error) {
-                return new Readiness(false, describe(error));
+                return new Readiness(false, FailureDiagnostics.format(
+                        error, "navigation_status", "probeFidReadiness"));
             }
         }
 

@@ -65,6 +65,7 @@ final class VehicleTbtPublisher {
     private final AtomicLong nativeEtaAdmissionRevision = new AtomicLong();
     private final Map<Integer, NativeEtaFieldCache> nativeEtaFieldCache = new HashMap<>();
     private final Runnable nativeEtaTick = this::handleNativeEtaTick;
+    private volatile StatusWatch statusWatch;
     private volatile String ownerPackage = "";
     private volatile long ownerGeneration = Long.MIN_VALUE;
     private volatile boolean routeActive;
@@ -168,7 +169,10 @@ final class VehicleTbtPublisher {
 
     void setHudCheckTransitionPending(boolean pending) {
         hudCheckTransitionPending = pending;
-        if (pending) resetNativeEtaState("hud-check-writer-retirement");
+        if (pending) {
+            stopStatusWatch("hud-check");
+            resetNativeEtaState("hud-check-writer-retirement");
+        }
     }
 
     private HudCheckState selectedCheck(Trace trace) {
@@ -300,6 +304,10 @@ final class VehicleTbtPublisher {
                     routeActive, ownerPackage, ownerGeneration, owner, generation);
             instrument.setOutputDemand(true, "route:" + sourceForOwner(owner));
             boolean gainedHudPriority = !ownerHasHudPriority && hasHudPriority;
+            if (generationChanged || !hasHudPriority) {
+                stopStatusWatch(generationChanged ? "generation-changed" : "hud-off");
+            }
+            ownerHasHudPriority = hasHudPriority;
             if (generationChanged) {
                 Trace replaced = trace(
                         ownerPackage, ownerGeneration,
@@ -320,7 +328,6 @@ final class VehicleTbtPublisher {
                         null, 0, 0L, "");
                 log("tbt_route_generation owner=" + owner + " generation=" + generation);
             }
-            ownerHasHudPriority = hasHudPriority;
             if (switchDashboard && gainedHudPriority) {
                 dispatchDashboard(owner, generation,
                         trace(owner, generation, reason, null, null), dashboardCompletion);
@@ -395,6 +402,7 @@ final class VehicleTbtPublisher {
                 || current.equals(successor)) {
             return false;
         }
+        stopStatusWatch("owner-replaced");
         boolean interruptedPolicyTransition = amapTransitionPending;
         if (interruptedPolicyTransition) {
             invalidateAmapSession("direct-owner-replaced");
@@ -482,7 +490,9 @@ final class VehicleTbtPublisher {
     void clearGuidance(String packageName, long generation, String reason) {
         if (hudCheckTransitionPending) return;
         if (!routeActive || !matches(packageName, generation)) return;
+        stopStatusWatch("guidance-reset");
         ++routeToken;
+        startStatusWatch("guidance-reset");
         resetGuidanceDedup();
         resetNativeEtaCaches("guidance-unavailable:" + safe(reason));
         DirectTbtFrame frame = latestNativeEtaFrame == null
@@ -648,6 +658,7 @@ final class VehicleTbtPublisher {
             if (completion != null) completion.run();
             return;
         }
+        stopStatusWatch("route-end");
         if (MANUAL_OWNER.equals(ownerPackage)) publishHudCheckLight(-1, reason, true);
         String endedOwner = ownerPackage;
         long endedGeneration = ownerGeneration;
@@ -699,6 +710,7 @@ final class VehicleTbtPublisher {
             boolean hasHudPriority, boolean switchDashboard) {
         if (matches(packageName, generation)) {
             boolean gainedHudPriority = !ownerHasHudPriority && hasHudPriority;
+            if (!hasHudPriority) stopStatusWatch("hud-off");
             ownerHasHudPriority = hasHudPriority;
             if (switchDashboard && gainedHudPriority) {
                 dispatchDashboard(ownerPackage, ownerGeneration,
@@ -899,6 +911,10 @@ final class VehicleTbtPublisher {
     }
 
     private void sendStatus(int status, Trace trace, Runnable completion) {
+        sendStatus(status, trace, completion, null);
+    }
+
+    private void sendStatus(int status, Trace trace, Runnable completion, StatusWatch recovery) {
         hasInstrumentStatus = true;
         lastInstrumentStatus = status;
         HudCheckState selected = selectedCheck(trace);
@@ -921,12 +937,161 @@ final class VehicleTbtPublisher {
             if (completion != null) completion.run();
             return;
         }
-        instrument.sendNavigationStatus(status,
+        instrument.sendNavigationStatus(status, recovery == null ? null : recovery::admitted,
                 result -> ownerHandler.post(() -> {
                     recordInstrumentResult(result, trace, status, 0, -1, "");
+                    if (recovery != null) recovery.recordWrite(result, trace.transactionId);
                     if (completion != null) completion.run();
                 }));
         log("tbt_status=" + status);
+        if (status == STATUS_ACTIVE && recovery == null && isDirectOwner(trace.owner)) {
+            // The first read runs behind the initial write on the serial Proxy worker.
+            stopStatusWatch("active-replay");
+            startStatusWatch(trace.reason);
+        }
+    }
+
+    void onStatusChecksAllowed(boolean allowed) {
+        if (!allowed) stopStatusWatch("runtime-paused");
+        else startStatusWatch("runtime-resumed");
+    }
+
+    private void startStatusWatch(String reason) {
+        if (statusWatch != null || !routeActive || !ownerHasHudPriority
+                || !isDirectOwner(ownerPackage) || hudCheckTransitionPending
+                || !instrumentNavigationFieldsAllowed() || ShanghaiOutputGate.isSuspended()
+                || !HudRuntimeService.navigationStatusChecksAllowed()) return;
+        long proxy = instrument.navigationStatusGeneration(true);
+        if (proxy < 0) {
+            log("nav_status skip owner=" + ownerPackage + " generation=" + ownerGeneration
+                    + " reason=reader-unavailable trigger=" + reason);
+            return;
+        }
+        StatusWatch next = new StatusWatch(proxy);
+        statusWatch = next;
+        log(next.label + "start reason=" + reason);
+        ownerHandler.post(next);
+    }
+
+    private void stopStatusWatch(String reason) {
+        StatusWatch old = statusWatch;
+        if (old == null) return;
+        statusWatch = null;
+        ownerHandler.removeCallbacks(old);
+        log(old.label + "stop reason=" + reason + " reads=" + old.reads
+                + " last=" + old.samples.previous + " repeatedErrors=" + old.repeatedErrors);
+    }
+
+    // Only observations advance the edge detector. An accepted write is not a readback.
+    static final class StatusSamples {
+        private Integer previous;
+
+        boolean observe(int value) {
+            boolean restore = previous != null && previous == STATUS_ACTIVE && value == STATUS_IDLE;
+            previous = value;
+            return restore;
+        }
+    }
+
+    private final class StatusWatch implements Runnable {
+        final String owner = ownerPackage;
+        final long generation = ownerGeneration;
+        final long token = routeToken;
+        final long proxy;
+        final String label;
+        final StatusSamples samples = new StatusSamples();
+        int reads;
+        String lastError = "";
+        int repeatedErrors;
+        String pendingReadback = "";
+
+        StatusWatch(long proxy) {
+            this.proxy = proxy;
+            label = "nav_status owner=" + owner + " generation=" + generation
+                    + " proxy=" + proxy + " ";
+        }
+
+        // Also checked on the Proxy worker immediately before IPC. The watch reference
+        // is revoked on demotion, endpoint changes, handoff and route termination.
+        boolean admitted() {
+            return statusWatch == this && isCurrentRoute(owner, generation, token)
+                    && HudRuntimeService.navigationStatusChecksAllowed()
+                    && !ShanghaiOutputGate.isSuspended()
+                    && instrument.navigationStatusGeneration(true) == proxy;
+        }
+
+        @Override public void run() {
+            if (!admitted()) {
+                if (statusWatch == this) stopStatusWatch("output-unavailable");
+                return;
+            }
+            long started = SystemClock.uptimeMillis();
+            instrument.readNavigationStatus(proxy, this::admitted,
+                    result -> ownerHandler.post(() -> accept(result, started)));
+        }
+
+        private void accept(InstrumentProxyManager.Result result, long started) {
+            long now = SystemClock.uptimeMillis();
+            boolean current = admitted();
+            Integer value = result.navigationStatus;
+            String error = !current ? "superseded read " + result.error
+                    : result.intentionallySkipped ? "skipped " + result.skipReason
+                    : !result.error.isEmpty() ? result.error
+                    : value == null ? "missing navigation_status" : "";
+            String detail = "proxy=" + proxy + " previous=" + samples.previous
+                    + " value=" + value + " after=" + pendingReadback;
+            TbtTxLog.record(context, TbtTxLog.Entry.builder()
+                    .source(sourceForOwner(owner)).owner(owner).generation(generation)
+                    .transactionId("tbt-" + transactionSequence.incrementAndGet())
+                    .reason("sample=" + (reads + 1) + " " + detail).plane("instrument").operation("read")
+                    .target(Integer.toString(FID_NAV_STATUS))
+                    .result(error.isEmpty() ? 0 : -1).durationMs(now - started).error(error));
+            if (!current) {
+                if (statusWatch == this) stopStatusWatch("superseded-read");
+                return;
+            }
+            reads++;
+            if (!error.isEmpty()) {
+                if (error.equals(lastError)) repeatedErrors++;
+                else {
+                    log(label + "read_failed " + detail + " repeatedErrors=" + repeatedErrors
+                            + " error=" + error);
+                    lastError = error;
+                    repeatedErrors = 0;
+                }
+            } else {
+                if (!lastError.isEmpty()) {
+                    log(label + "read_resumed repeatedErrors=" + repeatedErrors);
+                    repeatedErrors = 0;
+                    lastError = "";
+                }
+                if (!value.equals(samples.previous) || !pendingReadback.isEmpty()) {
+                    log(label + "read " + detail);
+                }
+                pendingReadback = "";
+                if (samples.observe(value)) {
+                    Trace trace = trace(owner, generation, "status-recovery", null, null);
+                    pendingReadback = trace.transactionId;
+                    log(label + "restore tx=" + pendingReadback + " transition=2->1 requested=2");
+                    sendStatus(STATUS_ACTIVE, trace, null, this);
+                }
+            }
+            // Never overlap reads or enqueue catch-up ticks after a slow call.
+            long due = started + 3_000L;
+            ownerHandler.postAtTime(this, due > now ? due : now + 3_000L);
+        }
+
+        private void recordWrite(InstrumentProxyManager.Result result, String tx) {
+            StringBuilder outcome = new StringBuilder(label).append("restore_result tx=").append(tx);
+            if (result.intentionallySkipped) outcome.append(" skip=").append(result.skipReason);
+            if (!result.error.isEmpty()) outcome.append(" error=").append(result.error);
+            for (InstrumentProxyContract.Operation op : result.operations) {
+                outcome.append(' ').append(op.name).append('=').append(op.result);
+                if (!op.error.isEmpty()) outcome.append(" error=").append(op.error);
+                if (op.recoveredByFallback) outcome.append(" recoveredBySdk=true");
+            }
+            log(outcome.toString());
+        }
     }
 
     private void sendInstrumentFrame(DirectTbtFrame frame, Trace trace) {
@@ -1562,6 +1727,7 @@ final class VehicleTbtPublisher {
 
     private void beginAmapEndpointTransition(
             NativeEtaTransportPolicy.Endpoint next, String reason, String trigger) {
+        stopStatusWatch("endpoint-transition");
         amapTransitionPending = true;
         amapSelectionDirty = false;
         long revision = ++amapSelectionRevision;
@@ -2020,6 +2186,7 @@ final class VehicleTbtPublisher {
     }
 
     private void handleInstrumentUnavailable(String reason) {
+        stopStatusWatch("proxy-unavailable");
         resetNativeEtaCaches("proxy-unavailable:" + safe(reason));
         if (MANUAL_OWNER.equals(ownerPackage) && HudCheckChannelPolicy.isolated(hudCheckOutput)) {
             if (hudCheckOutput.usesClusterDebug()) {

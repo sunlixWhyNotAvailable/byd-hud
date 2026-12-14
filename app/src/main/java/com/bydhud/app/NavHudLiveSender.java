@@ -258,6 +258,13 @@ final class NavHudLiveSender {
         });
     }
 
+    static void onStatusChecksAllowed(boolean allowed) {
+        NavHudLiveSender current = instance;
+        if (current != null) {
+            current.handler.post(() -> current.tbtPublisher.onStatusChecksAllowed(allowed));
+        }
+    }
+
     void resumeAfterShanghai() {
         handler.post(() -> {
             if (!isRuntimeEnabled()) return;
