@@ -204,7 +204,7 @@ final class NavigatorMapSessionState {
         return png == null ? null : source;
     }
 
-    private static boolean isFreshReceipt(long receivedAt, long now) {
+    static boolean isFreshReceipt(long receivedAt, long now) {
         return receivedAt >= 0L && now >= receivedAt && now - receivedAt < FRESHNESS_MS;
     }
 

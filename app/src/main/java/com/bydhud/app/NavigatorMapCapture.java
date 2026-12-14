@@ -821,6 +821,7 @@ public final class NavigatorMapCapture {
         final boolean detailedTiming = data.containsKey("collectorEnqueueNs")
                 && HudPrefs.isDetailedDebugArtifactsEnabled(app);
         if (detailedTiming) {
+            data.putLong("collectorReceiptMs", receivedAt);
             data.putLong("collectorQueueNs", SystemClock.elapsedRealtimeNanos()
                     - data.getLong("collectorEnqueueNs"));
         }
@@ -852,18 +853,22 @@ public final class NavigatorMapCapture {
                 }
             }
 
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_before_crop", data);
+                return;
+            }
             ProfileSelection selection = profileSelection(app, frameSource);
             long cropStart = SystemClock.elapsedRealtimeNanos();
             long cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             crop = HudMapImage.profileCrop(bitmap, selection.profile);
             if (detailedTiming) data.putLong("cropCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
             if (crop == null) throw new IllegalStateException("empty_crop");
-            data.putLong("cropNs", SystemClock.elapsedRealtimeNanos() - cropStart);
+            if (detailedTiming) data.putLong("cropNs", SystemClock.elapsedRealtimeNanos() - cropStart);
             long compareStart = SystemClock.elapsedRealtimeNanos();
             cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             String inputHash = pixelHash(crop);
             if (detailedTiming) data.putLong("cropHashCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
-            data.putLong("cropHashNs", SystemClock.elapsedRealtimeNanos() - compareStart);
+            if (detailedTiming) data.putLong("cropHashNs", SystemClock.elapsedRealtimeNanos() - compareStart);
             NavigatorMapSessionState.FrameUpdate update = NavigatorMapSessionState.FrameUpdate.REJECTED;
             long sequence = 0L;
             long revision = 0L;
@@ -904,15 +909,24 @@ public final class NavigatorMapCapture {
                 return;
             }
 
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_before_encode", data);
+                return;
+            }
             long encodeStart = SystemClock.elapsedRealtimeNanos();
             cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             byte[] png = HudMapImage.encodePng(crop);
             if (detailedTiming) data.putLong("pngEncodeCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
-            data.putLong("pngEncodeNs", SystemClock.elapsedRealtimeNanos() - encodeStart);
+            if (detailedTiming) data.putLong("pngEncodeNs", SystemClock.elapsedRealtimeNanos() - encodeStart);
             if (png == null || png.length == 0) {
                 logResultError(app, callerPackage, resultSession, id, status, "empty_cropped_png", data);
                 return;
             }
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_after_encode", data);
+                return;
+            }
+            long publishStart = detailedTiming ? SystemClock.elapsedRealtimeNanos() : 0;
             String outputHash = sha256(png);
             long latestCatalogRevision = HudMapProfiles.revision(app);
             String publishFailure = null;
@@ -964,6 +978,7 @@ public final class NavigatorMapCapture {
                 }
             }
             recycle(replacedRaw);
+            if (detailedTiming) data.putLong("collectorPublishNs", SystemClock.elapsedRealtimeNanos() - publishStart);
             if (publishFailure != null) {
                 log(app, "navigator_map_capture frame_discarded owner="
                         + field(callerPackage, 96) + " id=" + id + " reason=" + publishFailure
@@ -974,7 +989,8 @@ public final class NavigatorMapCapture {
             }
             if (update == NavigatorMapSessionState.FrameUpdate.REJECTED) {
                 logResultError(app, callerPackage, resultSession, id, status,
-                        "late_crop_or_stale_session", data);
+                        NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())
+                                ? "stale_session" : "expired_at_publish", data);
                 return;
             }
             logFrame(app, callerPackage, resultSession, id, status,
@@ -1502,6 +1518,7 @@ public final class NavigatorMapCapture {
                 + " pngEncodeNs=" + longValue(data, "pngEncodeNs", 0L)
                 + " conversionNs=" + longValue(data, "conversionNs", 0L)
                 + " sharedCopyNs=" + longValue(data, "sharedCopyNs", 0L)
+                + " collectorPublishNs=" + longValue(data, "collectorPublishNs", 0L)
                 + " frameSource=" + sourceName(source)
                 + " profile=" + profileName(selection.profile)
                 + " profileRevision=" + selection.catalogRevision
@@ -1586,6 +1603,7 @@ public final class NavigatorMapCapture {
                 + " status=" + field(status, 96) + " reason=" + field(reason, 96)
                 + " source=" + field(string(data, "source", ""), 96)
                 + " producerError=" + field(string(data, "producerError", ""), 384)
+                + (HudPrefs.isDetailedDebugArtifactsEnabled(app) ? collectorTiming(data) : "")
                 + timing(data));
     }
 
@@ -1677,6 +1695,17 @@ public final class NavigatorMapCapture {
         } catch (RuntimeException ignored) {
             return fallback;
         }
+    }
+
+    private static String collectorTiming(Bundle data) {
+        long receipt = longValue(data, "collectorReceiptMs", -1L);
+        StringBuilder detail = new StringBuilder(256);
+        if (receipt >= 0L) detail.append(" receivedAgeMs=").append(SystemClock.elapsedRealtime() - receipt);
+        for (String key : new String[] {"receiverCopyNs", "collectorQueueNs", "cropNs", "cropCpuNs",
+                "cropHashNs", "cropHashCpuNs", "pngEncodeNs", "pngEncodeCpuNs", "collectorPublishNs"}) {
+            if (data.containsKey(key)) detail.append(' ').append(key).append('=').append(longValue(data, key, 0L));
+        }
+        return detail.toString();
     }
 
     private static String timing(Bundle data) {
