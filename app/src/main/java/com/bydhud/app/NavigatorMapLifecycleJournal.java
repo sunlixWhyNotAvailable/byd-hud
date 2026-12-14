@@ -113,6 +113,7 @@ final class NavigatorMapLifecycleJournal {
         long complete, partial;
         int chunk;
         boolean accepted;
+        String rejection = "";
         Batch(long complete, long partial, int chunk) {
             this.complete = complete; this.partial = partial; this.chunk = chunk;
         }
@@ -123,19 +124,25 @@ final class NavigatorMapLifecycleJournal {
         Batch batch = new Batch(complete, partial, chunk);
         for (int i = 0; i < fragments.length(); i++) {
             JSONObject fragment = fragments.optJSONObject(i);
-            if (fragment == null) break;
+            if (fragment == null) { batch.rejection = "invalid_fragment"; break; }
             long sequence = fragment.optLong("sequence", -1L);
             int index = fragment.optInt("detailChunkIndex", 1);
             int count = fragment.optInt("detailChunkCount", 1);
             if (sequence <= 0L || index < 1 || count < index
-                    || !(sequence <= sentThrough || (sequence == sentPartial && index <= sentChunk))) break;
+                    || !(sequence <= sentThrough || (sequence == sentPartial && index <= sentChunk))) {
+                batch.rejection = sequence <= 0L || index < 1 || count < index ? "invalid_index" : "outside_sent_range";
+                break;
+            }
             if (sequence <= batch.complete
                     || (sequence == batch.partial && index <= batch.chunk)) {
                 batch.accepted = true;
                 continue;
             }
             if (!((batch.partial == 0L && sequence == batch.complete + 1L && index == 1)
-                    || (batch.partial > 0L && sequence == batch.partial && index == batch.chunk + 1))) break;
+                    || (batch.partial > 0L && sequence == batch.partial && index == batch.chunk + 1))) {
+                batch.rejection = "sequence_or_chunk_gap";
+                break;
+            }
             batch.fragments.add(fragment);
             if (index == count) {
                 batch.complete = sequence; batch.partial = 0L; batch.chunk = 0;
@@ -192,7 +199,20 @@ final class NavigatorMapLifecycleJournal {
             int partialChunk = Math.max(0, prefs.getInt(prefix + ".partialChunk", 0));
             Batch batch = select(fragments, complete, partialSequence, partialChunk,
                     sentThrough, sentPartialSequence, sentPartialChunk);
-            if (!batch.accepted) return new Result(false, 0L, 0L, 0);
+            if (!batch.accepted) {
+                String reason = "journal batch has no contiguous valid prefix: " + batch.rejection;
+                if (HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+                    JSONObject head = fragments.optJSONObject(0);
+                    reason += " producer=" + producerSession + " cursor=" + complete + "/" + partialSequence + "/" + partialChunk
+                            + " expected=" + (partialSequence > 0 ? partialSequence : complete + 1) + "/"
+                            + (partialSequence > 0 ? partialChunk + 1 : 1)
+                            + " first=" + (head == null ? "invalid" : head.optLong("sequence", -1) + "/"
+                            + head.optInt("detailChunkIndex", 1) + "/" + head.optInt("detailChunkCount", 1))
+                            + " sent=" + sentThrough + "/" + sentPartialSequence + "/" + sentPartialChunk
+                            + " fragments=" + fragments.length();
+                }
+                return new Result(false, 0L, 0L, 0, reason);
+            }
             if (!batch.fragments.isEmpty() && !store.store(owner, producerSession, batch.fragments)) {
                 return new Result(false, 0L, 0L, 0,
                         "event_batch_write_unconfirmed: writer returned false; underlying cause is in collector diagnostics");

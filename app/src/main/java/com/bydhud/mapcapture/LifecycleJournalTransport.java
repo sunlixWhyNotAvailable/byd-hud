@@ -32,6 +32,12 @@ public final class LifecycleJournalTransport {
     private static final RepeatedFailure storageFailures = new RepeatedFailure();
     // Owned exclusively by DISK; restored sequences and ACK cursors remain durable.
     private static LifecycleJournalSpool spool;
+    private static Bundle outstanding;
+    // WIRE only. A lease transition (including post-stop drain) bypasses the retry delay.
+    private static volatile boolean active;
+    private static String lastLease = "", lastFailure = "";
+    private static boolean lastActive;
+    private static long retryAt, retryDelay;
 
     private static final class Entry {
         final String name, owner, detail;
@@ -54,7 +60,8 @@ public final class LifecycleJournalTransport {
 
     public static void policy(Bundle reply) {
         detailed = reply.getBoolean("detailedLogs", false);
-        transferAllowed = reply.getBoolean("active", false) || reply.getBoolean("journalEnabled", false);
+        active = reply.getBoolean("active", false);
+        transferAllowed = active || reply.getBoolean("journalEnabled", false);
         if (reply.getBoolean("active", false)) captureSession = reply.getString("session", "");
     }
 
@@ -126,6 +133,13 @@ public final class LifecycleJournalTransport {
     private static Bundle batch() throws Exception {
         drain();
         LifecycleJournalSpool store = storage();
+        if (outstanding != null) {
+            Bundle retry = new Bundle(outstanding);
+            retry.putString("captureSession", captureSession);
+            retry.remove("lifecycleJournalError");
+            if (!store.writeFault().isEmpty()) retry.putString("lifecycleJournalError", store.writeFault());
+            return retry;
+        }
         LifecycleJournalBatch batch = store.batch(true);
         storagePending = store.pendingEventCount();
         storageFault = store.writeFault();
@@ -140,14 +154,30 @@ public final class LifecycleJournalTransport {
         data.putLong("lifecycleChunkSequence", batch.partialSequence);
         data.putInt("lifecycleChunkIndex", batch.partialChunkIndex);
         if (!store.writeFault().isEmpty()) data.putString("lifecycleJournalError", store.writeFault());
+        unacknowledgedBatchCount = batch.events.length();
+        if (unacknowledgedBatchCount > 0) outstanding = data;
         return data;
     }
 
+    private static void resetDelay() {
+        retryAt = retryDelay = 0;
+        lastFailure = "";
+    }
+
     private static final Runnable transfer = () -> {
-        if (!transferAllowed) return;
+        if (!transferAllowed) { resetDelay(); return; }
+        if (lastActive != active || !lastLease.equals(captureSession)) {
+            lastActive = active;
+            lastLease = captureSession;
+            resetDelay();
+        }
+        if (SystemClock.elapsedRealtime() < retryAt) return;
         try {
             Bundle sent = DISK.submit(LifecycleJournalTransport::batch).get();
-            unacknowledgedBatchCount = new org.json.JSONArray(sent.getString("lifecycleEvents")).length();
+            if (unacknowledgedBatchCount == 0 && storageFault.isEmpty()) {
+                resetDelay();
+                return;
+            }
             Bundle reply = app.getContentResolver().call(ENDPOINT, "journal", null, sent);
             if (reply == null || !reply.getBoolean("journalTransport", false))
                 throw new IllegalStateException("collector does not support separate journal transport; backlog retained");
@@ -162,11 +192,20 @@ public final class LifecycleJournalTransport {
                         sent.getLong("lifecycleCursorSequence"), sent.getLong("lifecycleChunkSequence"),
                         sent.getInt("lifecycleChunkIndex")))
                     throw new IllegalStateException("journal ACK outside sent range");
-                DISK.submit(() -> {
-                    if (!storage().acknowledge(complete, partial, chunk))
+                boolean progress = DISK.submit(() -> {
+                    LifecycleJournalSpool store = storage();
+                    // An asynchronous writer can return its prior durable ACK while the next
+                    // write is pending. Never move a partial cursor backwards in that case.
+                    if (complete == store.acknowledgedSequence()
+                            && (partial < store.acknowledgedPartialSequence()
+                            || (partial == store.acknowledgedPartialSequence()
+                            && chunk <= store.acknowledgedPartialChunk()))) return false;
+                    if (!store.acknowledge(complete, partial, chunk))
                         throw new IllegalStateException("journal ACK rejected by durable cursor");
-                    return null;
+                    outstanding = null;
+                    return true;
                 }).get();
+                if (progress) resetDelay();
                 if (complete == sent.getLong("lifecycleCursorSequence")
                         && partial == sent.getLong("lifecycleChunkSequence")
                         && chunk == sent.getInt("lifecycleChunkIndex")) unacknowledgedBatchCount = 0;
@@ -179,11 +218,16 @@ public final class LifecycleJournalTransport {
                 throw new IllegalStateException("journal pending owner/session mismatch");
             if (unacknowledgedBatchCount > 0 && !reply.getBoolean("journalAccepted", false) && !pending)
                 throw new IllegalStateException("collector returned no durable ACK for a nonempty batch; cause unavailable");
+            resetDelay();
             fault = "";
             String recovered = transferFailures.recovered();
             if (recovered != null) Log.i("BydHudMapCapture", "transfer " + recovered);
         } catch (Exception error) {
             if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+            String cause = error.toString();
+            retryDelay = cause.equals(lastFailure) ? Math.min(4_000L, retryDelay * 2L) : 500L;
+            lastFailure = cause;
+            retryAt = SystemClock.elapsedRealtime() + retryDelay;
             failure("transfer", error);
         }
     };
