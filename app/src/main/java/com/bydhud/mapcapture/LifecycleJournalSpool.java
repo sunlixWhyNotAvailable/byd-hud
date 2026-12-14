@@ -112,6 +112,21 @@ final class LifecycleJournalSpool {
         }
     }
 
+    // A collector may have lost a cursor after the producer already persisted its ACK.
+    // Replay only retained events. Never rewind or synthesize the durable cursor.
+    LifecycleJournalBatch replay(long first, int chunk) throws IOException {
+        synchronized (lock) {
+            try (EventIterator events = new EventIterator(file)) {
+                LifecycleJournalBatch batch = LifecycleJournalBatch.build(events, true,
+                        first - 1, chunk > 1 ? first : 0L, chunk - 1);
+                if (batch.firstSequence != first || batch.events.length() == 0
+                        || batch.events.optJSONObject(0).optInt("detailChunkIndex") != chunk)
+                    throw new IOException("journal gap: requested fragment is no longer retained");
+                return batch;
+            }
+        }
+    }
+
     int pendingEventCount() { synchronized (lock) { return pendingEvents.size(); } }
     String writeFault() { synchronized (lock) { return writeFault; } }
 

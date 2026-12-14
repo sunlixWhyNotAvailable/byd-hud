@@ -20,6 +20,7 @@ final class NavigatorMapLifecycleJournal {
         java.util.concurrent.CountDownLatch completion;
         Result saved = new Result(false, 0L, 0L, 0);
         String error = "";
+        Result gap;
         Pending(String session) { this.session = session; }
     }
 
@@ -48,6 +49,18 @@ final class NavigatorMapLifecycleJournal {
                 PENDING.put(owner, pending);
             }
             current = pending;
+            if (current.gap != null) {
+                JSONObject head = fragments.optJSONObject(0);
+                if (head != null && (head.optLong("sequence") > current.gap.resumeSequence
+                        || (head.optLong("sequence") == current.gap.resumeSequence
+                        && head.optInt("detailChunkIndex", 1) > current.gap.resumeChunk))) {
+                    Result gap = current.gap;
+                    current.gap = null;
+                    return gap;
+                }
+                current.gap = null;
+                current.error = "";
+            }
             Result saved = bounded(current, through, partial, chunk);
             if (saved.accepted && saved.ackSequence == through
                     && saved.ackChunkSequence == partial && saved.ackChunkIndex == chunk) return saved;
@@ -59,6 +72,7 @@ final class NavigatorMapLifecycleJournal {
                         Result result = accept(context, owner, session, fragments, through, partial, chunk, store);
                         synchronized (PENDING) {
                             if (result.accepted) current.saved = result;
+                            current.gap = result.resumeSequence > 0 ? result : null;
                             current.error = result.error.isEmpty() && !result.accepted
                                     ? "journal batch has no contiguous valid prefix" : result.error;
                         }
@@ -95,6 +109,7 @@ final class NavigatorMapLifecycleJournal {
     }
 
     private static Result bounded(Pending current, long through, long partial, int chunk) {
+        if (current.gap != null) return current.gap;
         Result saved = current.saved;
         long complete = Math.min(saved.ackSequence, through);
         boolean samePartial = partial > complete && partial == saved.ackChunkSequence;
@@ -161,6 +176,8 @@ final class NavigatorMapLifecycleJournal {
         final int ackChunkIndex;
         final String error;
         final boolean pending;
+        final long resumeSequence;
+        final int resumeChunk;
 
         Result(boolean accepted, long ackSequence, long ackChunkSequence, int ackChunkIndex) {
             this(accepted, ackSequence, ackChunkSequence, ackChunkIndex, "");
@@ -172,6 +189,13 @@ final class NavigatorMapLifecycleJournal {
 
         Result(boolean accepted, long ackSequence, long ackChunkSequence, int ackChunkIndex,
                 String error, boolean pending) {
+            this(accepted, ackSequence, ackChunkSequence, ackChunkIndex, error, pending, 0L, 0);
+        }
+
+        Result(boolean accepted, long ackSequence, long ackChunkSequence, int ackChunkIndex,
+                String error, boolean pending, long resumeSequence, int resumeChunk) {
+            this.resumeSequence = resumeSequence;
+            this.resumeChunk = resumeChunk;
             this.accepted = accepted;
             this.ackSequence = ackSequence;
             this.ackChunkSequence = ackChunkSequence;
@@ -210,6 +234,11 @@ final class NavigatorMapLifecycleJournal {
                             + head.optInt("detailChunkIndex", 1) + "/" + head.optInt("detailChunkCount", 1))
                             + " sent=" + sentThrough + "/" + sentPartialSequence + "/" + sentPartialChunk
                             + " fragments=" + fragments.length();
+                }
+                if ("sequence_or_chunk_gap".equals(batch.rejection)) {
+                    return new Result(false, 0L, 0L, 0, reason, false,
+                            partialSequence > 0 ? partialSequence : complete + 1,
+                            partialSequence > 0 ? partialChunk + 1 : 1);
                 }
                 return new Result(false, 0L, 0L, 0, reason);
             }

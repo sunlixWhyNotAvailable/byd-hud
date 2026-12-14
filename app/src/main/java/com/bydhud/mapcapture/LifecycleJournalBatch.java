@@ -65,6 +65,7 @@ final class LifecycleJournalBatch {
 
             DetailChunks details = new DetailChunks(event.optString("detail", ""));
             int startChunk = sequence == partial ? partialChunk + 1 : 1;
+            if (startChunk < 1 || startChunk > details.count) break;
             while (details.nextIndex < startChunk - 1) details.next();
             for (int i = startChunk; i <= details.count; i++) {
                 JSONObject fragment;

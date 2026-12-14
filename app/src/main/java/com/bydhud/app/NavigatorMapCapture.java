@@ -446,6 +446,12 @@ public final class NavigatorMapCapture {
                     (owner, producer, fragments) -> storeJournalBatch(app, owner, producer, frameSession, fragments),
                     acceptsPending ? 0L : NavigatorMapLifecycleJournal.LEGACY_WAIT_MS);
             if (!saved.error.isEmpty()) answer.putString("journalError", saved.error);
+            if (saved.resumeSequence > 0) {
+                answer.putString("journalOwner", callerPackage);
+                answer.putString("journalSessionId", producerSession);
+                answer.putLong("journalResumeSequence", saved.resumeSequence);
+                answer.putInt("journalResumeChunk", saved.resumeChunk);
+            }
             if (acceptsPending && saved.pending) {
                 answer.putBoolean("journalPending", true);
                 answer.putString("journalOwner", callerPackage);

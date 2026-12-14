@@ -33,6 +33,8 @@ public final class LifecycleJournalTransport {
     // Owned exclusively by DISK; restored sequences and ACK cursors remain durable.
     private static LifecycleJournalSpool spool;
     private static Bundle outstanding;
+    private static long replaySequence;
+    private static int replayChunk;
     // WIRE only. A lease transition (including post-stop drain) bypasses the retry delay.
     private static volatile boolean active;
     private static String lastLease = "", lastFailure = "";
@@ -137,10 +139,21 @@ public final class LifecycleJournalTransport {
             Bundle retry = new Bundle(outstanding);
             retry.putString("captureSession", captureSession);
             retry.remove("lifecycleJournalError");
+            if (detailed) retry.putString("producerCursor", store.acknowledgedSequence() + "/"
+                    + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk());
+            else retry.remove("producerCursor");
             if (!store.writeFault().isEmpty()) retry.putString("lifecycleJournalError", store.writeFault());
             return retry;
         }
-        LifecycleJournalBatch batch = store.batch(true);
+        LifecycleJournalBatch batch;
+        try {
+            batch = replaySequence == 0 ? store.batch(true) : store.replay(replaySequence, replayChunk);
+        } catch (java.io.IOException error) {
+            if (replaySequence == 0 || !detailed) throw error;
+            throw new java.io.IOException("journal replay failed: expected=" + replaySequence + "/" + replayChunk
+                    + " producerCursor=" + store.acknowledgedSequence() + "/"
+                    + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk(), error);
+        }
         storagePending = store.pendingEventCount();
         storageFault = store.writeFault();
         Bundle data = new Bundle();
@@ -149,6 +162,8 @@ public final class LifecycleJournalTransport {
         data.putString("lifecycleOwner", app.getPackageName());
         data.putString("lifecycleSessionId", store.sessionId());
         data.putBoolean("journalAcceptsPending", true);
+        if (detailed) data.putString("producerCursor", store.acknowledgedSequence() + "/"
+                + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk());
         data.putString("lifecycleEvents", batch.events.toString());
         data.putLong("lifecycleCursorSequence", batch.completeThrough);
         data.putLong("lifecycleChunkSequence", batch.partialSequence);
@@ -181,6 +196,22 @@ public final class LifecycleJournalTransport {
             Bundle reply = app.getContentResolver().call(ENDPOINT, "journal", null, sent);
             if (reply == null || !reply.getBoolean("journalTransport", false))
                 throw new IllegalStateException("collector does not support separate journal transport; backlog retained");
+            long resume = reply.getLong("journalResumeSequence", 0L);
+            if (resume > 0 && !reply.getBoolean("journalAccepted", false)) {
+                int index = reply.getInt("journalResumeChunk", 0);
+                if (!app.getPackageName().equals(reply.getString("journalOwner"))
+                        || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId"))
+                        || index < 1 || resume > Math.max(sent.getLong("lifecycleCursorSequence"),
+                                sent.getLong("lifecycleChunkSequence")))
+                    throw new IllegalStateException("invalid journal replay request");
+                if (DISK.submit(() -> {
+                    if (replaySequence == resume && replayChunk == index) return false;
+                    replaySequence = resume;
+                    replayChunk = index;
+                    outstanding = null;
+                    return true;
+                }).get()) resetDelay();
+            }
             if (reply.getBoolean("journalAccepted", false)) {
                 if (!app.getPackageName().equals(reply.getString("journalOwner"))
                         || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId")))
@@ -194,6 +225,21 @@ public final class LifecycleJournalTransport {
                     throw new IllegalStateException("journal ACK outside sent range");
                 boolean progress = DISK.submit(() -> {
                     LifecycleJournalSpool store = storage();
+                    if (replaySequence > 0) {
+                        if (complete < replaySequence && (partial != replaySequence || chunk < replayChunk)) return false;
+                        boolean behind = complete < store.acknowledgedSequence()
+                                || (complete == store.acknowledgedSequence()
+                                && store.acknowledgedPartialSequence() > 0
+                                && (partial == 0 || chunk < store.acknowledgedPartialChunk()));
+                        if (behind) {
+                            replaySequence = partial > 0 ? partial : complete + 1;
+                            replayChunk = partial > 0 ? chunk + 1 : 1;
+                            outstanding = null;
+                            return true;
+                        }
+                        replaySequence = replayChunk = 0;
+                        outstanding = null;
+                    }
                     // An asynchronous writer can return its prior durable ACK while the next
                     // write is pending. Never move a partial cursor backwards in that case.
                     if (complete == store.acknowledgedSequence()
@@ -211,7 +257,8 @@ public final class LifecycleJournalTransport {
                         && chunk == sent.getInt("lifecycleChunkIndex")) unacknowledgedBatchCount = 0;
             }
             String collectorError = reply.getString("journalError", "");
-            if (!collectorError.isEmpty()) throw new IllegalStateException("collector: " + collectorError);
+            if (!collectorError.isEmpty()) throw new IllegalStateException("collector: " + collectorError
+                    + (detailed ? " producerCursor=" + sent.getString("producerCursor", "unknown") : ""));
             boolean pending = reply.getBoolean("journalPending", false);
             if (pending && (!app.getPackageName().equals(reply.getString("journalOwner"))
                     || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId"))))
