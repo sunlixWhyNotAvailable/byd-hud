@@ -37,7 +37,8 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     private static volatile String lastRuntimeDetail = "never connected";
     private final HandlerThread notificationThread =
             new HandlerThread("BydHudNotificationCapture", Process.THREAD_PRIORITY_BACKGROUND);
-    private Handler notificationHandler;
+    private volatile Handler notificationHandler;
+    private volatile boolean destroyed;
     private final Object postedLock = new Object();
     private final LinkedHashMap<String, StatusBarNotification> pendingPosted =
             new LinkedHashMap<>();
@@ -135,12 +136,12 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void onListenerConnected() {
         super.onListenerConnected();
+        if (destroyed) return;
         activeService = this;
         lastConnectedElapsedMs = SystemClock.elapsedRealtime();
         lastRuntimeDetail = "connected; validation pending";
         NavCaptureIngressPolicy.refreshPreferencesAsync(this);
-        Handler handler = notificationHandler;
-        if (handler != null) handler.post(() -> {
+        postWhileAlive(() -> {
             if (activeService != this) return;
             if (HudPrefs.isUserShutdownActive(this)) {
                 lastRuntimeDetail = "connected while shutdown active";
@@ -157,41 +158,46 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     @Override
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void onListenerDisconnected() {
-        if (activeService == this) {
-            activeService = null;
-        }
-        Handler handler = notificationHandler;
-        if (handler != null) {
-            handler.removeCallbacksAndMessages(null);
-        }
-        clearPendingPosted();
-        lastDisconnectedElapsedMs = SystemClock.elapsedRealtime();
-        lastRuntimeDetail = "disconnected elapsedMs=" + lastDisconnectedElapsedMs;
-        postNotificationTeardown("listener-disconnected");
+        // NotificationListenerService.onDestroy() also dispatches this callback.
+        if (!destroyed) detachListener(false);
         super.onListenerDisconnected();
     }
 
     @Override
     //cleans up lifecycle state here so Android teardown does not leave stale runtime markers behind.
     public void onDestroy() {
-        if (activeService == this) {
-            activeService = null;
+        try {
+            detachListener(true);
+            super.onDestroy();
+        } finally {
+            notificationThread.quitSafely();
         }
-        Handler handler = notificationHandler;
-        if (handler != null) {
-            handler.removeCallbacksAndMessages(null);
+    }
+
+    private void detachListener(boolean terminal) {
+        synchronized (postedLock) {
+            if (destroyed) return;
+            destroyed = terminal;
+            if (activeService == this) activeService = null;
+            if (notificationHandler != null) notificationHandler.removeCallbacksAndMessages(null);
+            clearPendingPosted();
+            lastDisconnectedElapsedMs = SystemClock.elapsedRealtime();
+            lastRuntimeDetail = terminal ? "destroyed" : "disconnected elapsedMs=" + lastDisconnectedElapsedMs;
+            postNotificationTeardown(terminal ? "listener-destroyed" : "listener-disconnected");
+            if (terminal) notificationHandler = null;
         }
-        clearPendingPosted();
-        lastRuntimeDetail = "destroyed";
-        postNotificationTeardown("listener-destroyed");
-        notificationThread.quitSafely();
-        super.onDestroy();
+    }
+
+    private boolean postWhileAlive(Runnable work) {
+        synchronized (postedLock) {
+            return !destroyed && notificationHandler != null && notificationHandler.post(work);
+        }
     }
 
     @Override
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void onNotificationPosted(StatusBarNotification sbn) {
-        if (sbn == null) return;
+        if (destroyed || sbn == null) return;
         String packageName = safe(sbn.getPackageName());
         if (packageName.isEmpty()) return;
         boolean newlyObserved;
@@ -211,21 +217,15 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     }
 
     private void enqueuePosted(StatusBarNotification sbn) {
-        Handler handler = notificationHandler;
-        if (handler == null) return;
         String token = postedToken(sbn);
         synchronized (postedLock) {
+            if (destroyed || notificationHandler == null) return;
             pendingPosted.put(token, sbn);
             while (pendingPosted.size() > 32) {
                 pendingPosted.remove(pendingPosted.keySet().iterator().next());
             }
             if (postedDrainScheduled) return;
-            postedDrainScheduled = true;
-        }
-        if (!handler.post(this::drainPosted)) {
-            synchronized (postedLock) {
-                postedDrainScheduled = false;
-            }
+            postedDrainScheduled = notificationHandler.post(this::drainPosted);
         }
     }
 
@@ -256,11 +256,8 @@ public final class NavNotificationListenerService extends NotificationListenerSe
             }
             processed++;
         }
-        Handler handler = notificationHandler;
-        if (handler == null || !handler.post(this::drainPosted)) {
-            synchronized (postedLock) {
-                postedDrainScheduled = false;
-            }
+        synchronized (postedLock) {
+            postedDrainScheduled = !pendingPosted.isEmpty() && postWhileAlive(this::drainPosted);
         }
     }
 
@@ -327,7 +324,7 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     @Override
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void onNotificationRemoved(StatusBarNotification sbn) {
-        if (sbn == null) return;
+        if (destroyed || sbn == null) return;
         synchronized (postedLock) {
             pendingPosted.remove(postedToken(sbn));
         }
@@ -346,8 +343,7 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     }
 
     private boolean postNotificationWork(Runnable work) {
-        Handler handler = notificationHandler;
-        return handler != null && work != null && handler.post(() -> {
+        return work != null && postWhileAlive(() -> {
             if (activeService == this && !HudPrefs.isUserShutdownActive(this)) {
                 work.run();
             }
