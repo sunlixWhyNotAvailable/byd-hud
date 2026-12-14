@@ -64,7 +64,7 @@ Configure the app while parked.
 3. In BYD system settings, set `Disable background Apps → BYD HUD` to `Off` so the system allows background operation.
 4. Install a compatible navigator from `Apps`, or prepare one with the `Patch` tab. If Android requires replacing an existing navigator, read the data-loss warning before confirming.
 5. In the vehicle's HUD settings, enable `Navigation fusion` for native turn arrows.
-6. In `Apps`, enable `HUD` for your navigator, then start a route in that navigator.
+6. In `Apps`, enable `Show on HUD` for your navigator, then start a route in that navigator.
 
 You can enable HUD before or after starting a route. Turn guidance requires an active route. With Waze 5.25 open, [camera warnings](#traffic-light-field) can also appear without a route.
 
@@ -86,7 +86,7 @@ Accessibility and notification access do not replace a compatible navigator buil
 
 ## Everyday use
 
-In `Apps`, select the navigator's `HUD` switch and start navigation. BYD HUD can continue working while the navigator is visible or after you switch applications, provided background operation is allowed.
+In `Apps`, enable `Show on HUD` for your navigator and start navigation. BYD HUD can continue working while the navigator is visible or after you switch applications, provided background operation is allowed.
 
 The navigator download area offers `Download`, then `Install`. `Installed` can also be used to reinstall an offered package. The app checks downloaded files before installation. If an operation fails, open `Error` for the reason and use `Retry`.
 

@@ -6708,20 +6708,22 @@ private fun AppRow(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val controlWidth = 220.dp
             if (supported) {
-                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = 150.dp) {
+                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = controlWidth) {
                     runAction { activity.composeSetHudForPackage(row.packageName, it) }
                 }
-            }
-            CompactSwitchBox(copy.log, row.logOnlyEnabled, palette, width = 150.dp) {
-                runAction { activity.composeSetLogOnlyForPackage(row.packageName, it) }
+            } else {
+                CompactSwitchBox(copy.log, row.logOnlyEnabled, palette, width = controlWidth) {
+                    runAction { activity.composeSetLogOnlyForPackage(row.packageName, it) }
+                }
             }
             HudButton(
                 dashboardText,
                 palette,
                 primary = row.runtimeBacked && !row.canReturnToMain,
                 enabled = dashboardEnabled,
-                width = 220.dp
+                width = controlWidth
             ) {
                 runAction { activity.composeToggleDashboard(row.packageName) }
             }
@@ -11741,8 +11743,8 @@ private fun enCopy() = Copy(
     wazeFeatures = "Waze features",
     customSurface = "Start with custom surface",
     customSurfaceHint = "Open Waze's navigation surface only after a route starts. Use ordinary Waze for search and route setup.",
-    hud = "HUD",
-    log = "Log",
+    hud = "Show on HUD",
+    log = "Record logs",
     sendDashboard = "Send to dashboard",
     sendMain = "Send to main",
     startAppFirst = "Start app first",
@@ -11985,7 +11987,8 @@ private fun uaCopy() = enCopy().copy(
     wazeFeatures = "Функції Waze",
     customSurface = "Запускати з власним surface",
     customSurfaceHint = "Відкривати навігаційний surface Waze лише після початку маршруту. Для пошуку та побудови маршруту використовуйте звичайний Waze.",
-    log = "Лог",
+    hud = "Виводити на HUD",
+    log = "Записувати логи",
     sendDashboard = "На приборку",
     sendMain = "На основний екран",
     startAppFirst = "Спочатку запусти",
@@ -12237,7 +12240,8 @@ private fun ruCopy() = enCopy().copy(
     wazeFeatures = "Возможности Waze",
     customSurface = "Запускать с собственным surface",
     customSurfaceHint = "Открывать навигационный surface Waze только после начала маршрута. Для поиска и построения маршрута используйте обычный Waze.",
-    log = "Лог",
+    hud = "Выводить на HUD",
+    log = "Записывать логи",
     sendDashboard = "На приборку",
     sendMain = "На главный экран",
     startAppFirst = "Сначала запусти",
