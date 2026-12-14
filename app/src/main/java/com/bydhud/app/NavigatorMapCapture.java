@@ -755,7 +755,9 @@ public final class NavigatorMapCapture {
         }
 
         String status = string(data, "status", "missing_status");
-        long copyStarted = SystemClock.elapsedRealtimeNanos();
+        boolean detailedCopy = HudPrefs.isDetailedDebugArtifactsEnabled(app);
+        long copyStarted = detailedCopy ? SystemClock.elapsedRealtimeNanos() : 0L;
+        if (detailedCopy) data.putLong("collectorReceiptMs", receivedAt);
         Bitmap bitmap;
         try {
             bitmap = bitmap(data);
@@ -763,11 +765,12 @@ public final class NavigatorMapCapture {
         } catch (android.system.ErrnoException | RuntimeException | OutOfMemoryError error) {
             logFailureEpisode(app, bitmapFailures.record(FailureDiagnostics.format(error, "map-bitmap", callerPackage)));
             finishProcessing(resultSession, id);
+            if (detailedCopy) data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
             logResultError(app, callerPackage, resultSession, id, status, "bitmap_decode_failed", data);
             answer.putString("error", "bitmap_decode_failed");
             return answer;
         }
-        data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
+        if (detailedCopy) data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
         String invalidReason = validateBitmap(bitmap, status);
         answer.putBoolean("accepted", true);
         if (invalidReason != null) {
@@ -779,6 +782,12 @@ public final class NavigatorMapCapture {
         HudMapProfile.Source validatedSource = classifySource(callerPackage, string(data, "source", ""),
                 string(data, "frameSourceMode", ""), string(data, "backgroundState", ""), modeAtRequest,
                 longValue(data, "captureProtocol", 0L));
+        if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+            recycle(bitmap);
+            finishProcessing(resultSession, id);
+            logResultError(app, callerPackage, resultSession, id, status, "expired_during_copy", data);
+            return answer;
+        }
         synchronized (LOCK) {
             if ((expectedAtRequest != null && validatedSource != expectedAtRequest)
                     || (WAZE_PACKAGE.equals(callerPackage) && activeSourceModeRevision != modeRevision)
@@ -795,7 +804,7 @@ public final class NavigatorMapCapture {
             scheduleExpiryLocked(callerPackage, generation, resultSession, FRAME.frameSequence(), receivedAt);
         }
         Bitmap acceptedBitmap = bitmap;
-        if (HudPrefs.isDetailedDebugArtifactsEnabled(app)) {
+        if (detailedCopy) {
             data.putLong("collectorEnqueueNs", SystemClock.elapsedRealtimeNanos());
         }
         if (receiverWorker == null || !receiverWorker.post(() -> processFrame(
@@ -827,7 +836,6 @@ public final class NavigatorMapCapture {
         final boolean detailedTiming = data.containsKey("collectorEnqueueNs")
                 && HudPrefs.isDetailedDebugArtifactsEnabled(app);
         if (detailedTiming) {
-            data.putLong("collectorReceiptMs", receivedAt);
             data.putLong("collectorQueueNs", SystemClock.elapsedRealtimeNanos()
                     - data.getLong("collectorEnqueueNs"));
         }
