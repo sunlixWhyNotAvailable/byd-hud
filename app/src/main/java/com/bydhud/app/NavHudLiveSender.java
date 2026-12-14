@@ -4766,6 +4766,7 @@ final class NavHudLiveSender {
         if (!acceptsGMapsTeardownForTest(
                 isCurrentGMapsDirectCallback(ownerPackage, callbackGeneration),
                 routeGeneration, callbackGeneration)) return;
+        tbtPublisher.releaseHudPriority(ownerPackage, routeGeneration, false, "navigation-ended");
         invalidateManeuverLight(ownerPackage);
         NavigatorRouteReceiver.sourceEnded(ownerPackage, "gmaps-ended:" + reason);
         if (manualTbtActive) {
@@ -4938,6 +4939,7 @@ final class NavHudLiveSender {
             log("waze direct terminal ignored; already applied reason=" + safeReason(reason));
             return;
         }
+        tbtPublisher.releaseHudPriority(ownerPackage, routeGeneration, false, "navigation-ended");
         invalidateManeuverLight(ownerPackage);
         NavigatorRouteReceiver.sourceEnded(ownerPackage, "waze-ended:" + reason);
         WazeStartAdmission.PROCESS.invalidate();
@@ -5758,15 +5760,14 @@ final class NavHudLiveSender {
         if (WAZE_PACKAGE.equals(packageName) && wazeDirectChannel.isActive()) {
             tbtPublisher.updateOwnerHudPriority(
                     packageName, wazeDirectChannel.sessionGeneration(),
-                    NavCapturePrefs.isHudEnabled(context, packageName)
-                            && !tbtWazeObserver,
+                    isHudOutputOwner(packageName) && !wazeDirectRouteEnded
+                            && !wazeDirectRouteTerminalFence,
                     HudPrefs.isSwitchToTbtOnHudStartEnabled(context));
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)
                 && gmapsDirectChannel.isRunning()) {
             tbtPublisher.updateOwnerHudPriority(
                     packageName, gmapsDirectChannel.sessionGeneration(),
-                    NavCapturePrefs.isHudEnabled(context, packageName)
-                            && !tbtGMapsObserver,
+                    isHudOutputOwner(packageName) && !gmapsDirectRouteEnded,
                     HudPrefs.isSwitchToTbtOnHudStartEnabled(context));
         }
     }
@@ -6114,16 +6115,13 @@ final class NavHudLiveSender {
         activePackage = packageName;
         NavCaptureIngressPolicy.refreshPreferences(context);
         reconcileTbtOwnershipForHud(packageName);
-        updateTbtOwnerPriority(packageName);
         log("start package=" + packageName + " reason=" + reason);
+        if (resumeExistingDirectRouteForHud(packageName, reason)) return;
+        updateTbtOwnerPriority(packageName);
         if (WAZE_PACKAGE.equals(packageName)) {
-            if (!resumeExistingDirectRouteForHud(packageName, reason)) {
-                startWazeWhenAdmitted(reason, false);
-            }
+            startWazeWhenAdmitted(reason, false);
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)) {
-            if (!resumeExistingDirectRouteForHud(packageName, reason)) {
-                startGMapsDirectProbe(reason);
-            }
+            startGMapsDirectProbe(reason);
         } else {
             log("unsupported HUD package remains log-only package=" + packageName);
         }
@@ -6136,6 +6134,7 @@ final class NavHudLiveSender {
         long tbtGeneration = tbtOwnerGeneration(previous, channelGeneration);
         boolean retainRoute = shouldRetainRouteForTbt(previous);
         sourceSwitchInProgress = true;
+        tbtPublisher.releaseHudPriority(previous, tbtGeneration, retainRoute, "source-switch");
         maneuverLightReading = null;
         surrenderManeuverLight();
         long switchToken = ++sourceSwitchToken;
@@ -6151,7 +6150,6 @@ final class NavHudLiveSender {
             tbtGMapsObserver = retainRoute;
             cancelGMapsDirectTimeout();
         }
-        tbtPublisher.updateOwnerHudPriority(previous, tbtGeneration, false);
         log("source switch begin previous=" + previous + " next=" + next
                 + " retainTbt=" + retainRoute + " reason=" + safeReason(reason));
         hudOutput.endNavigationOutput(
@@ -6252,16 +6250,19 @@ final class NavHudLiveSender {
 
     private void promoteExistingDirectRouteForHud(String ownerPackage,
             long sessionGeneration, String reason, Runnable publishCachedFrame) {
+        VehicleTbtPublisher.HudPromotion promotion =
+                tbtPublisher.awaitHudClaim(ownerPackage, sessionGeneration);
         hudOutput.claimDirectOwnerForPromotion(
                 ownerPackage, sessionGeneration,
                 "hud-promoted:" + safeReason(reason),
                 claimed -> handler.post(() -> {
-                    if (!acceptsDirectPromotionForTest(
-                            claimed, active,
-                            sourceSwitchInProgress || stopInProgress || runtimeReinitInProgress,
-                            activePackage,
-                            directSessionGeneration(ownerPackage),
-                            ownerPackage, sessionGeneration)) {
+                    if (!tbtPublisher.finishHudClaim(promotion) || !isHudOutputOwner(ownerPackage)
+                            || !acceptsDirectPromotionForTest(
+                                    claimed, active,
+                                    sourceSwitchInProgress || stopInProgress || runtimeReinitInProgress,
+                                    activePackage,
+                                    directSessionGeneration(ownerPackage),
+                                    ownerPackage, sessionGeneration)) {
                         log("direct route promotion rejected or stale package="
                                 + ownerPackage + " session=" + sessionGeneration
                                 + " claimed=" + claimed);
@@ -6360,6 +6361,11 @@ final class NavHudLiveSender {
         boolean retainTbtRoute = !forceTeardown
                 && isDirectNavigator(packageName)
                 && shouldRetainRouteForTbt(packageName);
+        if (isDirectNavigator(packageName)) {
+            tbtPublisher.releaseHudPriority(packageName,
+                    WAZE_PACKAGE.equals(packageName) ? wazeTbtGeneration : gmapsTbtGeneration,
+                    retainTbtRoute, "hud-off");
+        }
         if (WAZE_PACKAGE.equals(packageName) && retainTbtRoute) {
             tbtWazeObserver = true;
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)
@@ -6382,10 +6388,6 @@ final class NavHudLiveSender {
         surrenderManeuverLight();
         if (WAZE_PACKAGE.equals(packageName)) {
             long teardownToken = advanceTbtLifecycleToken();
-            if (retainTbtRoute) {
-                tbtPublisher.updateOwnerHudPriority(
-                        WAZE_PACKAGE, wazeTbtGeneration, false);
-            }
             hudOutput.endNavigationOutput(
                     WAZE_PACKAGE, wazeGeneration,
                     "waze-stop:" + safeReason(reason),
@@ -6415,10 +6417,6 @@ final class NavHudLiveSender {
         }
         if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)) {
             long teardownToken = advanceTbtLifecycleToken();
-            if (retainTbtRoute) {
-                tbtPublisher.updateOwnerHudPriority(
-                        GMapsDirectChannel.PACKAGE_NAME, gmapsTbtGeneration, false);
-            }
             hudOutput.endNavigationOutput(
                     GMapsDirectChannel.PACKAGE_NAME, gmapsGeneration,
                     "gmaps-stop:" + safeReason(reason),
@@ -6522,6 +6520,9 @@ final class NavHudLiveSender {
                 ? tbtPublisher.ownerPackage() : "";
         long tbtGeneration = tbtPublisher.ownerGeneration();
         long teardownToken = advanceTbtLifecycleToken();
+        if (isDirectNavigator(hudOwner)) {
+            tbtPublisher.releaseHudPriority(hudOwner, tbtGeneration, false, "package-replaced");
+        }
         active = false;
         if (isDirectNavigator(hudOwner)) {
             hudOutput.endNavigationOutput(

@@ -77,6 +77,7 @@ final class VehicleTbtPublisher {
     private String lastManeuverMappingLogKey = "";
     private boolean teardownEligible;
     private boolean ownerHasHudPriority;
+    private HudPromotion pendingPromotion;
     private long activeStatusProxy = -1L;
     private volatile String activeStatusTx;
     private volatile long routeToken;
@@ -291,6 +292,10 @@ final class VehicleTbtPublisher {
             String reason, Runnable dashboardCompletion) {
         String owner = safe(packageName);
         if (owner.isEmpty()) return;
+        if (awaitingHudClaim(owner, generation)) {
+            hasHudPriority = false;
+            switchDashboard = false;
+        }
         if (hudCheckTransitionPending && !MANUAL_OWNER.equals(owner)) return;
         if (routeActive && MANUAL_OWNER.equals(ownerPackage) && !MANUAL_OWNER.equals(owner)) {
             log("tbt_route_start ignored manual_owner incoming=" + owner);
@@ -395,6 +400,10 @@ final class VehicleTbtPublisher {
             Runnable dashboardCompletion) {
         String current = safe(currentPackage);
         String successor = safe(successorPackage);
+        if (awaitingHudClaim(successor, successorGeneration)) {
+            successorHasHudPriority = false;
+            switchDashboard = false;
+        }
         if (hudCheckTransitionPending) return false;
         if (!routeActive || !matches(current, currentGeneration)
                 || !isDirectOwner(current) || !isDirectOwner(successor)
@@ -489,7 +498,8 @@ final class VehicleTbtPublisher {
     void clearGuidance(String packageName, long generation, String reason) {
         if (hudCheckTransitionPending) return;
         if (!routeActive || !matches(packageName, generation)) return;
-        stopStatusWatch("guidance-reset");
+        // The guidance token changes, but the same route still needs its queued activation.
+        stopStatusSamples("guidance-reset");
         ++routeToken;
         startStatusWatch("guidance-reset");
         resetGuidanceDedup();
@@ -701,6 +711,42 @@ final class VehicleTbtPublisher {
         instrument.setOutputDemand(false, "route-end:" + safe(reason));
     }
 
+    // One asynchronous HUD claim at a time. Frames can still feed TBT while it is pending.
+    static final class HudPromotion {
+        final String owner;
+        final long generation;
+
+        HudPromotion(String owner, long generation) {
+            this.owner = owner;
+            this.generation = generation;
+        }
+    }
+
+    HudPromotion awaitHudClaim(String owner, long generation) {
+        pendingPromotion = new HudPromotion(owner, generation);
+        return pendingPromotion;
+    }
+
+    private boolean awaitingHudClaim(String owner, long generation) {
+        return pendingPromotion != null && pendingPromotion.generation == generation
+                && pendingPromotion.owner.equals(owner);
+    }
+
+    boolean finishHudClaim(HudPromotion claim) {
+        if (pendingPromotion != claim) return false;
+        pendingPromotion = null;
+        return true;
+    }
+
+    // Revoke before asynchronous HUD clearing. TBT teardown/handoff keeps its original order.
+    void releaseHudPriority(String owner, long generation, boolean retainTbt, String reason) {
+        if (awaitingHudClaim(owner, generation)) pendingPromotion = null;
+        if (!routeActive || !matches(owner, generation) || !ownerHasHudPriority) return;
+        ownerHasHudPriority = false;
+        stopStatusWatch(reason);
+        if (!retainTbt) hasInstrumentStatus = false;
+    }
+
     void updateOwnerHudPriority(String packageName, long generation, boolean hasHudPriority) {
         updateOwnerHudPriority(packageName, generation, hasHudPriority, false);
     }
@@ -708,6 +754,7 @@ final class VehicleTbtPublisher {
     void updateOwnerHudPriority(String packageName, long generation,
             boolean hasHudPriority, boolean switchDashboard) {
         if (matches(packageName, generation)) {
+            if (hasHudPriority && awaitingHudClaim(packageName, generation)) return;
             boolean gainedHudPriority = changeHudPriority(hasHudPriority, false);
             if (switchDashboard && gainedHudPriority) {
                 dispatchDashboard(ownerPackage, ownerGeneration,
@@ -929,6 +976,10 @@ final class VehicleTbtPublisher {
     private void sendStatus(int status, Trace trace, Runnable completion, StatusWatch recovery) {
         hasInstrumentStatus = true;
         lastInstrumentStatus = status;
+        if (status == STATUS_ACTIVE && awaitingHudClaim(trace.owner, trace.generation)) {
+            if (completion != null) completion.run();
+            return;
+        }
         HudCheckState selected = selectedCheck(trace);
         if (selected != null && selected.usesClusterDebug()) {
             instrument.sendClusterDebugStatus(status, result -> ownerHandler.post(() -> {
@@ -972,7 +1023,7 @@ final class VehicleTbtPublisher {
         instrument.sendNavigationStatus(status, admitted,
                 result -> ownerHandler.post(() -> {
                     recordInstrumentResult(result, trace, status, 0, -1, "");
-                    if (recovery != null) recovery.recordWrite(result, trace.transactionId);
+                    if (activatingHud || recovery != null) recordStatusWrite(result, trace, recovery);
                     if (completion != null) completion.run();
                 }));
         log("tbt_status=" + status);
@@ -1007,6 +1058,10 @@ final class VehicleTbtPublisher {
     private void stopStatusWatch(String reason) {
         activeStatusTx = null;
         activeStatusProxy = -1L;
+        stopStatusSamples(reason);
+    }
+
+    private void stopStatusSamples(String reason) {
         StatusWatch old = statusWatch;
         if (old == null) return;
         statusWatch = null;
@@ -1113,18 +1168,21 @@ final class VehicleTbtPublisher {
             long due = started + 3_000L;
             ownerHandler.postAtTime(this, due > now ? due : now + 3_000L);
         }
+    }
 
-        private void recordWrite(InstrumentProxyManager.Result result, String tx) {
-            StringBuilder outcome = new StringBuilder(label).append("restore_result tx=").append(tx);
-            if (result.intentionallySkipped) outcome.append(" skip=").append(result.skipReason);
-            if (!result.error.isEmpty()) outcome.append(" error=").append(result.error);
-            for (InstrumentProxyContract.Operation op : result.operations) {
-                outcome.append(' ').append(op.name).append('=').append(op.result);
-                if (!op.error.isEmpty()) outcome.append(" error=").append(op.error);
-                if (op.recoveredByFallback) outcome.append(" recoveredBySdk=true");
-            }
-            log(outcome.toString());
+    private void recordStatusWrite(InstrumentProxyManager.Result result, Trace trace, StatusWatch recovery) {
+        String label = recovery != null ? recovery.label + "restore_result"
+                : "nav_status activate_result owner=" + trace.owner + " generation=" + trace.generation
+                        + " reason=" + trace.reason;
+        StringBuilder outcome = new StringBuilder(label).append(" tx=").append(trace.transactionId);
+        if (result.intentionallySkipped) outcome.append(" skip=").append(result.skipReason);
+        if (!result.error.isEmpty()) outcome.append(" error=").append(result.error);
+        for (InstrumentProxyContract.Operation op : result.operations) {
+            outcome.append(' ').append(op.name).append('=').append(op.result);
+            if (!op.error.isEmpty()) outcome.append(" error=").append(op.error);
+            if (op.recoveredByFallback) outcome.append(" recoveredBySdk=true");
         }
+        log(outcome.toString());
     }
 
     private void sendInstrumentFrame(DirectTbtFrame frame, Trace trace) {
