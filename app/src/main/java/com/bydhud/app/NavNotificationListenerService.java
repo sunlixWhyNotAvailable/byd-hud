@@ -40,6 +40,7 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     private volatile Handler notificationHandler;
     private volatile boolean destroyed;
     private final Object postedLock = new Object();
+    private long connectionGeneration;
     private final LinkedHashMap<String, StatusBarNotification> pendingPosted =
             new LinkedHashMap<>();
     private boolean postedDrainScheduled;
@@ -136,21 +137,30 @@ public final class NavNotificationListenerService extends NotificationListenerSe
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void onListenerConnected() {
         super.onListenerConnected();
-        if (destroyed) return;
-        activeService = this;
-        lastConnectedElapsedMs = SystemClock.elapsedRealtime();
-        lastRuntimeDetail = "connected; validation pending";
+        final long connection;
+        synchronized (postedLock) {
+            if (destroyed) return;
+            connection = ++connectionGeneration;
+            activeService = this;
+            lastConnectedElapsedMs = SystemClock.elapsedRealtime();
+            lastRuntimeDetail = "connected; validation pending";
+        }
         NavCaptureIngressPolicy.refreshPreferencesAsync(this);
         postWhileAlive(() -> {
-            if (activeService != this) return;
-            if (HudPrefs.isUserShutdownActive(this)) {
-                lastRuntimeDetail = "connected while shutdown active";
+            boolean shutdown = HudPrefs.isUserShutdownActive(this);
+            synchronized (postedLock) {
+                // Removing pending callbacks cannot cancel validation already in progress.
+                if (destroyed || activeService != this || connection != connectionGeneration) return;
+                lastRuntimeDetail = shutdown ? "connected while shutdown active" : "connected";
+                if (!shutdown) {
+                    ShellRuntimeSession.captureServiceConnected(this);
+                    AppEventLogger.event(this, "notification_listener connected");
+                }
+            }
+            if (shutdown) {
                 suspendForUserShutdown(this, "listener-connected-shutdown-active");
                 return;
             }
-            lastRuntimeDetail = "connected";
-            ShellRuntimeSession.captureServiceConnected(this);
-            AppEventLogger.event(this, "notification_listener connected");
             processActiveNotifications("listener-connected");
         });
     }
@@ -178,6 +188,7 @@ public final class NavNotificationListenerService extends NotificationListenerSe
         synchronized (postedLock) {
             if (destroyed) return;
             destroyed = terminal;
+            ++connectionGeneration;
             if (activeService == this) activeService = null;
             if (notificationHandler != null) notificationHandler.removeCallbacksAndMessages(null);
             clearPendingPosted();
