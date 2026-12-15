@@ -90,7 +90,7 @@ In `Apps`, enable `Show on HUD` for your navigator and start navigation. BYD HUD
 
 The navigator download area offers `Download`, then `Install`. `Installed` can also be used to reinstall an offered package. The app checks downloaded files before installation. If an operation fails, open `Error` for the reason and use `Retry`.
 
-**Updating Waze 5.25.0.1 from [navigator assets v4](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/tag/navigator-assets-v4)?** Update BYD HUD to 3.7.2-beta.5 or later first. Then download and install Waze again over the existing patched copy. Its version number is unchanged, but it now refreshes maneuvers when a reroute keeps the same road geometry. Older betas expect the previous file checksum. Google Maps 26.30 in v4 is unchanged.
+**Updating Waze 5.25.0.1 from [navigator assets v4](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/tag/navigator-assets-v4)?** Update BYD HUD to 3.7.2-beta.6 or later first. Then download Waze again and install it over your existing patched copy. The version number is unchanged. The new build ties the countdown to the current maneuver and clears the previous time when the maneuver changes. Earlier betas expect a different checksum. You can keep the Google Maps v4 APK released on 2 December 2026.
 
 `Send to dashboard` and `Send to main` move an already running application between displays. Other installed apps can be moved too, but only supported navigators provide HUD guidance.
 
