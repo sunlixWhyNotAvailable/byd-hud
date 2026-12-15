@@ -8,8 +8,6 @@ import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -17,18 +15,11 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
-import java.security.KeyFactory;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
-import java.security.PublicKey;
 import java.security.Signature;
-import java.security.interfaces.RSAPrivateCrtKey;
 import java.security.interfaces.RSAPublicKey;
-import java.security.spec.PKCS8EncodedKeySpec;
-import java.security.spec.RSAPublicKeySpec;
-import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -92,12 +83,8 @@ final class LocalAdbBridge {
     private static final long FULL_INVENTORY_COMMAND_TIMEOUT_MS = 60_000L;
     private static final int SHANGHAI_SNAPSHOT_MAX_BYTES = 1024 * 1024;
     private static final Pattern SHANGHAI_SESSION_TOKEN = Pattern.compile("[a-f0-9]{12}");
-    private static final String KEY_DIR = "adb_keys";
     private static volatile boolean permissionGrantInProgress;
     private static volatile boolean gMapsPackageQueryUnsupported;
-    private static final String PRIVATE_KEY_FILE = "adb_key.priv";
-    private static final String PUBLIC_KEY_FILE = "adb_key.pub";
-    private static final String LEGACY_PRIVATE_KEY_FILE = "bydhud_adb_private.pk8";
     private static final String PREFS_NAME = "byd_hud_adb_bridge_prefs";
     private static final String KEY_AUTHORIZED_FINGERPRINT = "authorized_fingerprint";
     private static final String EXIT_MARKER = "__BYDHUD_EXIT__:";
@@ -256,9 +243,9 @@ final class LocalAdbBridge {
     static JSONObject configurationExportAdbState(Context context) {
         JSONObject state = new JSONObject();
         try {
-            File directory = new File(context.getFilesDir(), KEY_DIR);
-            state.put("privateKeyFilePresent", new File(directory, PRIVATE_KEY_FILE).isFile());
-            state.put("publicKeyFilePresent", new File(directory, PUBLIC_KEY_FILE).isFile());
+            AdbKeyStore keys = new AdbKeyStore(context.getFilesDir());
+            state.put("privateKeyFilePresent", keys.privateFile.toFile().isFile());
+            state.put("publicKeyFilePresent", keys.publicFile.toFile().isFile());
             state.put("keyLoadedInProcess", cachedKeyPair != null);
             String cached = cachedKeyFingerprint;
             state.put("cachedKeyAuthorization", cached.isEmpty() ? JSONObject.NULL
@@ -286,11 +273,7 @@ final class LocalAdbBridge {
         Context app = context.getApplicationContext();
         Socket socket = new Socket();
         try {
-            File directory = new File(app.getFilesDir(), KEY_DIR);
-            KeyPair pair = loadConfigurationExportKeyPair(
-                    new File(directory, PRIVATE_KEY_FILE),
-                    new File(directory, PUBLIC_KEY_FILE));
-            if (pair == null) throw new IOException("existing complete ADB key unavailable");
+            KeyPair pair = new AdbKeyStore(app.getFilesDir()).loadExisting();
             socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(CONNECT_TIMEOUT_MS);
             OpenResult opened = Connection.openConnectedSocket(app,
@@ -395,8 +378,7 @@ final class LocalAdbBridge {
             try {
                 if (closed.get() || openState.get() != SNAPSHOT_OPENING) throw openFailure();
                 if (context == null) throw new IOException("ADB snapshot context unavailable");
-                KeyPair pair = requireDiagnosticSnapshotKey(
-                        new File(context.getFilesDir(), KEY_DIR));
+                KeyPair pair = new AdbKeyStore(context.getFilesDir()).loadExisting();
                 if (closed.get() || openState.get() != SNAPSHOT_OPENING) throw openFailure();
                 long connectBudgetMs = remainingMillis(deadlineNanos);
                 if (connectBudgetMs == 0L) throw new DiagnosticSnapshotTimeoutException(
@@ -560,19 +542,6 @@ final class LocalAdbBridge {
 
     private static final class DiagnosticSnapshotCommandRun {
         final AtomicInteger outcome = new AtomicInteger(SNAPSHOT_COMMAND_RUNNING);
-    }
-
-    private static KeyPair requireDiagnosticSnapshotKey(File directory) throws IOException {
-        try {
-            KeyPair pair = loadConfigurationExportKeyPair(
-                    new File(directory, PRIVATE_KEY_FILE), new File(directory, PUBLIC_KEY_FILE));
-            if (pair == null) throw new IOException("existing complete ADB key unavailable");
-            return pair;
-        } catch (IOException error) {
-            throw error;
-        } catch (Exception error) {
-            throw new IOException("existing ADB key unavailable", error);
-        }
     }
 
     private static long remainingMillis(long deadlineNanos) {
@@ -812,11 +781,7 @@ final class LocalAdbBridge {
         Context app = context.getApplicationContext();
         Socket socket = new Socket();
         try {
-            File directory = new File(app.getFilesDir(), KEY_DIR);
-            KeyPair pair = loadConfigurationExportKeyPair(
-                    new File(directory, PRIVATE_KEY_FILE),
-                    new File(directory, PUBLIC_KEY_FILE));
-            if (pair == null) throw new IOException("existing complete ADB key unavailable");
+            KeyPair pair = new AdbKeyStore(app.getFilesDir()).loadExisting();
             socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(CONNECT_TIMEOUT_MS);
             OpenResult opened = Connection.openConnectedSocket(app,
@@ -908,6 +873,7 @@ final class LocalAdbBridge {
         private final AtomicReference<String> stopped = new AtomicReference<>();
         private volatile Connection connection;
         private volatile ShellResult unavailable;
+        private volatile IOException keyFailure;
         private String apkPath;
 
         private ConfigurationExportSession(Socket socket, long budgetMs) {
@@ -932,13 +898,15 @@ final class LocalAdbBridge {
             try {
                 guard = guard(CONNECT_TIMEOUT_MS, "connect/auth timeout");
                 apkPath = context.getApplicationInfo().sourceDir;
-                File directory = new File(context.getFilesDir(), KEY_DIR);
-                File privateFile = new File(directory, PRIVATE_KEY_FILE);
-                File publicFile = new File(directory, PUBLIC_KEY_FILE);
-                //Refuse partial, oversized or mismatched saved pairs; never repair/migrate them.
-                KeyPair pair = loadConfigurationExportKeyPair(privateFile, publicFile);
-                if (pair == null) {
-                    unavailable = exportFailure("denied", 126, "existing complete ADB key unavailable", "");
+                KeyPair pair;
+                try {
+                    pair = new AdbKeyStore(context.getFilesDir()).loadExisting();
+                } catch (IOException error) {
+                    keyFailure = error;
+                    Log.w(TAG, FailureDiagnostics.format(error, "configuration_export", "adb_key"));
+                    String detail = error.getCause() == null ? error.getMessage()
+                            : FailureDiagnostics.summary(error.getCause(), error.getMessage());
+                    unavailable = exportFailure("unavailable", -1, detail, "");
                     stop("key unavailable");
                     return;
                 }
@@ -1038,6 +1006,7 @@ final class LocalAdbBridge {
                 }
             }
             if (unavailable != null) {
+                if (keyFailure != null) throw keyFailure;
                 throw new IOException(unavailable.error.isEmpty()
                         ? "configuration export transport unavailable" : unavailable.error);
             }
@@ -1277,19 +1246,6 @@ final class LocalAdbBridge {
             stop("closed/cancelled");
             deadlines.shutdownNow();
         }
-    }
-
-    static KeyPair loadConfigurationExportKeyPair(File privateFile, File publicFile) throws Exception {
-        if (!privateFile.isFile() || !publicFile.isFile()
-                || privateFile.length() <= 0 || privateFile.length() > 16384
-                || publicFile.length() <= 0 || publicFile.length() > 16384) return null;
-        KeyPair pair = loadPersistedKeyPair(privateFile, publicFile, true);
-        if (pair == null || !(pair.getPrivate() instanceof RSAPrivateCrtKey)
-                || !(pair.getPublic() instanceof RSAPublicKey)) return null;
-        RSAPrivateCrtKey privateKey = (RSAPrivateCrtKey) pair.getPrivate();
-        RSAPublicKey publicKey = (RSAPublicKey) pair.getPublic();
-        return privateKey.getModulus().equals(publicKey.getModulus())
-                && privateKey.getPublicExponent().equals(publicKey.getPublicExponent()) ? pair : null;
     }
 
     private static ShellResult exportFailure(String status, int code, String error, String output) {
@@ -3168,131 +3124,15 @@ final class LocalAdbBridge {
             if (cached != null) {
                 return cached;
             }
-            KeyPair loaded = loadOrCreateKeyPairUncached(context);
-            cachedKeyPair = loaded;
-            cachedKeyFingerprint = fingerprint(loaded);
-            return loaded;
-        }
-    }
-
-    private static KeyPair loadOrCreateKeyPairUncached(Context context) throws Exception {
-        File keyDir = new File(context.getFilesDir(), KEY_DIR);
-        File privateFile = new File(keyDir, PRIVATE_KEY_FILE);
-        File publicFile = new File(keyDir, PUBLIC_KEY_FILE);
-        KeyPair persisted = loadPersistedKeyPair(privateFile, publicFile);
-        if (persisted != null) {
-            Log.i(TAG, "ADB key loaded key=" + fingerprint(persisted));
-            return persisted;
-        }
-
-        KeyPair repaired = loadPrivateOnlyKeyPair(privateFile);
-        if (repaired != null) {
-            writeKeyPairFiles(keyDir, privateFile, publicFile, repaired);
-            Log.i(TAG, "ADB key repaired key=" + fingerprint(repaired));
-            AppEventLogger.event(context, "adb_bridge key_repaired key=" + fingerprint(repaired));
-            return repaired;
-        }
-
-        KeyPair migrated = loadPrivateOnlyKeyPair(new File(context.getFilesDir(), LEGACY_PRIVATE_KEY_FILE));
-        if (migrated != null) {
-            writeKeyPairFiles(keyDir, privateFile, publicFile, migrated);
-            Log.i(TAG, "ADB key migrated key=" + fingerprint(migrated));
-            AppEventLogger.event(context, "adb_bridge key_migrated key=" + fingerprint(migrated));
-            return migrated;
-        }
-
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keyPair = generator.generateKeyPair();
-        writeKeyPairFiles(keyDir, privateFile, publicFile, keyPair);
-        Log.i(TAG, "ADB key generated key=" + fingerprint(keyPair));
-        AppEventLogger.event(context, "adb_bridge key_generated key=" + fingerprint(keyPair));
-        return keyPair;
-    }
-
-    //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static KeyPair loadPersistedKeyPair(File privateFile, File publicFile) throws Exception {
-        return loadPersistedKeyPair(privateFile, publicFile, false);
-    }
-
-    private static KeyPair loadPersistedKeyPair(File privateFile, File publicFile, boolean exportOnly) throws Exception {
-        if (!privateFile.exists() || !publicFile.exists()) {
-            return null;
-        }
-        try {
-            KeyFactory keyFactory = KeyFactory.getInstance("RSA");
-            PrivateKey privateKey = keyFactory.generatePrivate(
-                    new PKCS8EncodedKeySpec(readFile(privateFile, exportOnly ? 16384 : 0)));
-            PublicKey publicKey = keyFactory.generatePublic(
-                    new X509EncodedKeySpec(readFile(publicFile, exportOnly ? 16384 : 0)));
-            return new KeyPair(publicKey, privateKey);
-        } catch (Exception e) {
-            if (!exportOnly) Log.w(TAG, "ADB persisted keypair load failed; trying private-key repair", e);
-            return null;
-        }
-    }
-
-    //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static KeyPair loadPrivateOnlyKeyPair(File privateFile) throws Exception {
-        if (!privateFile.exists()) {
-            return null;
-        }
-        try {
-            KeyFactory keyFactory = KeyFactory.getInstance("RSA");
-            PrivateKey privateKey = keyFactory.generatePrivate(
-                    new PKCS8EncodedKeySpec(readFile(privateFile)));
-            RSAPrivateCrtKey privateCrtKey = (RSAPrivateCrtKey) privateKey;
-            PublicKey publicKey = keyFactory.generatePublic(new RSAPublicKeySpec(
-                    privateCrtKey.getModulus(),
-                    privateCrtKey.getPublicExponent()));
-            return new KeyPair(publicKey, privateKey);
-        } catch (Exception e) {
-            Log.w(TAG, "ADB private key load failed: " + privateFile.getName(), e);
-            return null;
-        }
-    }
-
-    //sends encoded data here so transport side effects stay behind a single boundary.
-    private static void writeKeyPairFiles(
-            File keyDir,
-            File privateFile,
-            File publicFile,
-            KeyPair keyPair) throws IOException {
-        if (!keyDir.exists() && !keyDir.mkdirs()) {
-            throw new IOException("Unable to create ADB key directory");
-        }
-        writeFile(privateFile, keyPair.getPrivate().getEncoded());
-        writeFile(publicFile, keyPair.getPublic().getEncoded());
-    }
-
-    //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static byte[] readFile(File file) throws IOException {
-        return readFile(file, 0);
-    }
-
-    private static byte[] readFile(File file, int maxBytes) throws IOException {
-        FileInputStream in = new FileInputStream(file);
-        try {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-            int read;
-            while ((read = in.read(buffer)) >= 0) {
-                if (maxBytes > 0 && bytes.size() + read > maxBytes) throw new IOException("Key file exceeds export limit");
-                bytes.write(buffer, 0, read);
+            AdbKeyStore.Loaded loaded = new AdbKeyStore(context.getFilesDir()).loadOrCreate();
+            String id = fingerprint(loaded.pair);
+            cachedKeyFingerprint = id;
+            cachedKeyPair = loaded.pair;
+            Log.i(TAG, "ADB key " + loaded.action + " key=" + id);
+            if (!"loaded".equals(loaded.action)) {
+                AppEventLogger.event(context, "adb_bridge key_" + loaded.action + " key=" + id);
             }
-            return bytes.toByteArray();
-        } finally {
-            in.close();
-        }
-    }
-
-    //sends encoded data here so transport side effects stay behind a single boundary.
-    private static void writeFile(File file, byte[] bytes) throws IOException {
-        FileOutputStream out = new FileOutputStream(file);
-        try {
-            out.write(bytes);
-        } finally {
-            out.close();
+            return loaded.pair;
         }
     }
 
