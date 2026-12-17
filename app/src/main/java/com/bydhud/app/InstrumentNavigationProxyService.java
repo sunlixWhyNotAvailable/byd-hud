@@ -2124,11 +2124,16 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     + " androidUser=" + (Process.myUid() / 100000) + " allowedUid=" + allowedUid
                     + " package=" + systemContext.getPackageName()
                     + " opPackage=" + systemContext.getOpPackageName() + " " + failure);
+            try {
+                logRecovery("proxySelinux=" + FailureDiagnostics.selinuxContextForLog(currentSelinuxContext()));
+            } catch (IOException | SecurityException error) {
+                logRecovery("selinux_context_failed " + stackTrace(error));
+            }
             java.lang.Process process = null;
             Thread reader = null;
             try {
                 process = new ProcessBuilder("/system/bin/sh", "-c",
-                        "id; cat /proc/self/attr/current; "
+                        "id; "
                         + "logcat -b main -b system -b events -d -t 120 -v threadtime "
                         + "ActivityManager:I ActivityTaskManager:I '*:S'; "
                         + "dumpsys activity services com.bydhud.app; dumpsys package com.bydhud.app")

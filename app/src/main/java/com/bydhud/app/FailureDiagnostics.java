@@ -19,6 +19,12 @@ final class FailureDiagnostics {
 
     private FailureDiagnostics() { }
 
+    static String selinuxContextForLog(String context) {
+        if (context == null) return "unknown";
+        // Only the final NUL in /proc/self/attr/current is a kernel terminator.
+        return context.endsWith("\0") ? context.substring(0, context.length() - 1) + "\\0" : context;
+    }
+
     static String summary(Throwable failure, String stage) {
         String value = (stage == null ? "" : stage + ": ")
                 + (failure == null ? "cause unknown" : failure.toString());
