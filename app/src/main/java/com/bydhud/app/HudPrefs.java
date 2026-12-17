@@ -859,6 +859,13 @@ final class HudPrefs {
         markOutputOptionChanged(KEY_CRUISE_TRAFFIC_LIGHT_UI);
     }
 
+    static boolean affectsHudGuidance(String key) {
+        return KEY_OUTPUT_NATIVE.equals(key) || KEY_OUTPUT_DISTANCE.equals(key)
+                || KEY_OUTPUT_STREET.equals(key) || KEY_OUTPUT_TEXT_DIRECTION.equals(key)
+                || KEY_ETA_OUTPUT_FIELD.equals(key) || KEY_ETA_STREET_FORMAT.equals(key)
+                || KEY_ETA_WAIT_FOR_FULL_TEXT.equals(key) || KEY_WAZE_ALERT_FIELD.equals(key);
+    }
+
     private static void markOutputOptionChanged(String key) {
         outputOptionsRevision++;
         NavHudLiveSender.onOutputPreferenceChanged(key);

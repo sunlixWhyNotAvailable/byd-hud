@@ -114,6 +114,12 @@ final class VehicleTbtPublisher {
     private boolean amapTransitionPending;
     private boolean amapSelectionDirty;
     private DirectTbtFrame latestNativeEtaFrame;
+    private final EtaStreetTextGate streetGate = new EtaStreetTextGate();
+    private long scheduledStreetRelease;
+    private final Runnable releaseStreet = () -> {
+        scheduledStreetRelease = 0L;
+        refreshHudGuidance("eta-street-release");
+    };
     private Trace latestNativeEtaTrace;
     private NativeEtaSnapshot latestNativeEta;
     private HudState latestManualState;
@@ -433,8 +439,7 @@ final class VehicleTbtPublisher {
         hasInstrumentStatus = true;
         lastInstrumentStatus = STATUS_ACTIVE;
 
-        Trace successorTrace = trace(successor, successorGeneration,
-                reason, successorFrame, null);
+        Trace successorTrace = directTrace(successorFrame, reason);
         latestNativeEtaFrame = successorFrame;
         latestNativeEtaTrace = successorFrame == null ? null : successorTrace;
         if (successorFrame != null) {
@@ -445,7 +450,7 @@ final class VehicleTbtPublisher {
         if (policyStable && routeToken == successorRouteToken) {
             sendStatus(STATUS_ACTIVE, successorTrace);
             if (successorFrame != null) {
-                sendInstrumentFrame(successorFrame, successorTrace);
+                sendInstrumentFrame(successorTrace);
                 NativeEtaSnapshot etaSnapshot = updateNativeEta(
                         successorFrame, successorTrace, reason);
                 dispatchNativeEtaSnapshot(etaSnapshot, successorFrame,
@@ -488,9 +493,9 @@ final class VehicleTbtPublisher {
         latestManualState = null;
         boolean hasGuidance = frame.hasGuidance();
         if (hasGuidance) handoffPendingInstrumentRecovery = false;
-        Trace trace = trace(packageName, generation, reason, frame, null);
+        Trace trace = directTrace(frame, reason);
         lastGuidanceHasAmapFallback = true;
-        if (hasGuidance) sendInstrumentFrame(frame, trace);
+        if (hasGuidance || trace.hudOptions != null) sendInstrumentFrame(trace);
         NativeEtaSnapshot etaSnapshot = updateNativeEta(frame, trace, reason);
         dispatchNativeEtaSnapshot(etaSnapshot, frame, trace, reason, false, true);
     }
@@ -502,13 +507,19 @@ final class VehicleTbtPublisher {
         stopStatusSamples("guidance-reset");
         ++routeToken;
         startStatusWatch("guidance-reset");
+        resetStreetGate();
         resetGuidanceDedup();
         resetNativeEtaCaches("guidance-unavailable:" + safe(reason));
         DirectTbtFrame frame = latestNativeEtaFrame == null
                 ? DirectTbtFrame.empty() : latestNativeEtaFrame.withoutGuidance();
-        Trace trace = trace(packageName, generation, reason, frame, null);
-        sendInstrumentGuidance(0, -1, "", LanePayload.EMPTY, trace,
-                instrumentNavigationFieldsAllowed(), true);
+        Trace trace = directTrace(frame, reason);
+        if (trace.hudOptions != null) {
+            // A lost turn does not invalidate an independent warning or route ETA.
+            sendInstrumentFrame(trace);
+        } else {
+            sendInstrumentGuidance(0, -1, "", LanePayload.EMPTY, trace,
+                    instrumentNavigationFieldsAllowed(), true);
+        }
         NativeEtaSnapshot etaSnapshot = updateNativeEta(frame, trace, reason);
         lastGuidanceHasAmapFallback = true;
         dispatchNativeEtaSnapshot(etaSnapshot, frame, trace, reason, false, true);
@@ -743,6 +754,7 @@ final class VehicleTbtPublisher {
         if (awaitingHudClaim(owner, generation)) pendingPromotion = null;
         if (!routeActive || !matches(owner, generation) || !ownerHasHudPriority) return;
         ownerHasHudPriority = false;
+        resetStreetGate();
         stopStatusWatch(reason);
         if (!retainTbt) hasInstrumentStatus = false;
     }
@@ -766,6 +778,7 @@ final class VehicleTbtPublisher {
 
     private boolean changeHudPriority(boolean priority, boolean newGeneration) {
         boolean gained = priority && !ownerHasHudPriority;
+        if (ownerHasHudPriority && !priority) resetStreetGate();
         ownerHasHudPriority = priority;
         if (newGeneration || !priority) {
             stopStatusWatch(newGeneration ? "generation-changed" : "hud-off");
@@ -1185,11 +1198,10 @@ final class VehicleTbtPublisher {
         log(outcome.toString());
     }
 
-    private void sendInstrumentFrame(DirectTbtFrame frame, Trace trace) {
+    private void sendInstrumentFrame(Trace trace) {
         logManeuverMapping(trace);
-        int distance = Math.max(0, frame.getDistanceMeters());
         sendInstrumentGuidance(
-                trace.nativeId, distance, roadTextForTest(frame), trace.lanes, trace,
+                trace.nativeId, Math.max(0, trace.distanceMeters), trace.road, trace.lanes, trace,
                 instrumentNavigationFieldsAllowed(), true);
     }
 
@@ -1345,8 +1357,8 @@ final class VehicleTbtPublisher {
             lastNativeEtaSemanticKey = "";
             return;
         }
-        Trace trace = trace(ownerPackage, ownerGeneration,
-                "native-eta-preference-change", frame, null);
+        Trace trace = directTrace(frame, "native-eta-preference-change");
+        if (trace.hudOptions != null) sendInstrumentFrame(trace);
         NativeEtaSnapshot snapshot = updateNativeEta(
                 frame, trace, "preference-change");
         dispatchNativeEtaSnapshot(snapshot, frame, trace,
@@ -1368,14 +1380,15 @@ final class VehicleTbtPublisher {
     private NativeEtaSnapshot updateNativeEta(
             DirectTbtFrame frame, Trace trace, String reason) {
         if (frame == null) return null;
-        DirectTbtPayload.Options options = DirectTbtPayload.Options.from(context);
+        DirectTbtPayload.Options options = trace.hudOptions != null
+                ? trace.hudOptions : DirectTbtPayload.Options.from(context);
         nativeEtaOutputMode = options.etaOutputMode;
         latestNativeEtaFrame = frame;
         latestNativeEtaTrace = trace;
         if (options.etaOutputMode != HudPrefs.ETA_OUTPUT_NATIVE) {
             if (latestNativeEta != null || nativeEtaTickScheduled
                     || !lastNativeEtaSemanticKey.isEmpty()) {
-                resetNativeEtaState("mode-disabled");
+                clearNativeEta("mode-disabled");
                 latestNativeEtaFrame = frame;
                 latestNativeEtaTrace = trace;
             }
@@ -1723,8 +1736,7 @@ final class VehicleTbtPublisher {
         nativeEtaTickScheduled = false;
         if (!routeActive || latestNativeEtaFrame == null) return;
         DirectTbtFrame frame = latestNativeEtaFrame;
-        Trace trace = trace(ownerPackage, ownerGeneration,
-                "native-eta-periodic", frame, null);
+        Trace trace = directTrace(frame, "native-eta-periodic");
         NativeEtaSnapshot snapshot = updateNativeEta(
                 frame, trace, "periodic");
         dispatchNativeEtaSnapshot(snapshot, frame, trace,
@@ -1748,6 +1760,11 @@ final class VehicleTbtPublisher {
     }
 
     private void resetNativeEtaState(String reason) {
+        resetStreetGate();
+        clearNativeEta(reason);
+    }
+
+    private void clearNativeEta(String reason) {
         ownerHandler.removeCallbacks(nativeEtaTick);
         nativeEtaTickScheduled = false;
         resetNativeEtaCaches(reason);
@@ -1975,11 +1992,10 @@ final class VehicleTbtPublisher {
 
     private void sendAmapFrame(DirectTbtFrame frame, Trace trace,
             NativeEtaSnapshot etaSnapshot, boolean deduplicate) {
-        boolean hasGuidance = frame.hasGuidance();
-        sendAmapFrame(hasGuidance ? frame.getAmapBroadcastManeuver() : 0,
-                hasGuidance ? frame.getRoundaboutExitNumber() : 0,
-                hasGuidance ? frame.getDistanceMeters() : -1,
-                hasGuidance ? roadTextForTest(frame) : "",
+        boolean hasGuidance = frame.hasGuidance() || trace.hudOptions != null;
+        sendAmapFrame(trace.amapIcon, trace.roundaboutExit,
+                hasGuidance ? trace.distanceMeters : -1,
+                hasGuidance ? trace.road : "",
                 selectMetrics(frame), trace, deduplicate, etaSnapshot);
     }
 
@@ -2574,8 +2590,94 @@ final class VehicleTbtPublisher {
         }
     }
 
+    void clearWazeAlert(long generation) {
+        if (!matches(WazeDirectChannel.OWNER_PACKAGE, generation)
+                || latestNativeEtaFrame == null || !latestNativeEtaFrame.getAlertOverlay().isActive()) return;
+        latestNativeEtaFrame = latestNativeEtaFrame.withAlertOverlay(
+                DirectTbtFrame.AlertOverlay.inactive());
+        refreshHudGuidance("alerts-disabled");
+    }
+
+    void refreshHudGuidance(String reason) {
+        if (routeActive && ownerHasHudPriority && isDirectOwner(ownerPackage)
+                && !hudCheckTransitionPending && latestNativeEtaFrame != null
+                && !ShanghaiOutputGate.isSuspended()) {
+            publishFrame(ownerPackage, ownerGeneration, latestNativeEtaFrame, reason);
+        }
+    }
+
+    void restoreRetainedGuidance(String owner, long generation) {
+        if (routeActive && !ownerHasHudPriority && matches(owner, generation)
+                && isDirectOwner(owner) && latestNativeEtaFrame != null
+                && !ShanghaiOutputGate.isSuspended()) {
+            if (latestNativeEtaFrame.hasGuidance()) {
+                publishFrame(owner, generation, latestNativeEtaFrame, "hud-off-retained");
+            } else {
+                // No turn to restore. Explicitly retire any HUD-only warning or ETA text.
+                Trace clear = trace(owner, generation, "hud-off-retained", null, null);
+                sendInstrumentGuidance(0, 0, " ", LanePayload.EMPTY, clear,
+                        instrumentNavigationFieldsAllowed(), true);
+                sendAmapFrame(0, 0, 0, " ", selectMetrics(latestNativeEtaFrame),
+                        clear, true, latestNativeEta);
+            }
+        }
+    }
+
+    private void resetStreetGate() {
+        streetGate.reset();
+        if (scheduledStreetRelease != 0L) ownerHandler.removeCallbacks(releaseStreet);
+        scheduledStreetRelease = 0L;
+    }
+
+    // Keep the unmodified frame for TBT-only restoration, preference changes and replay.
+    private Trace directTrace(DirectTbtFrame frame, String reason) {
+        if (!ownerHasHudPriority || !isDirectOwner(ownerPackage) || frame == null) {
+            return trace(ownerPackage, ownerGeneration, reason, frame, null);
+        }
+        DirectTbtPayload.Options options = DirectTbtPayload.Options.from(context);
+        long now = SystemClock.elapsedRealtime();
+        HudFields fields = new HudFields(frame, options, streetGate,
+                HudPrefs.transliterationMode(context), System.currentTimeMillis(), now);
+        long deadline = streetGate.pendingUntilMs();
+        if (deadline != scheduledStreetRelease) {
+            if (scheduledStreetRelease != 0L) ownerHandler.removeCallbacks(releaseStreet);
+            scheduledStreetRelease = deadline;
+            if (deadline != 0L) ownerHandler.postDelayed(releaseStreet, Math.max(0L, deadline - now));
+        }
+        Trace trace = trace(ownerPackage, ownerGeneration, reason, frame, null, fields);
+        trace.hudOptions = options;
+        return trace;
+    }
+
+    static final class HudFields {
+        final int icon;
+        final int exit;
+        final int distance;
+        final String road;
+
+        HudFields(DirectTbtFrame frame, DirectTbtPayload.Options options,
+                EtaStreetTextGate gate, int transliteration, long wallTimeMs, long elapsedMs) {
+            DirectTbtPayload.Guidance guidance = new DirectTbtPayload.Guidance(frame, options, wallTimeMs);
+            icon = guidance.showTurn ? frame.getAmapBroadcastManeuver() : 0;
+            exit = guidance.showTurn ? frame.getRoundaboutExitNumber() : 0;
+            distance = frame.hasGuidance() || guidance.alert.isActive() ? guidance.distanceMeters : 0;
+            boolean wait = guidance.hasStreetEta && options.presentation.waitForFullText;
+            String text = gate.select(guidance.displayText, frame.getRoadText(),
+                    wait ? HudOutputCoordinator.etaStreetContext(options, transliteration) : "",
+                    wait, elapsedMs);
+            // AMap treats an empty extra as "no update". Use the existing blank road convention.
+            road = text.isEmpty() ? " " : text;
+            gate.onSent(text, elapsedMs);
+        }
+    }
+
     private Trace trace(String owner, long generation, String reason,
             DirectTbtFrame frame, HudState manualState) {
+        return trace(owner, generation, reason, frame, manualState, null);
+    }
+
+    private Trace trace(String owner, long generation, String reason,
+            DirectTbtFrame frame, HudState manualState, HudFields hud) {
         String source = sourceForOwner(owner);
         boolean liveCheck = manualState != null && manualState.hudCheck != null
                 && manualState.hudCheck.isLiveCheck();
@@ -2583,28 +2685,28 @@ final class VehicleTbtPublisher {
         ManualMapping manualMapping = manualState == null || liveCheck ? null
                 : manualMappingForTest(
                         manualState.turnBitmapId, manualState.maneuverId);
-        int legacyInstrumentIcon = manualMapping != null
-                ? manualMapping.instrumentId
-                : frame == null ? 0 : instrumentManeuverForAmap(
-                        frame.getAmapBroadcastManeuver(), frame.getRoundaboutExitNumber());
         int intermediateAmapIcon = manualMapping != null
                 ? manualMapping.amapManeuver
                 : frame == null ? 0 : frame.getAmapManeuver();
-        int sourceAmapIcon = manualMapping != null
+        int sourceAmapIcon = hud != null ? hud.icon : manualMapping != null
                 ? manualMapping.amapManeuver
                 : frame == null ? 0 : frame.getAmapBroadcastManeuver();
-        int sourceRoundaboutExit = manualMapping != null
+        int sourceRoundaboutExit = hud != null ? hud.exit : manualMapping != null
                 ? manualMapping.roundaboutExit
                 : frame == null ? 0 : frame.getRoundaboutExitNumber();
+        int legacyInstrumentIcon = manualMapping != null ? manualMapping.instrumentId
+                : instrumentManeuverForAmap(sourceAmapIcon, sourceRoundaboutExit);
         int profile = compatibilityProfileFor(owner, manualState);
         ManeuverCompatibilityProfile.Mapping mapping = ManeuverCompatibilityProfile.map(
                 profile, sourceAmapIcon, sourceRoundaboutExit, legacyInstrumentIcon);
         int nativeId = mapping.instrumentIcon;
         int amapIcon = mapping.broadcastIcon;
         int roundaboutExit = mapping.broadcastRoundaboutExit;
-        int distance = manualState != null ? manualState.distanceToIntersection
+        int distance = hud != null ? hud.distance
+                : manualState != null ? manualState.distanceToIntersection
                 : frame == null ? -1 : frame.getDistanceMeters();
-        String road = manualState != null ? safe(manualState.roadName)
+        String road = hud != null ? hud.road
+                : manualState != null ? safe(manualState.roadName)
                 : frame == null ? "" : roadTextForTest(frame);
         DirectTbtFrame.TravelMetrics route = frame == null
                 ? DirectTbtFrame.TravelMetrics.unavailable()
@@ -2881,6 +2983,7 @@ final class VehicleTbtPublisher {
     }
 
     private static final class Trace {
+        DirectTbtPayload.Options hudOptions;
         final String source;
         final String owner;
         final long generation;

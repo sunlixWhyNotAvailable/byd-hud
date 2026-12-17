@@ -603,6 +603,8 @@ final class NavHudLiveSender {
                     latestWazeSurfaceFrame = surfaceFrame.withAlertOverlay(
                             DirectTbtFrame.AlertOverlay.inactive());
                 }
+                // Surface can retain a cluster alert without owning an alert callback.
+                tbtPublisher.clearWazeAlert(wazeDirectChannel.sessionGeneration());
             }
         });
         wazeDirectChannel.onWazeAlertsPreferenceChanged(enabled);
@@ -2054,6 +2056,7 @@ final class NavHudLiveSender {
                                         SystemClock.elapsedRealtime());
                                 outputFrame = effectiveDirectFrame(outputFrame);
                                 if (isHudOutputOwner(ownerPackage)) {
+                                    tbtPublisher.clearWazeAlert(sessionGeneration);
                                     hudOutput.clearDirectAlertAndRepublish(
                                             ownerPackage, sessionGeneration, outputFrame, reason,
                                             SystemClock.elapsedRealtime(),
@@ -2382,6 +2385,7 @@ final class NavHudLiveSender {
                             outputFrame = applySpeedLimitOverlay(
                                     ownerPackage, outputFrame, SystemClock.elapsedRealtime());
                             outputFrame = effectiveDirectFrame(outputFrame);
+                            tbtPublisher.clearWazeAlert(wazeDirectChannel.sessionGeneration());
                             hudOutput.clearDirectAlertAndRepublish(
                                     ownerPackage, wazeDirectChannel.sessionGeneration(), outputFrame,
                                     "surface:" + safeReason(reason),
@@ -5274,6 +5278,9 @@ final class NavHudLiveSender {
         }
         if (NativeEtaTransportPolicy.isEtaPreferenceKey(key)) {
             tbtPublisher.refreshNativeEta();
+        } else if (HudPrefs.affectsHudGuidance(key) && isRuntimeEnabled()
+                && !manualTbtActive && isHudOutputOwner(tbtPublisher.ownerPackage())) {
+            tbtPublisher.refreshHudGuidance("preference:" + key);
         }
         logChangedOutputPreferences(key);
         if (mapLiveState.running) {
@@ -6173,6 +6180,7 @@ final class NavHudLiveSender {
                     "source-switch:" + nextPackage, !forceTeardown);
             stopDirectNavigator(previousPackage, "source-switch:" + nextPackage);
         } else {
+            tbtPublisher.restoreRetainedGuidance(previousPackage, tbtGeneration);
             log("source switch retained TBT route package=" + previousPackage);
         }
         active = false;
@@ -6403,6 +6411,7 @@ final class NavHudLiveSender {
                             return;
                         }
                         if (retainTbtRoute && shouldRetainRouteForTbt(WAZE_PACKAGE)) {
+                            tbtPublisher.restoreRetainedGuidance(WAZE_PACKAGE, wazeTbtGeneration);
                             log("waze route retained for TBT after HUD stop");
                             completeNavigationStop();
                             return;
@@ -6434,6 +6443,8 @@ final class NavHudLiveSender {
                         if (retainTbtRoute
                                 && shouldRetainRouteForTbt(
                                 GMapsDirectChannel.PACKAGE_NAME)) {
+                            tbtPublisher.restoreRetainedGuidance(
+                                    GMapsDirectChannel.PACKAGE_NAME, gmapsTbtGeneration);
                             log("gmaps route retained for TBT after HUD stop");
                             completeNavigationStop();
                             return;

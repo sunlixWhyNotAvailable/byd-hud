@@ -14,6 +14,82 @@ import static org.junit.Assert.*;
 public class NativeRoadInfoTest {
     private static final long NOW = Instant.parse("2026-10-14T10:00:00Z").toEpochMilli();
 
+    @Test public void vehicleWritersRespectIndependentHudControlsAndBlankThePreviousRoad() {
+        DirectTbtFrame turn = frame().withVehicleTbt(11, 3).withDistanceMeters(85);
+        for (int mask = 0; mask < 16; mask++) {
+            boolean icon = (mask & 1) != 0;
+            boolean distance = (mask & 2) != 0;
+            boolean street = (mask & 4) != 0;
+            boolean cue = (mask & 8) != 0;
+            DirectTbtPayload.Options options = new DirectTbtPayload.Options(
+                    false, icon, false, distance, street, cue, true)
+                    .withEtaOutputMode(HudPrefs.ETA_OUTPUT_OFF);
+            VehicleTbtPublisher.HudFields fields = vehicle(turn, options, new EtaStreetTextGate(), 0);
+            assertEquals(icon ? 11 : 0, fields.icon);
+            assertEquals(icon ? 3 : 0, fields.exit);
+            assertEquals(icon ? 27 : 0,
+                    VehicleTbtPublisher.instrumentManeuverForAmap(fields.icon, fields.exit));
+            assertEquals(distance ? 85 : 0, fields.distance);
+            assertEquals(street ? "Main Street" : cue ? "Turn left" : " ", fields.road);
+        }
+    }
+
+    @Test public void vehicleStreetMatchesRoadInfoAndReleasesLatestEtaAfterFirstPass() {
+        DirectTbtPayload.Options prepend = options().withEtaOutputMode(HudPrefs.ETA_OUTPUT_ALTERNATIVE);
+        DirectTbtPayload.Options replace = prepend.withPresentation(
+                new DirectTbtPayload.Presentation(0, 0, 1, true, 0, 0, 0, 0));
+        EtaStreetTextGate gate = new EtaStreetTextGate();
+        String prefixed = vehicle(frame(), prepend, gate, 0).road;
+        assertEquals("[10:20 | 20 min | 12.3 km] Main Street", prefixed);
+        assertEquals(text(road(DirectTbtPayload.prepare(frame(), prepend, NOW).build(0)), 10), prefixed);
+        String first = vehicle(frame(), replace, gate, 100).road;
+        assertEquals("10:20 | 20 хв | 12,3 км", first);
+        DirectTbtFrame updated = frame().withTripMetrics(new DirectTbtFrame.TripMetrics(
+                new DirectTbtFrame.TravelMetrics(NOW + 1_200_000L, 0, 1140L, 12000L),
+                DirectTbtFrame.TravelMetrics.unavailable()));
+        assertEquals(first, vehicle(updated, replace, gate, 200).road);
+        long release = gate.pendingUntilMs();
+        assertTrue(release > 200);
+        assertEquals("10:20 | 19 хв | 12 км", vehicle(updated, replace, gate, release).road);
+        assertEquals(0L, gate.pendingUntilMs());
+        assertEquals("Main Street", vehicle(updated, options(), gate, release + 1).road);
+        assertEquals(" ", vehicle(frame().withTripMetrics(DirectTbtFrame.empty().getTripMetrics()),
+                replace, gate, release + 2).road);
+    }
+
+    @Test public void sharedAlertReplacesTurnAndEtaTogetherThenRestoresTheRoute() {
+        DirectTbtFrame turn = frame().withVehicleTbt(3, 0).withDistanceMeters(500);
+        DirectTbtFrame.AlertOverlay alert = DirectTbtFrame.AlertOverlay.active(7, 90, "Accident", null);
+        DirectTbtPayload.Options options = options().withEtaOutputMode(HudPrefs.ETA_OUTPUT_ALTERNATIVE);
+        EtaStreetTextGate gate = new EtaStreetTextGate();
+        String original = vehicle(turn, options, gate, 0).road;
+        VehicleTbtPublisher.HudFields shown = vehicle(turn.withAlertOverlay(alert), options, gate, 1);
+        assertEquals("Accident", shown.road);
+        assertEquals(90, shown.distance);
+        assertEquals(0, shown.icon);
+        assertEquals(0, shown.exit);
+        VehicleTbtPublisher.HudFields resumed = vehicle(turn, options, gate, 2);
+        assertEquals(original, resumed.road);
+        assertEquals(500, resumed.distance);
+        assertEquals(3, resumed.icon);
+        VehicleTbtPublisher.HudFields nearerTurn = vehicle(
+                turn.withAlertOverlay(alert.withRouteFrame(true)), options, gate, 3);
+        assertEquals(original, nearerTurn.road);
+        assertEquals(500, nearerTurn.distance);
+        assertEquals(3, nearerTurn.icon);
+        DirectTbtPayload.Options separate = options.withPresentation(
+                new DirectTbtPayload.Presentation(1, 1, 0, false, 0, 0, 0, 0));
+        VehicleTbtPublisher.HudFields normal = vehicle(turn.withAlertOverlay(alert), separate, gate, 4);
+        assertEquals("Main Street", normal.road);
+        assertEquals(500, normal.distance);
+        assertEquals(3, normal.icon);
+    }
+
+    private static VehicleTbtPublisher.HudFields vehicle(DirectTbtFrame frame,
+            DirectTbtPayload.Options options, EtaStreetTextGate gate, long elapsedMs) {
+        return new VehicleTbtPublisher.HudFields(frame, options, gate, 0, NOW, elapsedMs);
+    }
+
     @Test public void positionAcquisitionRequiresActiveHudGuidance() {
         HudOutputCoordinator.Source direct = HudOutputCoordinator.Source.DIRECT;
         HudOutputCoordinator.Source none = HudOutputCoordinator.Source.NONE;

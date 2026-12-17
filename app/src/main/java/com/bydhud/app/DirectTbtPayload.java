@@ -158,8 +158,8 @@ public final class DirectTbtPayload {
         Options safeOptions = options == null ? Options.ALL : options;
         DirectTbtFrame.AlertOverlay separateWarning = safeOptions.presentation.separateWarning()
                 ? safeFrame.getAlertOverlay() : DirectTbtFrame.AlertOverlay.inactive();
-        DirectTbtFrame.AlertOverlay alert = sharedAlert(safeFrame, safeOptions)
-                ? safeFrame.getAlertOverlay() : DirectTbtFrame.AlertOverlay.inactive();
+        Guidance guidance = new Guidance(safeFrame, safeOptions, nowWallTimeMs);
+        DirectTbtFrame.AlertOverlay alert = guidance.alert;
 
         List<DirectTbtFrame.Lane> lanes = safeOptions.lanes
                 ? safeFrame.getLanes() : Collections.emptyList();
@@ -184,32 +184,13 @@ public final class DirectTbtPayload {
                 : ((blankLaneManeuver && !roundaboutManeuver) || destinationManeuver
                 ? NATIVE_BLANK_ID : safeFrame.getBydManeuver());
         if (hudCheckFormat != null) nativeManeuver = hudCheckRoadInfoCode;
-        int distanceMeters = alert.isActive()
-                ? alert.getDistanceMeters() : safeFrame.getDistanceMeters();
-        distanceMeters = HudDisplayPolicy.displayDistanceMeters(
-                distanceMeters, safeOptions.clampSmallDistance);
-        String displayText;
-        if (alert.isActive()) {
-            displayText = safeOptions.street ? alert.getDisplayText() : "";
-        } else if (safeOptions.street && nonBlank(safeFrame.getRoadText())) {
-            displayText = safeFrame.getRoadText();
-        } else if (safeOptions.textDirection && nonBlank(safeFrame.getCueText())) {
-            displayText = safeFrame.getCueText();
-        } else {
-            displayText = "";
-        }
-        HudEtaText metrics = HudEtaText.from(safeFrame, safeOptions, nowWallTimeMs);
-        boolean hasStreetEta = !metrics.joined().isEmpty()
-                && !sharedAlert(safeFrame, safeOptions)
-                && !safeOptions.presentation.separateEta();
-        if (!alert.isActive() && !safeOptions.presentation.separateEta()
-                && safeOptions.etaOutputMode == HudPrefs.ETA_OUTPUT_ALTERNATIVE) {
-            displayText = metrics.street(displayText, safeOptions.presentation.streetFormat == 1);
-        }
+        int distanceMeters = guidance.distanceMeters;
+        String displayText = guidance.displayText;
+        HudEtaText metrics = guidance.metrics;
+        boolean hasStreetEta = guidance.hasStreetEta;
 
         if (!safeOptions.png || (diagnostic && !maneuverBitmap)) maneuverPng = new byte[0];
         if (!safeOptions.nativeManeuver) nativeManeuver = 0;
-        if (!safeOptions.distance) distanceMeters = 0;
         int speedPlacement = speedPlacement(safeFrame, safeOptions);
         boolean maneuverSpeedApplied = false;
         if (render && speedPlacement != SPEED_PLACEMENT_NONE) {
@@ -471,6 +452,39 @@ public final class DirectTbtPayload {
                     .append('|');
         }
         return out.toString();
+    }
+
+    /** Live text and distance shared by RoadInfo and the vehicle guidance writers. */
+    static final class Guidance {
+        final DirectTbtFrame.AlertOverlay alert;
+        final HudEtaText metrics;
+        final String displayText;
+        final int distanceMeters;
+        final boolean hasStreetEta;
+        final boolean showTurn;
+
+        Guidance(DirectTbtFrame frame, Options options, long nowWallTimeMs) {
+            alert = sharedAlert(frame, options)
+                    ? frame.getAlertOverlay() : DirectTbtFrame.AlertOverlay.inactive();
+            showTurn = options.nativeManeuver && !alert.isActive();
+            int meters = alert.isActive() ? alert.getDistanceMeters() : frame.getDistanceMeters();
+            distanceMeters = options.distance
+                    ? HudDisplayPolicy.displayDistanceMeters(meters, options.clampSmallDistance) : 0;
+            String text = "";
+            if (alert.isActive()) {
+                if (options.street) text = alert.getDisplayText();
+            } else if (options.street && nonBlank(frame.getRoadText())) {
+                text = frame.getRoadText();
+            } else if (options.textDirection && nonBlank(frame.getCueText())) {
+                text = frame.getCueText();
+            }
+            metrics = HudEtaText.from(frame, options, nowWallTimeMs);
+            boolean streetEta = options.etaOutputMode == HudPrefs.ETA_OUTPUT_ALTERNATIVE
+                    && !alert.isActive() && !options.presentation.separateEta();
+            hasStreetEta = streetEta && !metrics.joined().isEmpty();
+            displayText = streetEta ? metrics.street(text, options.presentation.streetFormat == 1)
+                    : text;
+        }
     }
 
     private static boolean nonBlank(String value) {
