@@ -7,6 +7,21 @@ import static org.junit.Assert.assertTrue;
 import org.junit.Test;
 
 public final class AdbRecoveryGateTest {
+    @Test public void consentRetryNeedsNoDisconnectAndExpiresWithTheObservation() {
+        AdbRecoveryGate gate = new AdbRecoveryGate();
+        gate.connected();
+        gate.awaitConsent(7);
+        assertEquals(-1L, gate.connected());
+        assertTrue(gate.consumeConsentRetry(7));
+        assertFalse(gate.consumeConsentRetry(7));
+        gate.awaitConsent(7);
+        gate.clear(7);
+        assertFalse(gate.consumeConsentRetry(7));
+        gate.awaitConsent(7);
+        gate.retainEpoch(8);
+        assertFalse(gate.consumeConsentRetry(7));
+    }
+
     @Test public void recoveryReleasesOnePendingCheck() {
         AdbRecoveryGate gate = new AdbRecoveryGate();
         assertFalse(gate.awaitRecovery(7, gate.revision()));

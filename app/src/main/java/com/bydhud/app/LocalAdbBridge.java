@@ -88,9 +88,9 @@ final class LocalAdbBridge {
     private static final String PREFS_NAME = "byd_hud_adb_bridge_prefs";
     private static final String KEY_AUTHORIZED_FINGERPRINT = "authorized_fingerprint";
     private static final String EXIT_MARKER = "__BYDHUD_EXIT__:";
-    private static final ScheduledExecutorService DIAGNOSTIC_SNAPSHOT_DEADLINES =
+    private static final ScheduledExecutorService ADB_DEADLINES =
             Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread thread = new Thread(r, "bydhud-diagnostic-snapshot-deadline");
+                Thread thread = new Thread(r, "bydhud-adb-deadline");
                 thread.setDaemon(true);
                 return thread;
             });
@@ -227,11 +227,29 @@ final class LocalAdbBridge {
 
     /** Opens the consent window of one prompt-capable request; every token must reach its end. */
     static long beginForegroundAuthorization(long nowMs) {
-        return FOREGROUND_CONSENT.begin(nowMs, FOREGROUND_CONSENT_HOLD_MS);
+        long token = FOREGROUND_CONSENT.begin(nowMs, FOREGROUND_CONSENT_HOLD_MS);
+        ADB_DEADLINES.schedule(LocalAdbBridge::resumeConsentWork,
+                FOREGROUND_CONSENT_HOLD_MS, TimeUnit.MILLISECONDS);
+        return token;
     }
 
     static boolean endForegroundAuthorization(long token) {
-        return FOREGROUND_CONSENT.end(token);
+        boolean ended = FOREGROUND_CONSENT.end(token);
+        resumeConsentWork();
+        return ended;
+    }
+
+    // Callbacks only enqueue work on the original owner. Registration can race with grant completion.
+    static void afterForegroundAuthorization(Object owner, Runnable retry) {
+        FOREGROUND_CONSENT.enqueue(owner, retry);
+        resumeConsentWork();
+    }
+
+    private static void resumeConsentWork() {
+        if (!FOREGROUND_CONSENT.hasPending()) return;
+        for (Runnable retry : FOREGROUND_CONSENT.takeReady(android.os.SystemClock.elapsedRealtime())) {
+            ADB_DEADLINES.execute(retry);
+        }
     }
 
     //A new handshake while an RSA prompt is pending would be rejected and publish a false disconnect.
@@ -264,6 +282,65 @@ final class LocalAdbBridge {
         return openConfigurationExport(context, VehicleConfigurationReadback.SESSION_TIMEOUT_MS);
     }
 
+    private static final class ConsentDeferred extends IOException {
+        ConsentDeferred() { super("ADB connection deferred while RSA consent is pending"); }
+    }
+
+    private static int awaitIsolatedAdmission(Socket socket, long deadlineNanos) throws IOException {
+        return awaitIsolatedAdmission(socket, deadlineNanos, false);
+    }
+
+    private static int awaitIsolatedAdmission(Socket socket, long deadlineNanos, boolean canReschedule)
+            throws IOException {
+        synchronized (FOREGROUND_CONSENT) {
+            boolean waitedForConsent = false;
+            while (true) {
+                long hold = FOREGROUND_CONSENT.remainingHoldMs(android.os.SystemClock.elapsedRealtime());
+                long budget = remainingMillis(deadlineNanos);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new java.io.InterruptedIOException("Interrupted before ADB handshake");
+                }
+                // Consent may have ended after the deadline, before this waiter regained the monitor.
+                if (budget == 0 && (waitedForConsent || hold > 0)) {
+                    throw new SocketTimeoutException("ADB deadline expired waiting for RSA consent");
+                }
+                if (socket.isClosed()) throw new IOException("ADB connection cancelled before handshake");
+                if (budget == 0) throw new SocketTimeoutException("ADB connection deadline exhausted");
+                if (hold == 0) return (int) Math.min(CONNECT_TIMEOUT_MS, budget);
+                // The Google Maps evidence queue can resume this request with its full original budget.
+                if (canReschedule) throw new ConsentDeferred();
+                try {
+                    waitedForConsent = true;
+                    FOREGROUND_CONSENT.wait(Math.min(hold, budget));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted while waiting for RSA consent", interrupted);
+                }
+            }
+        }
+    }
+
+    private static Connection openIsolatedStream(Context app, Socket socket) throws Exception {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONNECT_TIMEOUT_MS);
+        awaitIsolatedAdmission(socket, deadline);
+        KeyPair pair = new AdbKeyStore(app.getFilesDir()).loadExisting();
+        if (!admitsBackgroundAdbHandshake(android.os.SystemClock.elapsedRealtime())) {
+            awaitIsolatedAdmission(socket, deadline);
+        }
+        socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
+        if (!admitsBackgroundAdbHandshake(android.os.SystemClock.elapsedRealtime())) {
+            awaitIsolatedAdmission(socket, deadline);
+        }
+        socket.setSoTimeout(CONNECT_TIMEOUT_MS);
+        OpenResult opened = Connection.openConnectedSocket(app, AuthorizationPromptMode.NEVER,
+                pair, "", socket, endpointLabel(PORT), 0L, false);
+        if (opened.authorizationRequired || opened.connection == null) {
+            throw new IOException("existing ADB key not authorized");
+        }
+        socket.setSoTimeout(0);
+        return opened.connection;
+    }
+
     /** Opens one isolated, prompt-free transport for a continuous all-buffer Logcat stream. */
     static LogcatStreamSession openLogcatStream(Context context, String cursor) throws IOException {
         String safeCursor = cursor == null ? "" : cursor.trim();
@@ -273,17 +350,7 @@ final class LocalAdbBridge {
         Context app = context.getApplicationContext();
         Socket socket = new Socket();
         try {
-            KeyPair pair = new AdbKeyStore(app.getFilesDir()).loadExisting();
-            socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(CONNECT_TIMEOUT_MS);
-            OpenResult opened = Connection.openConnectedSocket(app,
-                    AuthorizationPromptMode.NEVER, pair, "", socket,
-                    endpointLabel(PORT), 0L, false);
-            if (opened.authorizationRequired || opened.connection == null) {
-                throw new IOException("existing ADB key not authorized");
-            }
-            socket.setSoTimeout(0);
-            return new LogcatStreamSession(socket, opened.connection, safeCursor);
+            return new LogcatStreamSession(socket, openIsolatedStream(app, socket), safeCursor);
         } catch (Exception error) {
             closeExportSocket(socket);
             if (error instanceof IOException) throw (IOException) error;
@@ -373,19 +440,16 @@ final class LocalAdbBridge {
             }
             long budgetMs = Math.min(remainingBudgetMs, DIAGNOSTIC_SNAPSHOT_SESSION_TIMEOUT_MS);
             long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budgetMs);
-            ScheduledFuture<?> deadline = DIAGNOSTIC_SNAPSHOT_DEADLINES.schedule(
+            ScheduledFuture<?> deadline = ADB_DEADLINES.schedule(
                     this::expireOpen, budgetMs, TimeUnit.MILLISECONDS);
             try {
                 if (closed.get() || openState.get() != SNAPSHOT_OPENING) throw openFailure();
                 if (context == null) throw new IOException("ADB snapshot context unavailable");
+                awaitIsolatedAdmission(socket, deadlineNanos);
                 KeyPair pair = new AdbKeyStore(context.getFilesDir()).loadExisting();
                 if (closed.get() || openState.get() != SNAPSHOT_OPENING) throw openFailure();
-                long connectBudgetMs = remainingMillis(deadlineNanos);
-                if (connectBudgetMs == 0L) throw new DiagnosticSnapshotTimeoutException(
-                        "ADB snapshot connection deadline exhausted", null);
-                int connectTimeoutMs = (int) Math.max(1L,
-                        Math.min(CONNECT_TIMEOUT_MS, connectBudgetMs));
-                socket.connect(new InetSocketAddress(HOST, PORT), connectTimeoutMs);
+                socket.connect(new InetSocketAddress(HOST, PORT), awaitIsolatedAdmission(socket, deadlineNanos));
+                awaitIsolatedAdmission(socket, deadlineNanos);
                 long authBudgetMs = remainingMillis(deadlineNanos);
                 if (authBudgetMs == 0L) throw new DiagnosticSnapshotTimeoutException(
                         "ADB snapshot authentication deadline exhausted", null);
@@ -437,7 +501,7 @@ final class LocalAdbBridge {
             }
             ExitMarkerOutputStream filtered = new ExitMarkerOutputStream(output,
                     ("\0BYDHUD_DIAG_EXIT_" + markerId + ":").getBytes(StandardCharsets.US_ASCII));
-            ScheduledFuture<?> timeout = DIAGNOSTIC_SNAPSHOT_DEADLINES.schedule(
+            ScheduledFuture<?> timeout = ADB_DEADLINES.schedule(
                     () -> expireCommand(run), DIAGNOSTIC_SNAPSHOT_COMMAND_TIMEOUT_MS,
                     TimeUnit.MILLISECONDS);
             String shellCommand = command.shellCommand
@@ -781,17 +845,7 @@ final class LocalAdbBridge {
         Context app = context.getApplicationContext();
         Socket socket = new Socket();
         try {
-            KeyPair pair = new AdbKeyStore(app.getFilesDir()).loadExisting();
-            socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(CONNECT_TIMEOUT_MS);
-            OpenResult opened = Connection.openConnectedSocket(app,
-                    AuthorizationPromptMode.NEVER, pair, "", socket,
-                    endpointLabel(PORT), 0L, false);
-            if (opened.authorizationRequired || opened.connection == null) {
-                throw new IOException("existing ADB key not authorized");
-            }
-            socket.setSoTimeout(0);
-            return new ShanghaiStreamSession(socket, opened.connection, command);
+            return new ShanghaiStreamSession(socket, openIsolatedStream(app, socket), command);
         } catch (Exception error) {
             closeExportSocket(socket);
             if (error instanceof IOException) throw (IOException) error;
@@ -840,6 +894,11 @@ final class LocalAdbBridge {
 
     //The collector owns the overall deadline, including its pre-ADB local work.
     static ConfigurationExportSession openConfigurationExport(Context context, long remainingBudgetMs) {
+        return openConfigurationExport(context, remainingBudgetMs, false);
+    }
+
+    private static ConfigurationExportSession openConfigurationExport(
+            Context context, long remainingBudgetMs, boolean canReschedule) {
         long budgetMs = Math.max(0L, Math.min(remainingBudgetMs, VehicleConfigurationReadback.SESSION_TIMEOUT_MS));
         ConfigurationExportSession session = new ConfigurationExportSession(new Socket(), budgetMs, false);
         if (budgetMs == 0L) {
@@ -847,14 +906,14 @@ final class LocalAdbBridge {
             session.stop("session deadline");
             return session;
         }
-        session.open(context.getApplicationContext());
+        session.open(context.getApplicationContext(), canReschedule);
         return session;
     }
 
     //Full raw-file export has no aggregate deadline; each command and idle read stays bounded.
     static ConfigurationExportSession openFullConfigurationExport(Context context) {
         ConfigurationExportSession session = new ConfigurationExportSession(new Socket(), 0L, true);
-        session.open(context.getApplicationContext());
+        session.open(context.getApplicationContext(), false);
         return session;
     }
 
@@ -892,12 +951,15 @@ final class LocalAdbBridge {
             }
         }
 
-        private void open(Context context) {
+        private void open(Context context, boolean canReschedule) {
             if (ShellWorkEntryPoint.currentJob != null) { apkPath = context.getApplicationInfo().sourceDir; return; }
             ScheduledFuture<?> guard = null;
             try {
+                long connectDeadline = Math.min(deadlineNanos,
+                        System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CONNECT_TIMEOUT_MS));
                 guard = guard(CONNECT_TIMEOUT_MS, "connect/auth timeout");
                 apkPath = context.getApplicationInfo().sourceDir;
+                awaitIsolatedAdmission(socket, connectDeadline, canReschedule);
                 KeyPair pair;
                 try {
                     pair = new AdbKeyStore(context.getFilesDir()).loadExisting();
@@ -913,8 +975,9 @@ final class LocalAdbBridge {
                 if (stopped.get() != null || Thread.currentThread().isInterrupted()) {
                     throw new IOException("export cancelled before connect");
                 }
-                socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
-                socket.setSoTimeout(CONNECT_TIMEOUT_MS);
+                socket.connect(new InetSocketAddress(HOST, PORT),
+                        awaitIsolatedAdmission(socket, connectDeadline, canReschedule));
+                socket.setSoTimeout(awaitIsolatedAdmission(socket, connectDeadline, canReschedule));
                 OpenResult opened = Connection.openConnectedSocket(context,
                         AuthorizationPromptMode.NEVER, pair, "", socket, endpointLabel(PORT), 0L, false);
                 if (opened.authorizationRequired) {
@@ -924,11 +987,15 @@ final class LocalAdbBridge {
                     connection = opened.connection;
                     socket.setSoTimeout(fullExport ? FULL_EXPORT_IDLE_TIMEOUT_MS : 0);
                 }
+            } catch (ConsentDeferred deferred) {
+                unavailable = exportFailure("deferred", BACKGROUND_DEFERRED_EXIT_CODE, exportError(deferred), "");
+                stop("RSA consent pending");
             } catch (Exception error) {
                 String reason = stopped.get();
-                boolean timeout = reason != null && (reason.contains("timeout") || reason.contains("deadline"));
+                boolean timeout = error instanceof SocketTimeoutException
+                        || (reason != null && (reason.contains("timeout") || reason.contains("deadline")));
                 unavailable = exportFailure(timeout ? "timeout" : "error", timeout ? 124 : -1,
-                        reason == null ? exportError(error) : reason, "");
+                        reason == null ? exportError(error) : reason + " " + exportError(error), "");
                 stop("open failed");
             } finally {
                 if (guard != null) guard.cancel(false);
@@ -1258,6 +1325,7 @@ final class LocalAdbBridge {
 
     private static void closeExportSocket(Socket socket) {
         try { socket.close(); } catch (IOException ignored) { }
+        synchronized (FOREGROUND_CONSENT) { FOREGROUND_CONSENT.notifyAll(); }
     }
 
     //closes only the socket waiting for RSA approval so a manual retry can prompt immediately.
@@ -1739,7 +1807,7 @@ final class LocalAdbBridge {
                 + "echo hud_package_exit=$?; cmd package list packages -U --user " + user + " app.revanced.android.apps.maps; "
                 + "echo maps_package_exit=$?";
         // Isolated, existing-key-only connection: this evidence must not hold up Instrument launch.
-        try (ConfigurationExportSession session = openConfigurationExport(context, 10_000L)) {
+        try (ConfigurationExportSession session = openConfigurationExport(context, 10_000L, true)) {
             ShellResult result = session.execute(command, 8_000L, 32 * 1024);
             // app_process exits after each probe; retain its capability result in the HUD process.
             for (String line : result.output.split("\\r?\\n")) {
@@ -1806,9 +1874,10 @@ final class LocalAdbBridge {
         } else {
             lookup = runTrustedRuntimeShellCommand(
                     context, "pidof " + expected.processName);
-            if (lookup.exitCode == 126) return lookup;
+            if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
+            if (!lookup.success()) return lookup;
+            if (lookup.truncated) throw new IOException("Truncated Instrument proxy PID lookup");
             output = lookup.output.trim();
-            if (output.isEmpty()) return new ShellResult("", 0, lookup.raw);
         }
         StringBuilder command = new StringBuilder("kill -9");
         for (String value : output.split("\\s+")) {
@@ -1818,26 +1887,29 @@ final class LocalAdbBridge {
             ShellResult status = runTrustedRuntimeShellCommand(
                     context, "cat /proc/" + value + "/status");
             if (!status.success()) {
+                if (status.deferred() || status.exitCode == 126) return status;
                 ShellResult recheck = runTrustedRuntimeShellCommand(
                         context, "pidof " + expected.processName);
-                if (recheck.exitCode == 126) return recheck;
-                if (!containsPid(recheck.output, value)) continue;
+                if (confirmsPidAbsent(recheck, value)) continue;
+                if (!recheck.success()) return recheck;
             }
             ShellResult cmdline = runTrustedRuntimeShellCommand(
                     context, "cat /proc/" + value + "/cmdline");
             if (!cmdline.success()) {
+                if (cmdline.deferred() || cmdline.exitCode == 126) return cmdline;
                 ShellResult recheck = runTrustedRuntimeShellCommand(
                         context, "pidof " + expected.processName);
-                if (recheck.exitCode == 126) return recheck;
-                if (!containsPid(recheck.output, value)) continue;
+                if (confirmsPidAbsent(recheck, value)) continue;
+                if (!recheck.success()) return recheck;
             }
             ShellResult stat = runTrustedRuntimeShellCommand(
                     context, "cat /proc/" + value + "/stat");
             if (!stat.success()) {
+                if (stat.deferred() || stat.exitCode == 126) return stat;
                 ShellResult recheck = runTrustedRuntimeShellCommand(
                         context, "pidof " + expected.processName);
-                if (recheck.exitCode == 126) return recheck;
-                if (!containsPid(recheck.output, value)) continue;
+                if (confirmsPidAbsent(recheck, value)) continue;
+                if (!recheck.success()) return recheck;
             }
             int pid = Integer.parseInt(value);
             InstrumentProcessIdentity identity = InstrumentProcessIdentity.parse(
@@ -1866,24 +1938,16 @@ final class LocalAdbBridge {
                     + " generation=" + expected.generation);
             command.append(' ').append(value);
         }
-        if ("kill -9".contentEquals(command)) return new ShellResult("", 0, lookup.raw);
-        ShellResult killed = runTrustedRuntimeShellCommand(context, command.toString());
-        if (killed.success() || killed.exitCode == 126) return killed;
-        ShellResult recheck = runTrustedRuntimeShellCommand(
-                context, "pidof " + expected.processName);
-        return recheck.output.trim().isEmpty()
-                ? new ShellResult("", 0, killed.raw + recheck.raw)
-                : killed;
+        return stopVerifiedProxies(context, expected.processName, command, lookup);
     }
 
     static ShellResult stopLegacyInstrumentProxy(Context context, int appUid)
             throws IOException {
         String processName = InstrumentProxyContract.legacyProcessName(appUid);
         ShellResult lookup = runTrustedRuntimeShellCommand(context, "pidof " + processName);
-        if (lookup.exitCode == 126) return lookup;
-        if (lookup.output.trim().isEmpty()) {
-            return new ShellResult("", 0, lookup.raw);
-        }
+        if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
+        if (!lookup.success()) return lookup;
+        if (lookup.truncated) throw new IOException("Truncated legacy Instrument proxy PID lookup");
         StringBuilder command = new StringBuilder("kill -9");
         for (String value : lookup.output.trim().split("\\s+")) {
             if (!value.matches("[0-9]{1,10}")) {
@@ -1891,8 +1955,10 @@ final class LocalAdbBridge {
             }
             ShellResult status = runTrustedRuntimeShellCommand(
                     context, "cat /proc/" + value + "/status");
+            if (status.deferred() || status.exitCode == 126) return status;
             ShellResult cmdline = runTrustedRuntimeShellCommand(
                     context, "cat /proc/" + value + "/cmdline");
+            if (cmdline.deferred() || cmdline.exitCode == 126) return cmdline;
             InstrumentProcessIdentity identity = InstrumentProcessIdentity.parse(
                     status.output, cmdline.output, "");
             if (status.success() && cmdline.success()
@@ -1910,6 +1976,7 @@ final class LocalAdbBridge {
             }
             ShellResult recheck = runTrustedRuntimeShellCommand(
                     context, "pidof " + processName);
+            if (recheck.deferred() || recheck.exitCode == 126) return recheck;
             if (confirmsPidAbsent(recheck, value)) {
                 AppEventLogger.event(context, "instrument_proxy legacy_cleanup_pid_gone pid="
                         + value + " status=" + status.shortDetail()
@@ -1924,9 +1991,25 @@ final class LocalAdbBridge {
                     + " cmdlineRead=" + cmdline.shortDetail()
                     + " pidofRecheck=" + recheck.shortDetail());
         }
-        return "kill -9".contentEquals(command)
-                ? new ShellResult("", 0, lookup.raw)
-                : runTrustedRuntimeShellCommand(context, command.toString());
+        return stopVerifiedProxies(context, processName, command, lookup);
+    }
+
+    private static ShellResult stopVerifiedProxies(Context context, String processName,
+            StringBuilder command, ShellResult lookup) throws IOException {
+        if ("kill -9".contentEquals(command)) return new ShellResult("", 0, lookup.raw);
+        ShellResult killed = runTrustedRuntimeShellCommand(context, command.toString());
+        if (killed.deferred() || killed.exitCode == 126) return killed;
+        ShellResult recheck = runTrustedRuntimeShellCommand(context, "pidof " + processName);
+        if (confirmsPidAbsent(recheck, null)) {
+            return new ShellResult("", 0, killed.raw + recheck.raw);
+        }
+        if (!killed.success()) {
+            AppEventLogger.event(context, "instrument_proxy stop unconfirmed kill="
+                    + killed.shortDetail() + " pidof=" + recheck.shortDetail());
+            if (!recheck.deferred()) return killed;
+        }
+        if (!recheck.success()) return recheck;
+        throw new IOException("Instrument proxy stop unconfirmed pidof=" + recheck.shortDetail());
     }
 
     private static boolean containsPid(String output, String expectedPid) {
@@ -1937,10 +2020,12 @@ final class LocalAdbBridge {
         return false;
     }
 
-    private static boolean confirmsPidAbsent(ShellResult lookup, String expectedPid) {
-        if (lookup == null || containsPid(lookup.output, expectedPid)) return false;
+    static boolean confirmsPidAbsent(ShellResult lookup, String expectedPid) {
+        if (lookup == null || lookup.truncated) return false;
         String output = lookup.output.trim();
-        return lookup.success() || (lookup.exitCode == 1 && output.isEmpty());
+        if (output.isEmpty()) return lookup.success() || lookup.exitCode == 1;
+        return expectedPid != null && lookup.success() && output.matches("[0-9]+(\\s+[0-9]+)*")
+                && !containsPid(output, expectedPid);
     }
 
     private static final class InstrumentProcessIdentity {
@@ -2434,7 +2519,7 @@ final class LocalAdbBridge {
     }
 
     //No shell ran: callers retry on their own schedule and must not treat this as a disconnect.
-    private static ShellResult deferredRuntimeShellResult() {
+    static ShellResult deferredRuntimeShellResult() {
         return new ShellResult(
                 "ADB background work deferred while a manual RSA authorization is pending.",
                 BACKGROUND_DEFERRED_EXIT_CODE, "", false, 0L, "deferred", "foreground_rsa_pending");
@@ -3057,7 +3142,10 @@ final class LocalAdbBridge {
                     observedAtMs, Math.max(0L, durationMs));
         }
 
-        //keeps this step explicit so callers can rely on one documented behavior boundary.
+        boolean deferred() {
+            return exitCode == BACKGROUND_DEFERRED_EXIT_CODE;
+        }
+
         boolean success() {
             return exitCode == 0;
         }
@@ -3184,14 +3272,14 @@ final class LocalAdbBridge {
 
     //records only completed ADB handshakes, not merely displayed RSA prompts.
     private static void markAuthorizedFingerprint(Context context, String keyFingerprint) {
-        //Readmit background handshakes before the recovery work below is queued: the key is accepted.
-        FOREGROUND_CONSENT.authorizationVerified();
         authorizationObservedAtMs = System.currentTimeMillis();
         verifiedFingerprintThisProcess = keyFingerprint == null ? "" : keyFingerprint.trim();
         prefs(context).edit()
                 .putString(KEY_AUTHORIZED_FINGERPRINT,
                         verifiedFingerprintThisProcess)
                 .apply();
+        FOREGROUND_CONSENT.authorizationVerified();
+        resumeConsentWork();
         AppEventLogger.event(context, "adb_bridge authorized key=" + keyFingerprint);
         MainActivity.requestRuntimeStatusRefresh(context, true, "adb-authorization-verified");
         WazeStartCoordinator.onAdbConnected(context);

@@ -28,7 +28,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Receives bounded navigation snapshots from the separately patched ReVanced GMaps process. */
 final class GMapsDirectChannel {
@@ -92,6 +91,7 @@ final class GMapsDirectChannel {
     private long lastReadySequence = -1L;
     private String producerInstall = "";
     private final java.util.Set<String> capturedIdentityFailures = new java.util.HashSet<>();
+    private volatile long identityEvidenceEpoch;
 
     private volatile boolean running;
     private boolean connected;
@@ -114,14 +114,11 @@ final class GMapsDirectChannel {
     private String registrationOutcome = "not_sent";
     private boolean registrationHelloReceived;
     private boolean identityEnvironmentLogged;
-    private final AtomicBoolean identitySystemCaptureRunning = new AtomicBoolean();
-    private long lastIdentitySystemCaptureMs = -60_000L;
+    private IdentityEvidenceRequest activeIdentityEvidence;
     private static final long IDENTITY_EVIDENCE_BACKOFF_MS = 60_000L;
     private final Object identitySystemCaptureLock = new Object();
     private final java.util.ArrayDeque<IdentityEvidenceRequest> pendingIdentityEvidence = new java.util.ArrayDeque<>();
     private final java.util.LinkedHashMap<String, Long> identityEvidenceBackoffByKey = new java.util.LinkedHashMap<>();
-    private String activeIdentityEvidenceKey = "";
-    private String lastIdentityEvidenceKey = "";
     private long lastSequence = -1L;
     private long currentStructuredFrameAtMs;
     private String currentManeuver = "";
@@ -150,8 +147,10 @@ final class GMapsDirectChannel {
         final String channelId;
         final String reason;
         final String key;
+        final long epoch;
 
-        IdentityEvidenceRequest(String channelId, String reason, long sessionGeneration) {
+        IdentityEvidenceRequest(String channelId, String reason, long sessionGeneration, long epoch) {
+            this.epoch = epoch;
             this.channelId = channelId == null ? "" : channelId;
             this.reason = reason == null ? "unknown" : reason;
             this.key = sessionGeneration + "\u0000" + this.reason;
@@ -177,6 +176,7 @@ final class GMapsDirectChannel {
 
     void start(String reason) {
         handler.post(() -> {
+            identityEvidenceEpoch++;
             sessionGeneration++;
             running = true;
             connected = false;
@@ -218,6 +218,7 @@ final class GMapsDirectChannel {
             sendRegistration(ACTION_UNREGISTER, false, PROTOCOL_VERSION);
             registrationIdentity = null;
             identityChannelId = "";
+            identityEvidenceEpoch++;
             sessionGeneration++;
             running = false;
             connected = false;
@@ -481,7 +482,10 @@ final class GMapsDirectChannel {
                 lastHeartbeatElapsedMs = SystemClock.elapsedRealtime();
                 handler.removeCallbacks(registrationRetry);
                 registrationPending = false;
-                synchronized (identitySystemCaptureLock) { capturedIdentityFailures.clear(); }
+                synchronized (identitySystemCaptureLock) {
+                    identityEvidenceEpoch++;
+                    capturedIdentityFailures.clear();
+                }
                 String helloReason = producerEpochChanged
                         ? "hello-producer-replaced" : (staleHelloRoute
                         ? "hello-stale-route" : "hello");
@@ -1606,43 +1610,51 @@ final class GMapsDirectChannel {
 
     private void captureIdentitySystemEvidence(String reason) {
         IdentityEvidenceRequest requested = new IdentityEvidenceRequest(
-                identityChannelId, reason, sessionGeneration);
-        IdentityEvidenceRequest start = null;
+                identityChannelId, reason, sessionGeneration, identityEvidenceEpoch);
         long now = SystemClock.elapsedRealtime();
         synchronized (identitySystemCaptureLock) {
             if (capturedIdentityFailures.contains(requested.reason)) return;
-            if (requested.key.equals(activeIdentityEvidenceKey)) return;
+            if (activeIdentityEvidence != null && activeIdentityEvidence.epoch == requested.epoch
+                    && requested.key.equals(activeIdentityEvidence.key)) return;
             for (IdentityEvidenceRequest pending : pendingIdentityEvidence) {
-                if (requested.key.equals(pending.key)) return;
+                if (pending.epoch == requested.epoch && requested.key.equals(pending.key)) return;
             }
             // Capture each cause once until a successful HELLO; retry nonces are not new evidence.
             Long lastForKey = identityEvidenceBackoffByKey.get(requested.key);
             if (lastForKey != null && now - lastForKey < IDENTITY_EVIDENCE_BACKOFF_MS) return;
-            // Preserve a previously started legacy capture while its identity is unknown.
-            if (lastIdentityEvidenceKey.isEmpty() && lastIdentitySystemCaptureMs > 0L
-                    && now - lastIdentitySystemCaptureMs < IDENTITY_EVIDENCE_BACKOFF_MS) return;
-            capturedIdentityFailures.add(requested.reason);
-            if (identitySystemCaptureRunning.get()) {
+            if (activeIdentityEvidence != null) {
                 pendingIdentityEvidence.addLast(requested);
                 return;
             }
-            identitySystemCaptureRunning.set(true);
-            activeIdentityEvidenceKey = requested.key;
-            lastIdentityEvidenceKey = requested.key;
-            lastIdentitySystemCaptureMs = now;
-            rememberIdentityEvidenceSchedule(requested.key, now);
-            start = requested;
+            activeIdentityEvidence = requested;
         }
-        startIdentityEvidenceCapture(start);
+        startIdentityEvidenceCapture(requested);
+    }
+
+    private void deferIdentityEvidence(IdentityEvidenceRequest request) {
+        LocalAdbBridge.afterForegroundAuthorization(identitySystemCaptureLock,
+                () -> handler.post(() -> startIdentityEvidenceCapture(request)));
     }
 
     private void startIdentityEvidenceCapture(IdentityEvidenceRequest request) {
         if (request == null) return;
+        if (request.epoch != identityEvidenceEpoch) {
+            finishIdentityEvidenceCapture(request);
+            return;
+        }
+        if (!LocalAdbBridge.admitsBackgroundAdbHandshake(SystemClock.elapsedRealtime())) {
+            deferIdentityEvidence(request);
+            return;
+        }
         listener.onLog("identity_system channelId=" + request.channelId
                 + " state=scheduled reason=" + request.reason);
         Thread capture = new Thread(() -> {
+            boolean deferred = false;
+            long started = SystemClock.elapsedRealtime();
             try {
                 LocalAdbBridge.ShellResult result = LocalAdbBridge.captureGMapsIdentityEvidence(context);
+                deferred = result.deferred();
+                if (deferred) return;
                 listener.onLog("identity_system channelId=" + request.channelId + " exit=" + result.exitCode
                         + " status=" + result.status + " error=" + GMapsIdentityDiagnostics.text(result.error, 900)
                         + " truncated=" + result.truncated + " droppedBytes=" + result.droppedBytes);
@@ -1656,7 +1668,15 @@ final class GMapsDirectChannel {
                 listener.onLog("identity_system channelId=" + request.channelId + " state=failed error="
                         + GMapsIdentityDiagnostics.error(error));
             } finally {
-                finishIdentityEvidenceCapture(request);
+                if (deferred) {
+                    deferIdentityEvidence(request);
+                } else {
+                    synchronized (identitySystemCaptureLock) {
+                        if (request.epoch == identityEvidenceEpoch) capturedIdentityFailures.add(request.reason);
+                        rememberIdentityEvidenceSchedule(request.key, started);
+                    }
+                    finishIdentityEvidenceCapture(request);
+                }
             }
         }, "BydHudIdentityEvidence");
         try { capture.start(); }
@@ -1670,22 +1690,17 @@ final class GMapsDirectChannel {
     private void finishIdentityEvidenceCapture(IdentityEvidenceRequest finished) {
         IdentityEvidenceRequest next = null;
         synchronized (identitySystemCaptureLock) {
-            if (finished != null && finished.key.equals(activeIdentityEvidenceKey)) {
-                activeIdentityEvidenceKey = "";
-            }
+            if (finished != activeIdentityEvidence) return;
             while (!pendingIdentityEvidence.isEmpty()) {
                 IdentityEvidenceRequest candidate = pendingIdentityEvidence.removeFirst();
+                if (candidate.epoch != identityEvidenceEpoch) continue;
                 long now = SystemClock.elapsedRealtime();
                 Long lastForKey = identityEvidenceBackoffByKey.get(candidate.key);
                 if (lastForKey != null && now - lastForKey < IDENTITY_EVIDENCE_BACKOFF_MS) continue;
                 next = candidate;
-                activeIdentityEvidenceKey = candidate.key;
-                lastIdentityEvidenceKey = candidate.key;
-                lastIdentitySystemCaptureMs = now;
-                rememberIdentityEvidenceSchedule(candidate.key, now);
                 break;
             }
-            identitySystemCaptureRunning.set(next != null);
+            activeIdentityEvidence = next;
         }
         if (next != null) startIdentityEvidenceCapture(next);
     }

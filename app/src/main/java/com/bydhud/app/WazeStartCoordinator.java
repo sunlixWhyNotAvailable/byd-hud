@@ -16,7 +16,7 @@ final class WazeStartCoordinator {
     private static ProcessCheck pendingProcessCheck;
     private static String lastDecision = "";
 
-    enum Presence { RUNNING, ABSENT, UNAVAILABLE }
+    enum Presence { RUNNING, ABSENT, UNAVAILABLE, DEFERRED }
 
     static boolean refreshRuntime(Context context) {
         boolean enabled = UserRuntimeSession.PROCESS.allowsRuntime(
@@ -86,9 +86,7 @@ final class WazeStartCoordinator {
                     }
                     ProcessObservation observation = readProcess(appContext, epoch);
                     refreshRuntime(appContext);
-                    WazeStartAdmission.PROCESS.observedProcess(epoch,
-                            observation.canAdmit(epoch, SystemClock.elapsedRealtime()),
-                            observation.startedElapsedMs);
+                    observation.publish(WazeStartAdmission.PROCESS, epoch, SystemClock.elapsedRealtime());
                     WazeStartAdmission.Permit permit = WazeStartAdmission.PROCESS.acquire(
                             SystemClock.elapsedRealtime());
                     boolean admitted = permit != null && permit.source == WazeStartAdmission.Source.LEGACY_WINDOW;
@@ -129,9 +127,7 @@ final class WazeStartCoordinator {
                 && admission.hasFreshLegacyWindow(epoch, clock.getAsLong())) {
             ProcessObservation observation = processRead.apply(epoch);
             refresh.run();
-            admission.observedProcess(epoch,
-                    observation.canAdmit(epoch, clock.getAsLong()),
-                    observation.startedElapsedMs);
+            observation.publish(admission, epoch, clock.getAsLong());
             permit = admission.acquire(clock.getAsLong());
         }
         return epoch == admission.epoch() ? permit : null;
@@ -168,6 +164,18 @@ final class WazeStartCoordinator {
                 if (pendingProcessCheck == check) pendingProcessCheck = null;
             }
         }
+        // Detach the completed query before a fast authorization can trigger a fresh observation.
+        if (owner && observation.presence == Presence.DEFERRED) {
+            synchronized (WazeStartAdmission.PROCESS) {
+                if (WazeStartAdmission.PROCESS.acceptsLegacyObservation(epoch)) {
+                    LocalAdbBridge.afterForegroundAuthorization(ADB_RECOVERY, () -> {
+                        if (ADB_RECOVERY.consumeConsentRetry(epoch)) {
+                            requestLegacyReconcile(context, "adb-consent-ended", epoch);
+                        }
+                    });
+                }
+            }
+        }
         return observation;
     }
 
@@ -186,7 +194,8 @@ final class WazeStartCoordinator {
                 try {
                     LocalAdbBridge.ShellResult result = LocalAdbBridge.runRuntimeShellCommandOnce(
                             context, "pidof com.waze");
-                    presence = parsePresence(result.exitCode, result.output);
+                    presence = result.deferred() ? Presence.DEFERRED
+                            : parsePresence(result.exitCode, result.output);
                     if (presence == Presence.UNAVAILABLE
                             && AppEventLogger.routine(context, "waze-start-process-unavailable")) {
                         AppEventLogger.event(context, "waze_start process_query unavailable "
@@ -206,7 +215,11 @@ final class WazeStartCoordinator {
                 refreshRuntime(context);
                 synchronized (WazeStartAdmission.PROCESS) {
                     if (WazeStartAdmission.PROCESS.acceptsLegacyObservation(epoch)) {
-                        if (presence == Presence.UNAVAILABLE) {
+                        if (presence == Presence.DEFERRED) {
+                            // Invalidate old proof once, before any waiter can start a new query.
+                            WazeStartAdmission.PROCESS.observedProcess(epoch, false, started);
+                            ADB_RECOVERY.awaitConsent(epoch);
+                        } else if (presence == Presence.UNAVAILABLE) {
                             if (ADB_RECOVERY.awaitRecovery(epoch, connectionRevision)) {
                                 requestLegacyReconcile(context, "adb-recovered-during-check", epoch);
                             }
@@ -229,6 +242,13 @@ final class WazeStartCoordinator {
             this.presence = presence;
             this.epoch = epoch;
             this.startedElapsedMs = startedElapsedMs;
+        }
+
+        void publish(WazeStartAdmission admission, long expectedEpoch, long nowElapsedMs) {
+            if (presence != Presence.DEFERRED) {
+                admission.observedProcess(expectedEpoch, canAdmit(expectedEpoch, nowElapsedMs),
+                        startedElapsedMs);
+            }
         }
 
         boolean canAdmit(long expectedEpoch, long nowElapsedMs) {

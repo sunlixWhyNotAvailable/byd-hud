@@ -266,8 +266,13 @@ final class NavAppTaskScanner {
         try {
             LocalAdbBridge.ShellResult activities = LocalAdbBridge.runRuntimeShellCommand(
                     context, COMMAND);
+            if (activities.deferred()) return TeardownEvidence.deferred(activities.shortDetail());
             LocalAdbBridge.ShellResult services = LocalAdbBridge.runRuntimeShellCommand(
                     context, "dumpsys activity services " + normalized);
+            if (services.deferred()) {
+                return TeardownEvidence.deferred("activities=" + activities.shortDetail()
+                        + " services=" + services.shortDetail());
+            }
             if (!activities.success() || !services.success()) {
                 return TeardownEvidence.unavailable(
                         "adb unavailable activities=" + activities.shortDetail()
@@ -282,7 +287,7 @@ final class NavAppTaskScanner {
                     .matcher(services.output == null ? "" : services.output)
                     .find();
             return new TeardownEvidence(
-                    true, taskPresent, foregroundService,
+                    true, false, taskPresent, foregroundService,
                     "task=" + taskPresent + " foregroundService=" + foregroundService
                             + " process=ignored");
         } catch (IOException | SecurityException error) {
@@ -545,20 +550,26 @@ final class NavAppTaskScanner {
 
     static final class TeardownEvidence {
         final boolean adbAvailable;
+        final boolean deferred;
         final boolean taskPresent;
         final boolean foregroundServicePresent;
         final String reason;
 
-        private TeardownEvidence(boolean adbAvailable, boolean taskPresent,
+        private TeardownEvidence(boolean adbAvailable, boolean deferred, boolean taskPresent,
                 boolean foregroundServicePresent, String reason) {
             this.adbAvailable = adbAvailable;
+            this.deferred = deferred;
             this.taskPresent = taskPresent;
             this.foregroundServicePresent = foregroundServicePresent;
             this.reason = reason == null ? "" : reason;
         }
 
         static TeardownEvidence unavailable(String reason) {
-            return new TeardownEvidence(false, true, true, reason);
+            return new TeardownEvidence(false, false, true, true, reason);
+        }
+
+        static TeardownEvidence deferred(String reason) {
+            return new TeardownEvidence(false, true, true, true, reason);
         }
 
         boolean positive() {

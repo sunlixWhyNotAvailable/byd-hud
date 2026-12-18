@@ -5,6 +5,7 @@ final class AdbRecoveryGate {
     private boolean available;
     private long revision;
     private long pendingEpoch = -1L;
+    private long consentEpoch = -1L;
     private long deliveredEpoch = -1L;
     private long deliveredRevision = -1L;
 
@@ -26,6 +27,7 @@ final class AdbRecoveryGate {
     }
 
     synchronized boolean awaitRecovery(long epoch, long observedRevision) {
+        consentEpoch = -1L;
         if (available && revision > observedRevision
                 && (deliveredEpoch != epoch || deliveredRevision != revision)) {
             pendingEpoch = -1L;
@@ -37,11 +39,24 @@ final class AdbRecoveryGate {
         return false;
     }
 
+    synchronized void awaitConsent(long epoch) {
+        pendingEpoch = -1L;
+        consentEpoch = epoch;
+    }
+
+    synchronized boolean consumeConsentRetry(long epoch) {
+        if (epoch < 0L || consentEpoch != epoch) return false;
+        consentEpoch = -1L;
+        return true;
+    }
+
     synchronized void retainEpoch(long epoch) {
+        if (consentEpoch != epoch) consentEpoch = -1L;
         if (pendingEpoch != epoch) pendingEpoch = -1L;
     }
 
     synchronized void clear(long epoch) {
+        if (consentEpoch == epoch) consentEpoch = -1L;
         if (pendingEpoch == epoch) pendingEpoch = -1L;
     }
 }

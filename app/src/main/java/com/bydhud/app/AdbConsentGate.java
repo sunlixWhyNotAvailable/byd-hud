@@ -1,7 +1,10 @@
 package com.bydhud.app;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -14,6 +17,7 @@ final class AdbConsentGate {
     private static final int DEADLINE_MS = 0;
     private static final int VERIFIED_REVISION_AT_BEGIN = 1;
     private final Map<Long, long[]> owners = new HashMap<>();
+    private final Map<Object, Runnable> pending = new LinkedHashMap<>();
     private long nextToken;
     private long verifiedRevision;
 
@@ -26,26 +30,47 @@ final class AdbConsentGate {
 
     /** Releases one owner's window. Unknown, expired, already released or zero tokens return false. */
     synchronized boolean end(long token) {
-        return owners.remove(token) != null;
+        if (owners.remove(token) == null) return false;
+        notifyAll();
+        return true;
     }
 
-    /** Records a completed ADB handshake: the key is accepted, so background handshakes cannot be rejected. */
+    /** Release requests that predate this successful handshake. */
     synchronized void authorizationVerified() {
         verifiedRevision++;
+        notifyAll();
     }
 
-    /** False while an unexpired owner exists whose request has not seen a verified handshake. */
+    synchronized void enqueue(Object owner, Runnable retry) {
+        pending.put(owner, retry);
+    }
+
+    synchronized boolean hasPending() {
+        return !pending.isEmpty();
+    }
+
+    synchronized List<Runnable> takeReady(long nowMs) {
+        if (pending.isEmpty() || !admitsBackground(nowMs)) return java.util.Collections.emptyList();
+        List<Runnable> ready = new ArrayList<>(pending.values());
+        pending.clear();
+        return ready;
+    }
+
     synchronized boolean admitsBackground(long nowMs) {
-        boolean blocked = false;
+        return remainingHoldMs(nowMs) == 0L;
+    }
+
+    synchronized long remainingHoldMs(long nowMs) {
+        long remaining = 0L;
         Iterator<long[]> iterator = owners.values().iterator();
         while (iterator.hasNext()) {
             long[] owner = iterator.next();
             if (nowMs >= owner[DEADLINE_MS]) {
                 iterator.remove();
             } else if (owner[VERIFIED_REVISION_AT_BEGIN] == verifiedRevision) {
-                blocked = true;
+                remaining = Math.max(remaining, owner[DEADLINE_MS] - nowMs);
             }
         }
-        return !blocked;
+        return remaining;
     }
 }

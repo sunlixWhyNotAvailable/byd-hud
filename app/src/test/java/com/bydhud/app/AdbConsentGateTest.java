@@ -1,5 +1,6 @@
 package com.bydhud.app;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -7,6 +8,47 @@ import org.junit.Test;
 
 public final class AdbConsentGateTest {
     private static final long HOLD_MS = 83_000L;
+
+    @Test public void deferredShellNeverConfirmsHelperAbsence() {
+        LocalAdbBridge.ShellResult result = LocalAdbBridge.deferredRuntimeShellResult();
+        assertTrue(result.deferred());
+        assertFalse(result.success());
+        assertFalse(LocalAdbBridge.confirmsPidAbsent(result, "42"));
+        assertFalse(LocalAdbBridge.confirmsPidAbsent(result, null));
+    }
+
+    @Test public void retriesCoalescePerOwnerAndRespectLaterPromptsAndExpiry() {
+        AdbConsentGate gate = new AdbConsentGate();
+        StringBuilder delivered = new StringBuilder();
+        long first = gate.begin(10, 40);
+        gate.enqueue("launch", () -> delivered.append("stale"));
+        gate.enqueue("launch", () -> delivered.append("launch"));
+        gate.enqueue("cleanup", () -> delivered.append(" cleanup"));
+        gate.begin(20, 60);
+        gate.end(first);
+        assertTrue(gate.takeReady(79).isEmpty());
+        gate.takeReady(80).forEach(Runnable::run);
+        assertEquals("launch cleanup", delivered.toString());
+        assertFalse(gate.hasPending());
+
+        gate.begin(90, 60);
+        gate.enqueue("launch", () -> delivered.append(" verified"));
+        gate.authorizationVerified();
+        gate.takeReady(91).forEach(Runnable::run);
+        gate.enqueue("cleanup", () -> delivered.append(" late"));
+        gate.takeReady(92).forEach(Runnable::run);
+        assertEquals("launch cleanup verified late", delivered.toString());
+    }
+
+    @Test public void deferredTeardownRetriesOnlyForTheSameInactiveRoute() {
+        NavAppTaskScanner.TeardownEvidence wait = NavAppTaskScanner.TeardownEvidence.deferred("RSA");
+        NavAppTaskScanner.TeardownEvidence unavailable = NavAppTaskScanner.TeardownEvidence.unavailable("offline");
+        assertFalse(wait.positive());
+        assertTrue(NavHudLiveSender.shouldRetryTeardownForTest(5, 5, false, wait, wait));
+        assertFalse(NavHudLiveSender.shouldRetryTeardownForTest(5, 5, false, unavailable, unavailable));
+        assertFalse(NavHudLiveSender.shouldRetryTeardownForTest(5, 6, false, wait, wait));
+        assertFalse(NavHudLiveSender.shouldRetryTeardownForTest(5, 5, true, wait, wait));
+    }
 
     @Test public void pendingPromptDefersUntilItsOwnerReleasesAfterRejectionOrCancellation() {
         AdbConsentGate gate = new AdbConsentGate();

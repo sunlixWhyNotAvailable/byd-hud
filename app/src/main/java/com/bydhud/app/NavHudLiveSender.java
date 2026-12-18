@@ -5883,8 +5883,7 @@ final class NavHudLiveSender {
                 } else if (shouldRetryTeardownForTest(
                         lifecycleToken, tbtLifecycleToken,
                         tbtPublisher.isRouteActive(),
-                        first.adbAvailable, second.adbAvailable,
-                        first.positive(), second.positive())) {
+                        first, second)) {
                     scheduleTbtTeardownRetry(normalized, lifecycleToken);
                 }
                 } catch (RuntimeException error) {
@@ -5947,12 +5946,11 @@ final class NavHudLiveSender {
 
     static boolean shouldRetryTeardownForTest(
             long observedToken, long currentToken, boolean routeActive,
-            boolean firstAdbAvailable, boolean secondAdbAvailable,
-            boolean firstPositive, boolean secondPositive) {
+            NavAppTaskScanner.TeardownEvidence first, NavAppTaskScanner.TeardownEvidence second) {
         return observedToken == currentToken
                 && !routeActive
-                && firstAdbAvailable && secondAdbAvailable
-                && !(firstPositive && secondPositive);
+                && (first.deferred || second.deferred
+                || (first.adbAvailable && second.adbAvailable && !(first.positive() && second.positive())));
     }
 
     private void advanceTbtLifecycleForFirstFrame() {

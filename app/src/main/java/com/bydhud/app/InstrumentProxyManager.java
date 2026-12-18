@@ -1933,6 +1933,7 @@ final class InstrumentProxyManager {
             InstrumentProxyStore.Identity staleIdentity = helperIdentitySnapshot();
             LocalAdbBridge.ShellResult cleanup =
                     LocalAdbBridge.stopInstrumentProxy(context, staleIdentity);
+            if (deferLaunch(requestGeneration, cleanup)) return;
             if (!cleanup.success()) {
                 failStart(requestGeneration,
                         "stale cleanup exit=" + cleanup.exitCode, false);
@@ -1975,6 +1976,7 @@ final class InstrumentProxyManager {
                 }
                 return;
             }
+            if (deferLaunch(requestGeneration, result)) return;
             if (!result.success()) {
                 failStart(requestGeneration,
                         "launch exit=" + result.exitCode, result.exitCode != 126);
@@ -1994,6 +1996,20 @@ final class InstrumentProxyManager {
         }
     }
 
+    // Keep the original generation and startup deadline. launch rechecks both ownership and demand.
+    private boolean deferLaunch(long requestGeneration, LocalAdbBridge.ShellResult result) {
+        if (!result.deferred()) return false;
+        synchronized (lock) {
+            if (generation != requestGeneration || state != State.STARTING) return true;
+            String requestNonce = nonce;
+            String requestToken = launchToken;
+            log("startup deferred generation=" + generation + " stage=" + startStage);
+            LocalAdbBridge.afterForegroundAuthorization(this, () ->
+                    worker.execute(() -> launch(requestGeneration, requestNonce, requestToken)));
+        }
+        return true;
+    }
+
     private boolean observeStartStage(long requestGeneration, String stage) {
         synchronized (lock) {
             if (shanghaiSuspended || !runtimeActive || state != State.STARTING
@@ -2011,6 +2027,7 @@ final class InstrumentProxyManager {
         if (InstrumentProxyStore.legacyMigrationComplete(context, appUid)) return true;
         LocalAdbBridge.ShellResult result =
                 LocalAdbBridge.stopLegacyInstrumentProxy(context, appUid);
+        if (deferLaunch(requestGeneration, result)) return false;
         if (!result.success()) {
             failStart(requestGeneration,
                     "legacy cleanup exit=" + result.exitCode, false);
@@ -2683,6 +2700,18 @@ final class InstrumentProxyManager {
         try {
             LocalAdbBridge.ShellResult result =
                     LocalAdbBridge.stopInstrumentProxy(context, expected);
+            if (result.deferred()) {
+                log("cleanup deferred reason=" + safe(reason) + " generation=" + expected.generation);
+                LocalAdbBridge.afterForegroundAuthorization(worker, () -> worker.execute(() -> {
+                    synchronized (lock) {
+                        if (!expected.sameLaunch(helperIdentitySnapshot())
+                                || (generation == expected.generation
+                                && (state == State.READY || state == State.STARTING))) return;
+                    }
+                    cleanupHelper(reason);
+                }));
+                return false;
+            }
             if (!result.success()) {
                 log("cleanup failed reason=" + safe(reason)
                         + " generation=" + expected.generation + " exit=" + result.exitCode);

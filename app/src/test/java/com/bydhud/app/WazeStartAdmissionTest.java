@@ -8,6 +8,20 @@ import static org.junit.Assert.assertNull;
 import org.junit.Test;
 
 public final class WazeStartAdmissionTest {
+    @Test public void lateConsentWaiterCannotEraseFreshProcessEvidence() {
+        WazeStartAdmission admission = new WazeStartAdmission();
+        admission.updateRuntime(true, 10, false);
+        long epoch = admission.epoch();
+        admission.observedWindow(epoch, 100);
+        WazeStartCoordinator.ProcessObservation deferred = new WazeStartCoordinator.ProcessObservation(
+                WazeStartCoordinator.Presence.DEFERRED, epoch, 100);
+        deferred.publish(admission, epoch, 100);
+        assertNull(admission.acquire(100));
+        admission.observedProcess(epoch, true, 100);
+        deferred.publish(admission, epoch, 101);
+        assertEquals(WazeStartAdmission.Source.LEGACY_WINDOW, admission.acquire(101).source);
+    }
+
     @Test public void processPresenceNeedsFreshWindowEvidence() {
         WazeStartAdmission admission = new WazeStartAdmission();
         admission.updateRuntime(true, 10, false);
