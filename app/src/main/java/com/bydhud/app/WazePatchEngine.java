@@ -32,6 +32,7 @@ import org.jf.dexlib2.iface.instruction.OffsetInstruction;
 import org.jf.dexlib2.iface.instruction.OneRegisterInstruction;
 import org.jf.dexlib2.iface.instruction.NarrowLiteralInstruction;
 import org.jf.dexlib2.iface.instruction.ReferenceInstruction;
+import org.jf.dexlib2.iface.instruction.RegisterRangeInstruction;
 import org.jf.dexlib2.iface.reference.FieldReference;
 import org.jf.dexlib2.iface.reference.MethodReference;
 import org.jf.dexlib2.iface.reference.StringReference;
@@ -317,6 +318,13 @@ final class WazePatchEngine {
     static final String UNSUPPORTED = "UNSUPPORTED";
     static final int ROUTE_EXPORT_PAYLOAD_REVISION =
             com.bydhud.navexport.WazeRouteExport.PAYLOAD_REVISION;
+    static final int ROUTE_EXPORT_HOOK_COUNT = 14;
+    private static final String STEP_ESTIMATE = "Landroidx/car/app/navigation/model/TravelEstimate";
+    private static final String ALERTER_ID = "Lcom/waze/jni/protos/alerters/AlerterId;";
+    private static final ImmutableMethodReference STEP_SECONDS = new ImmutableMethodReference(
+            "Lcom/waze/car_lib/r/bx;", "e", Collections.emptyList(), "Ljava/lang/Long;");
+    private static final ImmutableMethodReference ENCODE_ALERT_ID = new ImmutableMethodReference(
+            "Lcom/b/b/a/u;", "d", Collections.singletonList("Lcom/waze/l;"), ALERTER_ID);
 
     private static final WazePatchEngine LEGACY = new WazePatchEngine(false);
     private static final WazePatchEngine WAZE_525 = new WazePatchEngine(true);
@@ -506,6 +514,9 @@ final class WazePatchEngine {
             if (isRouteExportPayloadClass(classDef.getType())) {
                 result.geometryPayloadClassCount++;
             }
+            if (underPayloadPrefix(classDef.getType(), "Lcom/bydhud/navexport/WazeRouteExport$Noa")) {
+                result.retiredNoaPayloadClassCount++;
+            }
             if ("Lcom/bydhud/navexport/WazeRouteExport;".equals(classDef.getType())) {
                 result.geometryPayloadCount++;
                 result.geometryPayloadRevision = routeExportRevision(classDef);
@@ -517,12 +528,28 @@ final class WazePatchEngine {
             }
             if (LEGACY_BRIDGE_CLASS.equals(classDef.getType())) result.legacyBridgeClassCount++;
             for (Method method : classDef.getMethods()) {
+                if (method.getImplementation() != null) {
+                    for (Instruction instruction : method.getImplementation().getInstructions()) {
+                        if (retiredExportCall(instruction)) result.retiredNoaHookCount++;
+                    }
+                }
                 ImmutableMethodReference geometry = geometryHook(method);
                 if (geometry != null) {
                     result.geometryTargetCount++;
                     int hooks = countCall(method, geometry);
                     result.geometryHookCount += hooks;
                     if (method.getImplementation() == null || hooks > 1) result.geometryInvalid = true;
+                    if (hooks == 1 && cameraLifecycleHook(geometry)) {
+                        List<Instruction> code = instructionList(method);
+                        int at = uniqueCallIndex(code, geometry);
+                        if (at == 0 && code.get(at) instanceof RegisterRangeInstruction
+                                && ((RegisterRangeInstruction) code.get(at)).getStartRegister()
+                                == method.getImplementation().getRegisterCount() - 1) {
+                            result.geometryCameraPreconversionHooks++;
+                        } else if (at != uniqueCallIndex(code, ENCODE_ALERT_ID) + 2) {
+                            result.geometryInvalid = true;
+                        }
+                    }
                 }
                 if (matchesApplication(method)) {
                     result.applicationTargetCount++;
@@ -655,6 +682,7 @@ final class WazePatchEngine {
             @Override
             public Rewriter<Method> getMethodRewriter(Rewriters rewriters) {
                 return method -> {
+                    if (patchGeometry) method = removeRetiredNoaHook(method);
                     ImmutableMethodReference geometry = patchGeometry ? geometryHook(method) : null;
                     if (geometry != null) method = injectGeometry(method, geometry);
                     if (!patchStability) return method;
@@ -1571,7 +1599,28 @@ final class WazePatchEngine {
     }
 
     private ImmutableMethodReference geometryHook(Method method) {
-        if (!modern || !"V".equals(method.getReturnType())) return null;
+        if (!modern) return null;
+        if (matchesClusterEta(method)) {
+            return routeExportHook("maneuverTime", "Ljava/lang/Object;", "Ljava/lang/Long;");
+        }
+        if (!"V".equals(method.getReturnType())) return null;
+        if ("Lcom/waze/alerters/AlerterNativeManager;".equals(method.getDefiningClass())
+                && method.getParameterTypes().size() == 1) {
+            String parameter = method.getParameterTypes().get(0).toString();
+            switch (method.getName()) {
+                case "updateAlertersRepository":
+                    return parameter.equals("Lcom/waze/jni/protos/alerters/NativeAlertRepositoryUpdate;")
+                            ? routeExportHook("cameraRepository", "Ljava/lang/Object;") : null;
+                case "onAlertStart":
+                case "onAlertEnd":
+                case "playSound":
+                    if (!parameter.equals("Lcom/waze/l;")) return null;
+                    String hook = "onAlertStart".equals(method.getName()) ? "cameraStart"
+                            : "onAlertEnd".equals(method.getName()) ? "cameraEnd" : "cameraSound";
+                    return routeExportHook(hook, "Ljava/lang/Object;");
+                default: return null;
+            }
+        }
         if (matchesApplication(method)) {
             return new ImmutableMethodReference("Lcom/bydhud/navexport/WazeRouteExport;",
                     "init", Collections.singletonList("Landroid/content/Context;"), "V");
@@ -1606,6 +1655,10 @@ final class WazePatchEngine {
                 source = Collections.singletonList("Lcom/waze/jni/protos/navigate/NextStreetNameUpdate;");
                 target = Collections.singletonList("Ljava/lang/Object;");
                 break;
+            case "onCurrentEtaSecondsChanged":
+                name = "currentEtaSeconds";
+                source = target = Collections.singletonList("I");
+                break;
             case "onCurrentInstructionChanged":
                 name = "currentInstruction";
                 source = target = Collections.singletonList("I");
@@ -1623,18 +1676,164 @@ final class WazePatchEngine {
         return new ImmutableMethodReference("Lcom/bydhud/navexport/WazeRouteExport;", name, target, "V");
     }
 
+    private static ImmutableMethodReference routeExportHook(String name, String... parameters) {
+        return new ImmutableMethodReference("Lcom/bydhud/navexport/WazeRouteExport;", name,
+                java.util.Arrays.asList(parameters), "V");
+    }
+
+    private static boolean retiredExportCall(Instruction instruction) {
+        if (!(instruction instanceof ReferenceInstruction)) return false;
+        Object reference = ((ReferenceInstruction) instruction).getReference();
+        if (!(reference instanceof MethodReference)) return false;
+        MethodReference method = (MethodReference) reference;
+        return method.getDefiningClass().equals("Lcom/bydhud/navexport/WazeRouteExport;")
+                && method.getName().startsWith("noa");
+    }
+
+    private Method removeRetiredNoaHook(Method method) {
+        if (!modern || method.getImplementation() == null) return method;
+        boolean found = false;
+        for (Instruction instruction : method.getImplementation().getInstructions())
+            if (retiredExportCall(instruction)) found = true;
+        if (!found) return method;
+        MutableMethodImplementation code = new MutableMethodImplementation(method.getImplementation());
+        for (int at = code.getInstructions().size() - 1; at >= 0; at--) {
+            Instruction instruction = code.getInstructions().get(at);
+            if (!retiredExportCall(instruction)) continue;
+            MethodReference call = (MethodReference) ((ReferenceInstruction) instruction).getReference();
+            if (instruction.getOpcode() != Opcode.INVOKE_STATIC_RANGE || !call.getReturnType().equals("V")) {
+                throw new IllegalStateException("Unexpected retired Waze export invocation: " + method.getName());
+            }
+            code.removeInstruction(at);
+        }
+        return immutable(method, code);
+    }
+
     private Method injectGeometry(Method method, ImmutableMethodReference hook) {
         int calls = countCall(method, hook);
-        if (calls == 1) return method;
-        if (calls != 0 || method.getImplementation() == null
+        boolean camera = cameraLifecycleHook(hook);
+        if (calls == 1 && !camera) return method;
+        if (calls > 1 || method.getImplementation() == null
                 || AccessFlags.STATIC.isSet(method.getAccessFlags())) {
             throw new IllegalStateException("Unsupported Waze geometry hook: " + method.getName());
         }
         MutableMethodImplementation code = new MutableMethodImplementation(method.getImplementation());
+        if ("maneuverTime".equals(hook.getName())) {
+            injectManeuverTime(code, hook);
+            return immutable(method, code);
+        }
+        if (camera) {
+            int conversion = uniqueCallIndex(code, ENCODE_ALERT_ID);
+            int argument = code.getRegisterCount() - 1;
+            if (calls == 1) {
+                int at = uniqueCallIndex(code, hook);
+                Instruction old = code.getInstructions().get(at);
+                if (at == 0 && old instanceof RegisterRangeInstruction
+                        && ((RegisterRangeInstruction) old).getStartRegister() == argument) return method;
+                int converted = resultObjectRegister(code.getInstructions().get(conversion + 1));
+                if (at != conversion + 2 || !(old instanceof RegisterRangeInstruction)
+                        || ((RegisterRangeInstruction) old).getStartRegister() != converted) {
+                    throw new IllegalStateException("Unrecognized Waze camera hook placement: " + method.getName());
+                }
+                code.removeInstruction(at);
+            }
+            code.addInstruction(0, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, argument, 1, hook));
+            return immutable(method, code);
+        }
         int count = hook.getParameterTypes().size();
         int first = code.getRegisterCount() - count;
-        code.addInstruction(0, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, first, count, hook));
+        if ("<init>".equals(method.getName())) {
+            // The object must be initialized before it escapes through our callback.
+            for (int i = code.getInstructions().size() - 1; i >= 0; i--)
+                if (code.getInstructions().get(i).getOpcode() == Opcode.RETURN_VOID)
+                    code.addInstruction(i, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, first, count, hook));
+        } else code.addInstruction(0, new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, first, count, hook));
         return immutable(method, code);
+    }
+
+    private static boolean cameraLifecycleHook(MethodReference hook) {
+        return "cameraStart".equals(hook.getName()) || "cameraEnd".equals(hook.getName())
+                || "cameraSound".equals(hook.getName());
+    }
+
+    private static List<Instruction> instructionList(Method method) {
+        List<Instruction> result = new java.util.ArrayList<>();
+        for (Instruction instruction : method.getImplementation().getInstructions()) result.add(instruction);
+        return result;
+    }
+
+    private static void injectManeuverTime(MutableMethodImplementation code,
+            ImmutableMethodReference hook) {
+        ImmutableMethodReference build = new ImmutableMethodReference(STEP_ESTIMATE + "$Builder;",
+                "build", Collections.emptyList(), STEP_ESTIMATE + ";");
+        ImmutableMethodReference add = new ImmutableMethodReference(
+                "Landroidx/car/app/navigation/model/Trip$Builder;", "addStep",
+                java.util.Arrays.asList("Landroidx/car/app/navigation/model/Step;", STEP_ESTIMATE + ";"),
+                "Landroidx/car/app/navigation/model/Trip$Builder;");
+        int read = uniqueCallIndex(code, STEP_SECONDS);
+        int addAt = uniqueCallIndex(code, add);
+        int buildAt = addAt - 2;
+        List<? extends Instruction> instructions = code.getInstructions();
+        if (code.getRegisterCount() != 14 || buildAt <= read + 1
+                || !refersTo(instructions.get(buildAt), build)
+                || !(instructions.get(read) instanceof FiveRegisterInstruction)
+                || !(instructions.get(buildAt) instanceof FiveRegisterInstruction)) {
+            throw new IllegalStateException("Unexpected Waze current-step TravelEstimate layout");
+        }
+        int source = ((FiveRegisterInstruction) instructions.get(read)).getRegisterC();
+        int builder = ((FiveRegisterInstruction) instructions.get(buildAt)).getRegisterC();
+        int estimate = resultObjectRegister(instructions.get(buildAt + 1));
+        int createAt = -1;
+        for (int i = read + 2; i < buildAt; i++) {
+            Instruction instruction = instructions.get(i);
+            if (instruction.getOpcode() == Opcode.NEW_INSTANCE
+                    && ((OneRegisterInstruction) instruction).getRegisterA() == builder
+                    && ((TypeReference) ((ReferenceInstruction) instruction).getReference())
+                            .getType().equals(STEP_ESTIMATE + "$Builder;")) {
+                if (createAt != -1) throw new IllegalStateException("Ambiguous Waze estimate builder");
+                createAt = i;
+            }
+        }
+        // In the guarded 5.25 leaf block v9 is dead after add-long and through addStep.
+        if (source != 6 || builder != 6 || estimate != 5 || createAt < 0
+                || buildAt - createAt != 6
+                || !(instructions.get(buildAt - 1) instanceof FiveRegisterInstruction)
+                || !refersTo(instructions.get(buildAt - 1), new ImmutableMethodReference(
+                        STEP_ESTIMATE + "$Builder;", "<init>", java.util.Arrays.asList(
+                                "Landroidx/car/app/model/Distance;",
+                                "Landroidx/car/app/model/DateTimeWithZone;"), "V"))) {
+            throw new IllegalStateException("Unexpected Waze current-step estimate registers");
+        }
+        code.addInstruction(buildAt, new BuilderInstruction35c(
+                Opcode.INVOKE_STATIC, 2, builder, 9, 0, 0, 0, hook));
+        // bx is immutable. Read the original boxed value before its register becomes the builder.
+        code.addInstruction(createAt, new BuilderInstruction35c(
+                Opcode.INVOKE_VIRTUAL, 1, source, 0, 0, 0, 0, STEP_SECONDS));
+        code.addInstruction(createAt + 1, new BuilderInstruction11x(Opcode.MOVE_RESULT_OBJECT, 9));
+    }
+
+    private static boolean refersTo(Instruction instruction, MethodReference method) {
+        return instruction instanceof ReferenceInstruction
+                && method.equals(((ReferenceInstruction) instruction).getReference());
+    }
+
+    private static int uniqueCallIndex(MutableMethodImplementation code, MethodReference method) {
+        int match = -1;
+        List<? extends Instruction> instructions = code.getInstructions();
+        for (int i = 0; i < instructions.size(); i++) {
+            if (!refersTo(instructions.get(i), method)) continue;
+            if (match != -1) throw new IllegalStateException("Ambiguous Waze target " + method);
+            match = i;
+        }
+        if (match == -1) throw new IllegalStateException("Missing Waze target " + method);
+        return match;
+    }
+
+    private static int resultObjectRegister(Instruction instruction) {
+        if (instruction.getOpcode() != Opcode.MOVE_RESULT_OBJECT) {
+            throw new IllegalStateException("Missing Waze object result");
+        }
+        return ((OneRegisterInstruction) instruction).getRegisterA();
     }
 
     private boolean matchesRoute(Method method) {
@@ -2593,11 +2792,14 @@ final class WazePatchEngine {
     }
 
     static final class LifecycleInspection {
+        int retiredNoaHookCount;
+        int retiredNoaPayloadClassCount;
         int geometryTargetCount;
         int geometryHookCount;
         int geometryPayloadCount;
         int geometryPayloadClassCount;
         int geometryPayloadRevision;
+        int geometryCameraPreconversionHooks;
         int routeExportClassCount;
         int routeDataClassCount;
         int geometryRecoveryClassCount;

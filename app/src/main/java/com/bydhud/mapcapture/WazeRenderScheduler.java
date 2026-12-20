@@ -12,6 +12,9 @@ import org.json.JSONObject;
 public final class WazeRenderScheduler {
     private static volatile State current;
     private static volatile String lastStats = "";
+    private static String sentId = "", sentError = "", sentDetached = "";
+    private static boolean sentActive, sentDetailed;
+    private static long sentAt, sentInterval;
     private static volatile long intervalMs = 1000;
     private static volatile long leaseUntil;
     private static final class State {
@@ -149,20 +152,36 @@ public final class WazeRenderScheduler {
         wake(s, "native_fallback");
         android.util.Log.w("BYDMapCapture", "Render scheduling reverted to native", error);
     }
-    public static void metadata(Bundle data) {
+    public static synchronized void metadata(Bundle data) {
         State s = current;
-        String stats = s == null ? lastStats : summary(s);
-        if (!stats.isEmpty()) data.putString("renderStats", stats);
+        if (s == null) {
+            if (!lastStats.isEmpty() && !lastStats.equals(sentDetached)) {
+                sentDetached = lastStats;
+                data.putString("renderStats", sentDetached);
+            }
+            return;
+        }
+        boolean active = eligible(s), detailed = LifecycleJournalTransport.detailed();
+        long now = SystemClock.elapsedRealtime();
+        if (s.id.equals(sentId) && sentActive == active && sentInterval == intervalMs
+                && sentError.equals(s.error) && sentDetailed == detailed
+                && now - sentAt < (detailed ? 5_000L : 10_000L)) return;
+        sentId = s.id; sentActive = active; sentInterval = intervalMs;
+        sentError = s.error; sentDetailed = detailed; sentAt = now;
+        data.putString("renderStats", summary(s));
     }
     private static String summary(State s) {
         try {
-            return new JSONObject().put("id", s.id)
+            JSONObject stats = new JSONObject().put("id", s.id)
                     .put("active", eligible(s)).put("intervalMs", intervalMs)
-                    .put("checks", s.checks).put("skips", s.skips).put("attempts", s.attempts)
-                    .put("frames", s.frames).put("idleChecks", s.idleChecks)
+                    .put("frames", s.frames).put("skips", s.skips).put("error", s.error);
+            if (!LifecycleJournalTransport.detailed()) return stats.toString();
+            return stats
+                    .put("checks", s.checks).put("attempts", s.attempts)
+                    .put("idleChecks", s.idleChecks)
                     .put("waits", s.waits).put("wakes", s.wakes)
                     .put("renderNs", s.renderNs).put("renderCpuNs", s.renderCpuNs)
-                    .put("readbackNs", s.readbackNs).put("reason", s.reason).put("error", s.error).toString();
+                    .put("readbackNs", s.readbackNs).put("reason", s.reason).toString();
         } catch (org.json.JSONException ignored) { return ""; }
     }
 }

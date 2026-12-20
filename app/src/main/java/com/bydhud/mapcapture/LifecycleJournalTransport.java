@@ -28,8 +28,18 @@ public final class LifecycleJournalTransport {
     private static volatile int unacknowledgedBatchCount;
     private static volatile String storageFault = "";
     private static long overflowCount;
+    private static final RepeatedFailure transferFailures = new RepeatedFailure();
+    private static final RepeatedFailure storageFailures = new RepeatedFailure();
     // Owned exclusively by DISK; restored sequences and ACK cursors remain durable.
     private static LifecycleJournalSpool spool;
+    private static Bundle outstanding;
+    private static long replaySequence;
+    private static int replayChunk;
+    // WIRE only. A lease transition (including post-stop drain) bypasses the retry delay.
+    private static volatile boolean active;
+    private static String lastLease = "", lastFailure = "";
+    private static boolean lastActive;
+    private static long retryAt, retryDelay;
 
     private static final class Entry {
         final String name, owner, detail;
@@ -52,7 +62,8 @@ public final class LifecycleJournalTransport {
 
     public static void policy(Bundle reply) {
         detailed = reply.getBoolean("detailedLogs", false);
-        transferAllowed = reply.getBoolean("active", false) || reply.getBoolean("journalEnabled", false);
+        active = reply.getBoolean("active", false);
+        transferAllowed = active || reply.getBoolean("journalEnabled", false);
         if (reply.getBoolean("active", false)) captureSession = reply.getString("session", "");
     }
 
@@ -115,12 +126,34 @@ public final class LifecycleJournalTransport {
         store.batch(false); // Retry already enqueued failed writes without a collector or a new event.
         storagePending = store.pendingEventCount();
         storageFault = store.writeFault();
+        if (storageFault.isEmpty()) {
+            String recovered = storageFailures.recovered();
+            if (recovered != null) Log.i("BydHudMapCapture", "persist " + recovered);
+        }
     }
 
     private static Bundle batch() throws Exception {
         drain();
         LifecycleJournalSpool store = storage();
-        LifecycleJournalBatch batch = store.batch(true);
+        if (outstanding != null) {
+            Bundle retry = new Bundle(outstanding);
+            retry.putString("captureSession", captureSession);
+            retry.remove("lifecycleJournalError");
+            if (detailed) retry.putString("producerCursor", store.acknowledgedSequence() + "/"
+                    + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk());
+            else retry.remove("producerCursor");
+            if (!store.writeFault().isEmpty()) retry.putString("lifecycleJournalError", store.writeFault());
+            return retry;
+        }
+        LifecycleJournalBatch batch;
+        try {
+            batch = replaySequence == 0 ? store.batch(true) : store.replay(replaySequence, replayChunk);
+        } catch (java.io.IOException error) {
+            if (replaySequence == 0 || !detailed) throw error;
+            throw new java.io.IOException("journal replay failed: expected=" + replaySequence + "/" + replayChunk
+                    + " producerCursor=" + store.acknowledgedSequence() + "/"
+                    + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk(), error);
+        }
         storagePending = store.pendingEventCount();
         storageFault = store.writeFault();
         Bundle data = new Bundle();
@@ -128,22 +161,57 @@ public final class LifecycleJournalTransport {
         data.putString("captureSession", captureSession);
         data.putString("lifecycleOwner", app.getPackageName());
         data.putString("lifecycleSessionId", store.sessionId());
+        data.putBoolean("journalAcceptsPending", true);
+        if (detailed) data.putString("producerCursor", store.acknowledgedSequence() + "/"
+                + store.acknowledgedPartialSequence() + "/" + store.acknowledgedPartialChunk());
         data.putString("lifecycleEvents", batch.events.toString());
         data.putLong("lifecycleCursorSequence", batch.completeThrough);
         data.putLong("lifecycleChunkSequence", batch.partialSequence);
         data.putInt("lifecycleChunkIndex", batch.partialChunkIndex);
         if (!store.writeFault().isEmpty()) data.putString("lifecycleJournalError", store.writeFault());
+        unacknowledgedBatchCount = batch.events.length();
+        if (unacknowledgedBatchCount > 0) outstanding = data;
         return data;
     }
 
+    private static void resetDelay() {
+        retryAt = retryDelay = 0;
+        lastFailure = "";
+    }
+
     private static final Runnable transfer = () -> {
-        if (!transferAllowed) return;
+        if (!transferAllowed) { resetDelay(); return; }
+        if (lastActive != active || !lastLease.equals(captureSession)) {
+            lastActive = active;
+            lastLease = captureSession;
+            resetDelay();
+        }
+        if (SystemClock.elapsedRealtime() < retryAt) return;
         try {
             Bundle sent = DISK.submit(LifecycleJournalTransport::batch).get();
-            unacknowledgedBatchCount = new org.json.JSONArray(sent.getString("lifecycleEvents")).length();
+            if (unacknowledgedBatchCount == 0 && storageFault.isEmpty()) {
+                resetDelay();
+                return;
+            }
             Bundle reply = app.getContentResolver().call(ENDPOINT, "journal", null, sent);
             if (reply == null || !reply.getBoolean("journalTransport", false))
                 throw new IllegalStateException("collector does not support separate journal transport; backlog retained");
+            long resume = reply.getLong("journalResumeSequence", 0L);
+            if (resume > 0 && !reply.getBoolean("journalAccepted", false)) {
+                int index = reply.getInt("journalResumeChunk", 0);
+                if (!app.getPackageName().equals(reply.getString("journalOwner"))
+                        || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId"))
+                        || index < 1 || resume > Math.max(sent.getLong("lifecycleCursorSequence"),
+                                sent.getLong("lifecycleChunkSequence")))
+                    throw new IllegalStateException("invalid journal replay request");
+                if (DISK.submit(() -> {
+                    if (replaySequence == resume && replayChunk == index) return false;
+                    replaySequence = resume;
+                    replayChunk = index;
+                    outstanding = null;
+                    return true;
+                }).get()) resetDelay();
+            }
             if (reply.getBoolean("journalAccepted", false)) {
                 if (!app.getPackageName().equals(reply.getString("journalOwner"))
                         || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId")))
@@ -155,22 +223,58 @@ public final class LifecycleJournalTransport {
                         sent.getLong("lifecycleCursorSequence"), sent.getLong("lifecycleChunkSequence"),
                         sent.getInt("lifecycleChunkIndex")))
                     throw new IllegalStateException("journal ACK outside sent range");
-                DISK.submit(() -> {
-                    if (!storage().acknowledge(complete, partial, chunk))
+                boolean progress = DISK.submit(() -> {
+                    LifecycleJournalSpool store = storage();
+                    if (replaySequence > 0) {
+                        if (complete < replaySequence && (partial != replaySequence || chunk < replayChunk)) return false;
+                        boolean behind = complete < store.acknowledgedSequence()
+                                || (complete == store.acknowledgedSequence()
+                                && store.acknowledgedPartialSequence() > 0
+                                && (partial == 0 || chunk < store.acknowledgedPartialChunk()));
+                        if (behind) {
+                            replaySequence = partial > 0 ? partial : complete + 1;
+                            replayChunk = partial > 0 ? chunk + 1 : 1;
+                            outstanding = null;
+                            return true;
+                        }
+                        replaySequence = replayChunk = 0;
+                        outstanding = null;
+                    }
+                    // An asynchronous writer can return its prior durable ACK while the next
+                    // write is pending. Never move a partial cursor backwards in that case.
+                    if (complete == store.acknowledgedSequence()
+                            && (partial < store.acknowledgedPartialSequence()
+                            || (partial == store.acknowledgedPartialSequence()
+                            && chunk <= store.acknowledgedPartialChunk()))) return false;
+                    if (!store.acknowledge(complete, partial, chunk))
                         throw new IllegalStateException("journal ACK rejected by durable cursor");
-                    return null;
+                    outstanding = null;
+                    return true;
                 }).get();
+                if (progress) resetDelay();
                 if (complete == sent.getLong("lifecycleCursorSequence")
                         && partial == sent.getLong("lifecycleChunkSequence")
                         && chunk == sent.getInt("lifecycleChunkIndex")) unacknowledgedBatchCount = 0;
             }
             String collectorError = reply.getString("journalError", "");
-            if (!collectorError.isEmpty()) throw new IllegalStateException("collector: " + collectorError);
-            if (unacknowledgedBatchCount > 0 && !reply.getBoolean("journalAccepted", false))
+            if (!collectorError.isEmpty()) throw new IllegalStateException("collector: " + collectorError
+                    + (detailed ? " producerCursor=" + sent.getString("producerCursor", "unknown") : ""));
+            boolean pending = reply.getBoolean("journalPending", false);
+            if (pending && (!app.getPackageName().equals(reply.getString("journalOwner"))
+                    || !sent.getString("lifecycleSessionId").equals(reply.getString("journalSessionId"))))
+                throw new IllegalStateException("journal pending owner/session mismatch");
+            if (unacknowledgedBatchCount > 0 && !reply.getBoolean("journalAccepted", false) && !pending)
                 throw new IllegalStateException("collector returned no durable ACK for a nonempty batch; cause unavailable");
+            resetDelay();
             fault = "";
+            String recovered = transferFailures.recovered();
+            if (recovered != null) Log.i("BydHudMapCapture", "transfer " + recovered);
         } catch (Exception error) {
             if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+            String cause = error.toString();
+            retryDelay = cause.equals(lastFailure) ? Math.min(4_000L, retryDelay * 2L) : 500L;
+            lastFailure = cause;
+            retryAt = SystemClock.elapsedRealtime() + retryDelay;
             failure("transfer", error);
         }
     };
@@ -190,7 +294,8 @@ public final class LifecycleJournalTransport {
 
     private static void failure(String stage, Throwable error) {
         String message = stage + ": " + Log.getStackTraceString(error);
-        if (!message.equals(fault)) Log.e("BydHudMapCapture", stage, error);
+        String diagnostic = ("transfer".equals(stage) ? transferFailures : storageFailures).record(message);
+        if (diagnostic != null) Log.e("BydHudMapCapture", diagnostic);
         fault = message;
     }
 }

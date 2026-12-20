@@ -19,6 +19,19 @@ final class FailureDiagnostics {
 
     private FailureDiagnostics() { }
 
+    static String selinuxContextForLog(String context) {
+        if (context == null) return "unknown";
+        // Only the final NUL in /proc/self/attr/current is a kernel terminator.
+        return context.endsWith("\0") ? context.substring(0, context.length() - 1) + "\\0" : context;
+    }
+
+    static String summary(Throwable failure, String stage) {
+        String value = (stage == null ? "" : stage + ": ")
+                + (failure == null ? "cause unknown" : failure.toString());
+        value = redact(value).replace('\n', ' ').replace('\r', ' ');
+        return value.length() > 256 ? value.substring(0, 253) + "..." : value;
+    }
+
     static String format(Throwable failure, String operation, String stage) {
         StringWriter text = new StringWriter();
         PrintWriter writer = new PrintWriter(text);
@@ -40,7 +53,7 @@ final class FailureDiagnostics {
         return detail.substring(0, maxChars - marker.length()) + marker;
     }
 
-    private static String redact(String value) {
+    static String redact(String value) {
         String redacted = LAUNCH_SECRET.matcher(value).replaceAll("$1[REDACTED]");
         redacted = AUTH_SECRET.matcher(redacted).replaceAll("$1[REDACTED]");
         redacted = CREDENTIAL.matcher(redacted).replaceAll("$1[REDACTED]");

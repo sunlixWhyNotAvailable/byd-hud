@@ -50,10 +50,13 @@ public final class HudRuntimeService extends Service {
     };
 
     private final Handler heartbeatHandler = new Handler(Looper.getMainLooper());
+    private final HudRuntimeState.PeriodicMaintenance periodicMaintenance =
+            new HudRuntimeState.PeriodicMaintenance();
     private final Runnable heartbeatRunnable = new Runnable() {
         @Override
         //keeps this HUD step isolated so cluster payload behavior stays predictable.
         public void run() {
+            if (runtimeDestroyed || periodicMaintenance.isPaused()) return;
             boolean activeWork = HudRuntimeSupervisor.hasActiveRuntimeWork(HudRuntimeService.this);
             HudRuntimeState.markHeartbeat(HudRuntimeService.this,
                     activeWork ? "periodic" : "idle-periodic");
@@ -93,6 +96,11 @@ public final class HudRuntimeService extends Service {
                 vehiclePositionSleeping = true;
             } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
                 vehiclePositionSleeping = false;
+            }
+            if (Intent.ACTION_SCREEN_OFF.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)) {
+                boolean wasPaused = periodicMaintenance.isPaused();
+                periodicMaintenance.onScreen(vehiclePositionSleeping);
+                reconcilePeriodicMaintenance(wasPaused);
             }
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 reconcileVehiclePosition();
@@ -146,6 +154,36 @@ public final class HudRuntimeService extends Service {
     static boolean isVehiclePositionRuntimeSuspended() {
         HudRuntimeService service = activeService;
         return service == null || service.runtimeDestroyed || service.vehiclePositionSleeping;
+    }
+
+    static boolean isPeriodicMaintenancePaused() {
+        HudRuntimeService service = activeService;
+        return service != null && !service.runtimeDestroyed && service.periodicMaintenance.isPaused();
+    }
+
+    static boolean navigationStatusChecksAllowed() {
+        HudRuntimeService service = activeService;
+        return service != null && !service.runtimeDestroyed && !service.periodicMaintenance.isPaused();
+    }
+
+    // Called on the main thread by the existing power monitor, before its consumers can detach.
+    static void onVehiclePowerChanged(int raw) {
+        HudRuntimeService service = activeService;
+        if (service == null || service.runtimeDestroyed) return;
+        boolean wasPaused = service.periodicMaintenance.isPaused();
+        service.periodicMaintenance.onPower(raw);
+        service.reconcilePeriodicMaintenance(wasPaused);
+    }
+
+    private void reconcilePeriodicMaintenance(boolean wasPaused) {
+        if (wasPaused == periodicMaintenance.isPaused()) return;
+        NavHudLiveSender.onStatusChecksAllowed(!periodicMaintenance.isPaused());
+        heartbeatHandler.removeCallbacks(heartbeatRunnable);
+        if (!periodicMaintenance.isPaused()) {
+            HudRuntimeState.markHeartbeat(this, "maintenance-resumed");
+            requestRuntimeUiRefresh(true, "runtime-maintenance-resumed");
+            scheduleHeartbeat();
+        }
     }
 
     static boolean isVehiclePositionPermissionGranted() {
@@ -213,12 +251,6 @@ public final class HudRuntimeService extends Service {
     //starts or schedules work here so lifecycle recovery follows one controlled path.
     static void startPersistent(Context context, String reason) {
         Context appContext = context.getApplicationContext();
-        BootCleanupGate.runWhenReady(appContext,
-                () -> startPersistentAfterBootGate(appContext, reason));
-    }
-
-    private static void startPersistentAfterBootGate(Context context, String reason) {
-        Context appContext = context.getApplicationContext();
         String safeReason = reason == null ? "" : reason.trim();
         boolean shutdownActive = HudPrefs.isUserShutdownActive(appContext);
         if (shutdownActive) {
@@ -281,9 +313,8 @@ public final class HudRuntimeService extends Service {
         } catch (RuntimeException error) {
             startGateHandler().removeCallbacks(START_REQUEST_TIMEOUT);
             START_IN_FLIGHT.set(false);
-            AppEventLogger.event(appContext,
-                    "runtime startPersistent failed reason=" + safeReason
-                            + " error=" + error.getClass().getSimpleName());
+            AppEventLogger.event(appContext, FailureDiagnostics.format(
+                    error, "runtime-start:" + safeReason, "start-foreground-service"));
             throw error;
         }
     }
@@ -347,6 +378,7 @@ public final class HudRuntimeService extends Service {
     //initializes android lifecycle state here so services, UI, and logging start from a known baseline.
     public void onCreate() {
         super.onCreate();
+        DeveloperMailbox.runtime(true);
         vehiclePositionPermissionGranted = false;
         locationAccessNotificationVisible = true;
         showLocationAccessNotification(false);
@@ -355,11 +387,14 @@ public final class HudRuntimeService extends Service {
         runtimeDestroyed = false;
         PowerManager powerManager = getSystemService(PowerManager.class);
         vehiclePositionSleeping = powerManager != null && !powerManager.isInteractive();
+        periodicMaintenance.onScreen(vehiclePositionSleeping);
+        periodicMaintenance.onPower(VehiclePowerMonitor.currentPower());
         vehiclePositionController = new VehiclePositionController(this,
                 HudRuntimeService::notifyVehiclePositionListener,
                 HudRuntimeService::onVehiclePositionProviderStateChanged);
         vehiclePositionController.setRouteSource(requestedVehiclePositionRouteSource);
         activeService = this;
+        NavHudLiveSender.onStatusChecksAllowed(!periodicMaintenance.isPaused());
         startWatchingLocationAppOps();
         IntentFilter providerFilter = new IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION);
         providerFilter.addAction(Intent.ACTION_SCREEN_OFF);
@@ -427,12 +462,11 @@ public final class HudRuntimeService extends Service {
             return START_NOT_STICKY;
         }
         final String startReason = reason;
-        BootCleanupGate.runWhenReady(this, () -> heartbeatHandler.post(
-                () -> completeStartAfterBootGate(startReason)));
+        heartbeatHandler.post(() -> completeRuntimeStart(startReason));
         return START_STICKY;
     }
 
-    private void completeStartAfterBootGate(String reason) {
+    private void completeRuntimeStart(String reason) {
         if (runtimeDestroyed
                 || !UserRuntimeSession.allowsRuntime(this)) return;
         NavigatorRouteReceiver.start(this);
@@ -509,11 +543,15 @@ public final class HudRuntimeService extends Service {
     @Override
     //cleans up lifecycle state here so Android teardown does not leave stale runtime markers behind.
     public void onDestroy() {
+        DeveloperMailbox.runtime(false);
         runtimeDestroyed = true;
         vehiclePositionPermissionGranted = false;
         showLocationAccessNotification(false);
         requestedVehiclePositionRouteSource = null;
-        if (activeService == this) activeService = null;
+        if (activeService == this) {
+            activeService = null;
+            NavHudLiveSender.onStatusChecksAllowed(false);
+        }
         if (vehiclePositionController != null) vehiclePositionController.clear();
         locationFgsStartedWhileUiVisible = false;
         locationForegroundActive = false;
@@ -739,7 +777,9 @@ public final class HudRuntimeService extends Service {
     //starts or schedules work here so lifecycle recovery follows one controlled path.
     private void scheduleHeartbeat() {
         heartbeatHandler.removeCallbacks(heartbeatRunnable);
-        heartbeatHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
+        if (!periodicMaintenance.isPaused()) {
+            heartbeatHandler.postDelayed(heartbeatRunnable, HEARTBEAT_INTERVAL_MS);
+        }
     }
 
     private void requestInitialUiRefresh(String reason) {
@@ -748,7 +788,7 @@ public final class HudRuntimeService extends Service {
 
     private void requestRuntimeUiRefresh(boolean force, String reason) {
         //The periodic path is local-only; authoritative app scans are UI/event driven.
-        MainActivity.requestRuntimeStatusRefresh(this, false, reason);
+        MainActivity.requestRuntimeStatusRefresh(this, force, reason);
     }
 
     //keeps this HUD step isolated so cluster payload behavior stays predictable.

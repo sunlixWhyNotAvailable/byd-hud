@@ -47,6 +47,21 @@ public final class ShellRecoveryCommandTest {
         }
     }
 
+    @Test public void actualCommandFailureKeepsItsExitCodeAndCommandForDiagnostics() throws Exception {
+        LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+        LinkedBlockingQueue<String> failures = new LinkedBlockingQueue<>();
+        ProcessBuilder invalidJava = new ProcessBuilder(new File(System.getProperty("java.home"),
+                "bin/" + (isWindows() ? "java.exe" : "java")).getPath(), "--bydhud-invalid-option")
+                .redirectErrorStream(true).redirectOutput(files.newFile());
+        try (ShellRecoveryCommand owner = new ShellRecoveryCommand(10_000L, events::add, failures::add)) {
+            assertTrue(owner.start(invalidJava));
+            assertTrue(awaitExit(events).contains("exited exitCode=1 reason=completed"));
+            String failure = failures.poll(5, TimeUnit.SECONDS);
+            assertTrue(failure != null && failure.contains("exitCode=1")
+                    && failure.contains("--bydhud-invalid-option"));
+        }
+    }
+
     private static String awaitExit(LinkedBlockingQueue<String> events) throws Exception {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
         while (System.nanoTime() < deadline) {

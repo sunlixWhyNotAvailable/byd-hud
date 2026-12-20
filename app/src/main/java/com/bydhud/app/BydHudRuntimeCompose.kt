@@ -284,7 +284,7 @@ private enum class StorageShareDestination {
 private const val SENTRY_NAV_UPLOAD_COOLDOWN_MS = 30_000L
 
 //defines Palette UI/state support so Compose code can keep rendering intent explicit.
-private data class Palette(
+internal data class Palette(
     val dark: Boolean,
     val background: Color,
     val surface: Color,
@@ -646,7 +646,7 @@ private data class SwitchPendingState(
 )
 
 //shares the nested switch trigger with row-style switch controls without duplicating switch logic.
-private data class SwitchExternalControl(
+internal data class SwitchExternalControl(
     val trigger: () -> Unit,
     val pending: Boolean
 )
@@ -779,12 +779,24 @@ private fun ModalInputBlocker() {
     )
 }
 
+private enum class OptionsSectionKey(val id: String) {
+    RuntimePermissions("runtime-permissions"),
+    BasicNavigation("basic-navigation"),
+    Alerts("alerts"),
+    RouteEta("route-eta"),
+    ManeuverTrafficLight("maneuver-traffic-light"),
+    SpeedLimit("speed-limit"),
+    MapDisplay("map-display"),
+    WazeFeatures("waze-features"),
+    ExtraNavigation("extra-navigation"),
+    DashboardWindowProfile("dashboard-window-profile"),
+    DashboardWidget("dashboard-widget"),
+    DashboardMove("dashboard-move")
+}
+
 private val runtimeViewportKeys = listOf(
-    "apps", "storage", "storage-days", "patch", "hud-check", "options-categories",
-    "options:runtime-permissions", "options:basic-navigation", "options:route-eta",
-    "options:speed-limit", "options:map-display", "options:waze-features", "options:extra-navigation",
-    "options:dashboard-window-profile", "options:dashboard-widget", "options:dashboard-move"
-)
+    "apps", "storage", "storage-days", "patch", "hud-check", "options-categories"
+) + OptionsSectionKey.entries.map { "options:${it.id}" }
 
 // Compose-owned state is recreated from data; it is never kept in the process holder.
 private class SessionViewportState(val initial: RuntimeUiSession.Viewport) {
@@ -888,7 +900,7 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     var storageSortOldestFirst by rememberSaveable { mutableStateOf(false) }
     var selectedStorageDays by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var storageSelectionRevision by rememberSaveable { mutableIntStateOf(0) }
-    var handledStorageShareLaunchId by rememberSaveable { mutableStateOf(0L) }
+    var handledStorageShareLaunchId by remember { mutableStateOf(0L) }
     var handledSentryOperationIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var handledStorageSaveOperationIds by rememberSaveable { mutableStateOf(emptyList<String>()) }
     var pendingStorageDeleteDays by rememberSaveable { mutableStateOf(emptyList<String>()) }
@@ -1387,9 +1399,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         val resultId = pendingHintRouteResultId ?: return@LaunchedEffect
         if (!appInForeground) return@LaunchedEffect
         selectedTab = RuntimeTab.Options
-        selectedOptionsSectionKey = "runtime-permissions"
+        selectedOptionsSectionKey = OptionsSectionKey.RuntimePermissions.id
         optionsCategoryScrollState.scrollToItem(0)
-        optionsSectionScrollStates.getValue("runtime-permissions").scrollToItem(0)
+        optionsSectionScrollStates.getValue(OptionsSectionKey.RuntimePermissions.id).scrollToItem(0)
         UpdateHintManager.consumeRouteRequest(resultId)
     }
 
@@ -1484,9 +1496,7 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                             false,
                             "activity-resume-patch"
                         )
-                        RuntimeTab.Apps -> activity.composeRequestPatchUiStateRefresh(
-                            "activity-resume-apps"
-                        )
+                        RuntimeTab.Apps,
                         RuntimeTab.Options,
                         RuntimeTab.HudCheck -> Unit
                     }
@@ -1522,16 +1532,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                             || it.state == NavigatorAssetManager.UNINSTALL_REQUESTED
             }
             val patchWasBusy = snapshot.patchOperations.any { it.busy }
-            val assetCacheMissing = snapshot.navigatorAssets.isEmpty()
             val now = SystemClock.elapsedRealtime()
             if (now - lastBackgroundRequestAt >= FOREGROUND_UI_REFRESH_REQUEST_MS) {
                 activity.composeRequestRuntimeUiStateRefresh(false, "foreground-periodic")
-                if (assetCacheMissing) {
-                    activity.composeRequestPatchUiStateRefresh(
-                        false,
-                        "foreground-asset-bootstrap"
-                    )
-                }
                 lastBackgroundRequestAt = now
             }
             if (assetStateChanging || patchWasBusy) {
@@ -1819,10 +1822,11 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         if (showSupportDialog) {
             SupportDialog(language, palette) { showSupportDialog = false }
         }
-        if (showSetupDialog) {
+        if (showSetupDialog && !showSupportDialog) {
             SetupReminderOverlay(
                 copy = copy,
                 palette = palette,
+                onSupport = { showSupportDialog = true },
                 onPrimary = {
                     showSetupDialog = false
                     runAction { activity.composeOpenBackgroundSettingsFromReminder() }
@@ -2213,6 +2217,7 @@ private fun Header(
             )
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            MailControlButton(copy.language, palette)
             HudStatusPill(hudStatus, copy, palette)
             // ADB reflects persisted authorization evidence; Permissions reflects current grants.
             Pill(
@@ -2262,12 +2267,30 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
     val cardLabel = language.choose("Номер картки Банки", "Jar card number", "Номер карты Банки")
     val emailLabel = language.choose("Email для переказу через PayPal", "Email for PayPal transfers", "Email для перевода через PayPal")
     val shareLabel = language.choose("Поділитися", "Share", "Поделиться")
+    val supportTitle = language.choose("Підтримати BYD HUD", "Support BYD HUD", "Поддержать BYD HUD")
+    fun actionFailure(stage: String, error: RuntimeException, unavailable: Boolean = false) {
+        AppEventLogger.event(context, FailureDiagnostics.format(error, "support", stage))
+        val message = if (unavailable) language.choose("Немає застосунку для цієї дії",
+            "No app can handle this action", "Нет приложения для этого действия")
+        else language.choose("Не вдалося виконати дію", "Could not complete this action", "Не удалось выполнить действие")
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+    }
+    fun copyText(label: String, value: String, confirmation: String) {
+        try {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, value))
+            Toast.makeText(context, confirmation, Toast.LENGTH_SHORT).show()
+        } catch (error: RuntimeException) {
+            actionFailure("clipboard", error)
+        }
+    }
     fun openIntent(intent: Intent) {
         try {
             context.startActivity(intent)
-        } catch (_: ActivityNotFoundException) {
-            Toast.makeText(context, language.choose("Немає застосунку для цієї дії",
-                "No app can handle this action", "Нет приложения для этого действия"), Toast.LENGTH_SHORT).show()
+        } catch (error: ActivityNotFoundException) {
+            actionFailure("open", error, unavailable = true)
+        } catch (error: RuntimeException) {
+            actionFailure("open", error)
         }
     }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -2313,10 +2336,8 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
                         .border(1.dp, palette.border, RoundedCornerShape(7.dp))
                         .clickable(role = Role.Button, onClickLabel = language.choose("Копіювати посилання на репозиторій",
                             "Copy repository link", "Копировать ссылку на репозиторий")) {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("BYD HUD", PROJECT_REPOSITORY_URL))
-                            Toast.makeText(context, language.choose("Посилання скопійовано", "Link copied", "Ссылка скопирована"),
-                                Toast.LENGTH_SHORT).show()
+                            copyText("BYD HUD", PROJECT_REPOSITORY_URL,
+                                language.choose("Посилання скопійовано", "Link copied", "Ссылка скопирована"))
                         }.padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2337,10 +2358,8 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(palette.field)
                         .border(1.dp, palette.border, RoundedCornerShape(7.dp))
                         .clickable(role = Role.Button, onClickLabel = language.choose("Копіювати email", "Copy email", "Копировать email")) {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText(emailLabel, SUPPORT_PAYPAL_EMAIL))
-                            Toast.makeText(context, language.choose("Email скопійовано", "Email copied", "Email скопирован"),
-                                Toast.LENGTH_SHORT).show()
+                            copyText(emailLabel, SUPPORT_PAYPAL_EMAIL,
+                                language.choose("Email скопійовано", "Email copied", "Email скопирован"))
                         }.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(emailLabel, color = palette.muted, fontSize = 14.sp)
                         Text(SUPPORT_PAYPAL_EMAIL, color = palette.text, fontFamily = FontFamily.Monospace,
@@ -2358,7 +2377,7 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
                     modifier = Modifier.weight(0.42f).fillMaxHeight())
                 Column(Modifier.weight(0.58f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                    Text("Support BYD app", color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    Text(supportTitle, color = palette.text, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                     Text(language.choose("Відскануйте QR-код телефоном або відкрийте посилання на Банку.",
                         "Scan the QR code with your phone or open the Jar link.",
                         "Отсканируйте QR-код телефоном или откройте ссылку на Банку."),
@@ -2374,20 +2393,16 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
                             modifier = Modifier.clip(RoundedCornerShape(4.dp))
                                 .clickable(role = Role.Button, onClickLabel = language.choose("Копіювати посилання",
                                     "Copy link", "Копировать ссылку")) {
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    clipboard.setPrimaryClip(ClipData.newPlainText("Support BYD app", SUPPORT_JAR_URL))
-                                    Toast.makeText(context, language.choose("Посилання скопійовано",
-                                        "Link copied", "Ссылка скопирована"), Toast.LENGTH_SHORT).show()
+                                    copyText(supportTitle, SUPPORT_JAR_URL, language.choose("Посилання скопійовано",
+                                        "Link copied", "Ссылка скопирована"))
                                 }.padding(horizontal = 6.dp, vertical = 10.dp))
                     }
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(7.dp)).background(palette.field)
                         .border(1.dp, palette.border, RoundedCornerShape(7.dp))
                         .clickable(role = Role.Button, onClickLabel = language.choose("Копіювати номер картки",
                             "Copy card number", "Копировать номер карты")) {
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText(cardLabel, SUPPORT_JAR_CARD))
-                            Toast.makeText(context, language.choose("Номер картки скопійовано",
-                                "Card number copied", "Номер карты скопирован"), Toast.LENGTH_SHORT).show()
+                            copyText(cardLabel, SUPPORT_JAR_CARD, language.choose("Номер картки скопійовано",
+                                "Card number copied", "Номер карты скопирован"))
                         }.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Text(cardLabel, color = palette.muted, fontSize = 13.sp)
                         Text(SUPPORT_JAR_CARD, color = palette.text, fontFamily = FontFamily.Monospace,
@@ -2404,7 +2419,7 @@ private fun SupportDialog(language: Language, palette: Palette, onClose: () -> U
                             else "$SUPPORT_JAR_URL\n\n$cardLabel: $SUPPORT_JAR_CARD"
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "Support BYD app")
+                            putExtra(Intent.EXTRA_SUBJECT, supportTitle)
                             putExtra(Intent.EXTRA_TEXT, "BYD HUD\n\n$description\n\n$PROJECT_REPOSITORY_URL\n\n$paymentDetails")
                         }
                         openIntent(Intent.createChooser(intent, shareLabel))
@@ -2646,8 +2661,10 @@ private fun OptionsTab(
         )
     }
 
+    val maneuverLight = rememberManeuverTrafficLightUi()
+    val cruiseLight = rememberManeuverTrafficLightUi(cruise = true)
     val sections = buildOptionsSections {
-        optionsSection("runtime-permissions", copy.permissionsRuntime, R.drawable.ic_options_build) {
+        optionsSection(OptionsSectionKey.RuntimePermissions, copy.permissionsRuntime, R.drawable.ic_options_build) {
             row("adb-permissions") {
                 SettingRow(copy.adbPermissions, copy.adbHint, palette) {
                     HudButton(copy.grantAdb, palette, primary = true, width = 190.dp) {
@@ -2746,7 +2763,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("basic-navigation", copy.basicNavigationOutput, R.drawable.ic_options_navigation) {
+        optionsSection(OptionsSectionKey.BasicNavigation, copy.basicNavigationOutput, R.drawable.ic_options_navigation) {
             row("png-output") {
                 SwitchRow(copy.pngOutput, copy.pngHint, snapshot.pngOutputEnabled, palette,
                     onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.BasicPng, copy.pngOutput, snapshot.pngOutputEnabled) }) {
@@ -2847,7 +2864,46 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("route-eta", language.choose("ЕТА маршруту", "Route ETA", "ETA маршрута"), R.drawable.ic_options_schedule) {
+        optionsSection(OptionsSectionKey.Alerts, language.choose("Попередження", "Alerts", "Предупреждения"), R.drawable.ic_options_alerts) {
+            row("waze-alerts") {
+                SwitchRow(copy.showWazeAlerts, copy.showWazeAlertsHint, snapshot.wazeAlertsEnabled, palette,
+                    onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.WazeAlerts, copy.showWazeAlerts, snapshot.wazeAlertsEnabled) }) {
+                    runAction { activity.composeSetWazeAlertsEnabled(it) }
+                }
+            }
+            row("waze-alert-field") {
+                val title = language.choose("Поле виводу попереджень", "Alert output field", "Поле вывода предупреждений")
+                SettingRow(
+                    title,
+                    language.choose("У полі маневру або окремо ліворуч від смуг.",
+                        "In the maneuver field or separately to the left of the lanes.",
+                        "В поле манёвра или отдельно слева от полос."),
+                    palette,
+                    enabled = snapshot.wazeAlertsEnabled,
+                    onHelp = { hudHelpRequest = dropdownHelp(HudHelpTopicId.WazeAlertField, title, snapshot.wazeAlertField, wazeAlertFields) }
+                ) {
+                    HudDropdown(
+                        selectedIndex = snapshot.wazeAlertField,
+                        options = wazeAlertFields,
+                        palette = palette,
+                        width = 190.dp,
+                        enabled = snapshot.wazeAlertsEnabled,
+                        onSelected = { field -> runAction { activity.composeSetWazeAlertField(field) } }
+                    )
+                }
+            }
+            row("waze-warning-distance-color") {
+                WidgetColorLine(
+                    localizedColorTitle(HudTextColorSlot.Warning, language),
+                    hudPresentation.warningColor,
+                    palette,
+                    snapshot.wazeAlertsEnabled
+                            && snapshot.wazeAlertField == HudPrefs.WAZE_ALERT_FIELD_EXPERIMENTAL,
+                    onHelp = { hudHelpRequest = colorHelp(HudTextColorSlot.Warning) }
+                ) { hudColorTarget = HudTextColorSlot.Warning }
+            }
+        }
+        optionsSection(OptionsSectionKey.RouteEta, language.choose("ЕТА маршруту", "Route ETA", "ETA маршрута"), R.drawable.ic_options_schedule) {
             row("eta-output-mode") {
                 SettingRow(etaOutputModeTitle, etaOutputModeHint, palette,
                     onHelp = { hudHelpRequest = dropdownHelp(
@@ -3007,7 +3063,22 @@ private fun OptionsTab(
                 ) { hudColorTarget = HudTextColorSlot.Remaining }
             }
         }
-        optionsSection("speed-limit", language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
+        optionsSection(OptionsSectionKey.ManeuverTrafficLight,
+            language.choose("Поле світлофору", "Traffic-light field", "Поле светофора"),
+            R.drawable.ic_options_traffic_light) {
+            maneuverLight.rowKeys().forEach { rowKey ->
+                row("maneuver-traffic-light-$rowKey") {
+                    maneuverLight.RowContent(rowKey, language, palette)
+                }
+            }
+            cruiseLight.rowKeys().forEach { rowKey ->
+                row("cruise-traffic-light-$rowKey") {
+                    cruiseLight.RowContent(rowKey, language, palette)
+                }
+            }
+            row("maneuver-traffic-light-note") { TrafficLightValueNote(language, palette) }
+        }
+        optionsSection(OptionsSectionKey.SpeedLimit, language.choose("Обмеження швидкості", "Speed limit", "Ограничение скорости"), R.drawable.ic_options_speed) {
             row("speed-limit-mode") {
                 val title = language.choose("Режим виводу обмеження швидкості", "Speed limit output mode", "Режим вывода ограничения скорости")
                 SettingRow(title, speedLimitModeHint, palette,
@@ -3161,7 +3232,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("map-display", language.choose("Показ мапи", "Map display", "Показ карты"), R.drawable.ic_options_map) {
+        optionsSection(OptionsSectionKey.MapDisplay, language.choose("Показ мапи", "Map display", "Показ карты"), R.drawable.ic_options_map) {
             val mapSettings = snapshot.mapSettings
             val mapTopic = HudHelpCatalog.topic(HudHelpTopicId.MapOutputMode)
             val mapModes = mapTopic.frames.map { it.label(language) }
@@ -3430,51 +3501,14 @@ private fun OptionsTab(
                 )
             }
         }
-        optionsSection("waze-features", copy.wazeFeatures, R.drawable.waze_app_icon) {
-            row("waze-alerts") {
-                SwitchRow(copy.showWazeAlerts, copy.showWazeAlertsHint, snapshot.wazeAlertsEnabled, palette,
-                    onHelp = { hudHelpRequest = switchHelp(HudHelpTopicId.WazeAlerts, copy.showWazeAlerts, snapshot.wazeAlertsEnabled) }) {
-                    runAction { activity.composeSetWazeAlertsEnabled(it) }
-                }
-            }
-            row("waze-alert-field") {
-                val title = language.choose("Поле виводу попередження Waze", "Waze alert output field", "Поле вывода предупреждения Waze")
-                SettingRow(
-                    title,
-                    language.choose("У полі маневру або окремо ліворуч від смуг.",
-                        "In the maneuver field or separately to the left of the lanes.",
-                        "В поле манёвра или отдельно слева от полос."),
-                    palette,
-                    enabled = snapshot.wazeAlertsEnabled,
-                    onHelp = { hudHelpRequest = dropdownHelp(HudHelpTopicId.WazeAlertField, title, snapshot.wazeAlertField, wazeAlertFields) }
-                ) {
-                    HudDropdown(
-                        selectedIndex = snapshot.wazeAlertField,
-                        options = wazeAlertFields,
-                        palette = palette,
-                        width = 190.dp,
-                        enabled = snapshot.wazeAlertsEnabled,
-                        onSelected = { field -> runAction { activity.composeSetWazeAlertField(field) } }
-                    )
-                }
-            }
-            row("waze-warning-distance-color") {
-                WidgetColorLine(
-                    localizedColorTitle(HudTextColorSlot.Warning, language),
-                    hudPresentation.warningColor,
-                    palette,
-                    snapshot.wazeAlertsEnabled
-                            && snapshot.wazeAlertField == HudPrefs.WAZE_ALERT_FIELD_EXPERIMENTAL,
-                    onHelp = { hudHelpRequest = colorHelp(HudTextColorSlot.Warning) }
-                ) { hudColorTarget = HudTextColorSlot.Warning }
-            }
+        optionsSection(OptionsSectionKey.WazeFeatures, copy.wazeFeatures, R.drawable.waze_app_icon) {
             row("waze-custom-surface") {
                 SwitchRow(copy.customSurface, copy.customSurfaceHint, snapshot.wazeCustomSurfaceEnabled, palette) {
                     runAction { activity.composeSetWazeCustomSurfaceEnabled(it) }
                 }
             }
         }
-        optionsSection("extra-navigation", copy.extraNavigationOptions, R.drawable.ic_options_settings) {
+        optionsSection(OptionsSectionKey.ExtraNavigation, copy.extraNavigationOptions, R.drawable.ic_options_settings) {
             row("tbt-without-hud") {
                 SwitchRow(copy.tbtWithoutHudOutput, copy.tbtWithoutHudOutputHint, snapshot.tbtWithoutHudOutputEnabled, palette) {
                     runAction { activity.composeSetTbtWithoutHudOutputEnabled(it) }
@@ -3491,7 +3525,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("dashboard-window-profile", copy.dashboardWindowSize, R.drawable.ic_options_directions_car) {
+        optionsSection(OptionsSectionKey.DashboardWindowProfile, copy.dashboardWindowSize, R.drawable.ic_options_directions_car) {
             row("dashboard-screen-mode") {
                 SettingRow(copy.dashboardScreenMode, copy.dashboardScreenModeHint, palette) {
                     HudDropdown(
@@ -3617,7 +3651,7 @@ private fun OptionsTab(
             }
         }
         optionsSection(
-            "dashboard-widget",
+            OptionsSectionKey.DashboardWidget,
             language.choose("Віджет приборки", "Dashboard widget", "Виджет приборки"),
             R.drawable.ic_options_widgets,
             preview = { DashboardWidgetSample(dashboardWidget, copy.language, palette) }
@@ -3773,7 +3807,7 @@ private fun OptionsTab(
                 }
             }
         }
-        optionsSection("dashboard-move", language.choose("Налаштування перенесення на приборку", "Dashboard transfer settings", "Настройки переноса на приборку"), R.drawable.ic_options_open_in_new) {
+        optionsSection(OptionsSectionKey.DashboardMove, language.choose("Налаштування перенесення на приборку", "Dashboard transfer settings", "Настройки переноса на приборку"), R.drawable.ic_options_open_in_new) {
             row("move-create-profile") {
                 Row(
                     Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
@@ -4653,9 +4687,21 @@ private fun WidgetCloseIcon(size: Dp, tint: Color) {
 private fun SetupReminderOverlay(
     copy: Copy,
     palette: Palette,
+    onSupport: () -> Unit,
     onPrimary: () -> Unit,
     onDismiss: () -> Unit
 ) {
+    // Copy's generated copy$default already reaches the JVM parameter limit.
+    val supportTitle = copy.language.choose(
+        "BYD HUD — безкоштовний проєкт із відкритим вихідним кодом.",
+        "BYD HUD is a free, open-source project.",
+        "BYD HUD — бесплатный проект с открытым исходным кодом.")
+    val supportBody = copy.language.choose(
+        "Ви можете добровільно підтримати його розробку та вдосконалення переказом на картку, через monobank або PayPal.",
+        "You can voluntarily support its development and improvement by card transfer, monobank or PayPal.",
+        "Вы можете добровольно поддержать его разработку и улучшение переводом на карту, через monobank или PayPal.")
+    val supportAction = copy.language.choose(
+        "💙 Підтримати проєкт", "💙 Support the project", "💙 Поддержать проект")
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -4666,6 +4712,7 @@ private fun SetupReminderOverlay(
         Column(
             modifier = Modifier
                 .width(560.dp)
+                .heightIn(max = 530.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(palette.surface)
                 .border(1.dp, palette.borderStrong, RoundedCornerShape(8.dp))
@@ -4680,16 +4727,26 @@ private fun SetupReminderOverlay(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            SetupInstructionBlock(
-                palette = palette,
-                text = copy.setupDialogInstruction
-            )
-            Text(
-                text = copy.setupDialogText,
-                color = palette.muted,
-                fontSize = 14.sp,
-                lineHeight = 19.sp
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth().weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                SetupInstructionBlock(
+                    palette = palette,
+                    text = copy.setupDialogInstruction
+                )
+                Text(copy.setupDialogText, color = palette.muted, fontSize = 14.sp, lineHeight = 19.sp)
+                Box(Modifier.fillMaxWidth().height(1.dp).background(palette.border))
+                Text(supportTitle, color = palette.text,
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold, lineHeight = 19.sp)
+                Text(supportBody, color = palette.muted, fontSize = 14.sp, lineHeight = 19.sp)
+                Text(supportAction, color = if (palette.dark) Color(0xFF2F86F6) else Color(0xFF1565C0),
+                    fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.clip(RoundedCornerShape(4.dp))
+                        .clickable(role = Role.Button, onClick = onSupport)
+                        .padding(vertical = 12.dp))
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
@@ -5319,6 +5376,12 @@ private fun OperationProgressStack(
                 StorageLogSharePhase.UPLOADING -> shareCopy.uploading
                 StorageLogSharePhase.SENT -> shareCopy.success
                 StorageLogSharePhase.FAILED -> shareCopy.failure
+                    StorageLogSharePhase.OUTCOME_UNKNOWN -> language.choose(
+                        "Результат невідомий", "Outcome unknown", "Результат неизвестен")
+                    StorageLogSharePhase.ARCHIVE_READY -> language.choose(
+                        "Архів готовий", "Archive ready", "Архив готов")
+                StorageLogSharePhase.DELIVERY_UNCONFIRMED -> language.choose(
+                    "Доставку не підтверджено", "Delivery not confirmed", "Доставка не подтверждена")
                 StorageLogSharePhase.CANCELLING -> language.choose("Зупинення", "Stopping", "Остановка")
                 StorageLogSharePhase.CANCELLED -> language.choose("Скасовано", "Cancelled", "Отменено")
                 StorageLogSharePhase.WAITING_FOR_DESTINATION -> language.choose(
@@ -5389,6 +5452,12 @@ private fun OperationProgressStack(
                 stopActionText = if (state.destination == ArchiveExportDestination.SAVE_AS) {
                     language.choose("Скасувати", "Cancel", "Отмена")
                 } else "",
+                    primaryActionText = if (state.phase == StorageLogSharePhase.ARCHIVE_READY) {
+                        if (state.destination == ArchiveExportDestination.SAVE_AS)
+                            language.choose("Зберегти як…", "Save as…", "Сохранить как…")
+                        else language.choose("Поділитися", "Share", "Поделиться")
+                    } else "",
+                    onPrimary = { StorageLogShareWorkflow.useRecoveredArchive(state.operationId) },
                 onStop = { onCancelShare(state.operationId) },
                 onClose = { onCloseShare(state.operationId) }
             ))
@@ -5402,6 +5471,8 @@ private fun OperationProgressStack(
                 ConfigurationExportPhase.ARCHIVING -> language.choose("Архівування", "Archiving", "Архивирование")
                 ConfigurationExportPhase.READY, ConfigurationExportPhase.WAITING_FOR_SHARE ->
                     language.choose("Готово", "Ready", "Готово")
+                ConfigurationExportPhase.OUTCOME_UNKNOWN -> language.choose(
+                    "Результат невідомий", "Outcome unknown", "Результат неизвестен")
                 ConfigurationExportPhase.EXPIRED -> language.choose("Строк минув · архів недоступний", "Expired · archive unavailable", "Срок истёк · архив недоступен")
                 ConfigurationExportPhase.FAILED -> language.choose("Помилка експорту", "Export failed", "Ошибка экспорта")
                 ConfigurationExportPhase.CANCELLING -> language.choose("Скасування", "Cancelling", "Отмена")
@@ -5416,7 +5487,9 @@ private fun OperationProgressStack(
                     else -> language.choose("Не вдалося зберегти", "Save failed", "Не удалось сохранить")
                 }
             }
-            val summary = if (busy) state.detail.ifBlank { state.currentFile } else if (state.expiresAtEpochMs > 0) {
+            val summary = if (state.phase == ConfigurationExportPhase.OUTCOME_UNKNOWN)
+                language.choose("Перевіримо після відновлення зв’язку", "Checking again on reconnect", "Проверим после восстановления связи")
+            else if (busy) state.detail.ifBlank { state.currentFile } else if (state.expiresAtEpochMs > 0) {
                 val deadline = configurationExportDateTime(state.expiresAtEpochMs)
                 language.choose("Видалення: $deadline", "Deletion: $deadline", "Удаление: $deadline")
             } else language.choose("Щоб поділитися, сформуйте новий архів.", "Create a new archive to share it.", "Для отправки сформируйте новый архив.")
@@ -5644,8 +5717,8 @@ private fun storageLogShareBusy(phase: StorageLogSharePhase): Boolean = when (ph
     StorageLogSharePhase.CANCELLING, StorageLogSharePhase.WAITING_FOR_DESTINATION,
     StorageLogSharePhase.SAVING_DOCUMENT -> true
     StorageLogSharePhase.WAITING_FOR_SHARE, StorageLogSharePhase.READY, StorageLogSharePhase.OVERSIZED, StorageLogSharePhase.SENT,
-    StorageLogSharePhase.FAILED, StorageLogSharePhase.CANCELLED,
-    StorageLogSharePhase.SAVE_RESULT -> false
+    StorageLogSharePhase.FAILED, StorageLogSharePhase.DELIVERY_UNCONFIRMED, StorageLogSharePhase.CANCELLED,
+    StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY, StorageLogSharePhase.SAVE_RESULT -> false
 }
 
 private fun storageLogSharePreparationBusy(phase: StorageLogSharePhase): Boolean = when (phase) {
@@ -5655,8 +5728,8 @@ private fun storageLogSharePreparationBusy(phase: StorageLogSharePhase): Boolean
     StorageLogSharePhase.OVERSIZED -> true
     StorageLogSharePhase.WAITING_FOR_SHARE, StorageLogSharePhase.READY,
     StorageLogSharePhase.UPLOADING, StorageLogSharePhase.SENT,
-    StorageLogSharePhase.FAILED, StorageLogSharePhase.CANCELLED,
-    StorageLogSharePhase.SAVE_RESULT -> false
+    StorageLogSharePhase.FAILED, StorageLogSharePhase.DELIVERY_UNCONFIRMED, StorageLogSharePhase.CANCELLED,
+    StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY, StorageLogSharePhase.SAVE_RESULT -> false
 }
 
 private fun configurationExportBusy(phase: ConfigurationExportPhase): Boolean = when (phase) {
@@ -6635,20 +6708,22 @@ private fun AppRow(
             }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            val controlWidth = 220.dp
             if (supported) {
-                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = 150.dp) {
+                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = controlWidth) {
                     runAction { activity.composeSetHudForPackage(row.packageName, it) }
                 }
-            }
-            CompactSwitchBox(copy.log, row.logOnlyEnabled, palette, width = 150.dp) {
-                runAction { activity.composeSetLogOnlyForPackage(row.packageName, it) }
+            } else {
+                CompactSwitchBox(copy.log, row.logOnlyEnabled, palette, width = controlWidth) {
+                    runAction { activity.composeSetLogOnlyForPackage(row.packageName, it) }
+                }
             }
             HudButton(
                 dashboardText,
                 palette,
                 primary = row.runtimeBacked && !row.canReturnToMain,
                 enabled = dashboardEnabled,
-                width = 220.dp
+                width = controlWidth
             ) {
                 runAction { activity.composeToggleDashboard(row.packageName) }
             }
@@ -8518,7 +8593,7 @@ private fun HudCheckSharedSettings(
                 palette,
                 verticalPadding = 6.dp,
                 enabled = !denza,
-                rowFill = featureMaturityFill(palette)
+                rowFill = palette.redSoft
             ) {
                 Box(
                     modifier = Modifier.selectableGroup()
@@ -8574,7 +8649,7 @@ private fun HudCheckSharedSettings(
                 toggleChecked = state.denzaOem,
                 onToggle = onDenzaOemTest,
                 switchControl = denzaSwitchControl,
-                rowFill = featureMaturityFill(palette)
+                rowFill = palette.redSoft
             ) {
                 HudSwitch(state.denzaOem, onDenzaOemTest, palette,
                     externalControl = denzaSwitchControl)
@@ -9018,14 +9093,14 @@ private class OptionsSectionsScope {
     val sections = mutableListOf<OptionsSectionSpec>()
 
     fun optionsSection(
-        key: String,
+        key: OptionsSectionKey,
         title: String,
         @DrawableRes icon: Int,
         preview: (@Composable () -> Unit)? = null,
         content: OptionsSectionScope.() -> Unit
     ) {
         sections += OptionsSectionSpec(
-            key = key,
+            key = key.id,
             title = title,
             icon = icon,
             preview = preview,
@@ -9549,11 +9624,6 @@ private fun SettingRow(
         }
         action()
     }
-}
-
-private fun featureMaturityFill(palette: Palette, tested: Boolean = false): Color {
-    if (!HudCheckState.experimentalControlsEnabled()) return Color.Transparent
-    return if (tested) palette.greenSoft else if (palette.dark) Color(0xFF47311F) else Color(0xFFFFEAD6)
 }
 
 private fun localizedColorTitle(slot: HudTextColorSlot, language: Language): String = when (slot) {
@@ -10793,7 +10863,7 @@ private fun UpdateCheckLine(
 
 @Composable
 //renders this UI section here so screen structure stays traceable during preview and car testing.
-private fun ActionRow(
+internal fun ActionRow(
     title: String,
     hint: String,
     palette: Palette,
@@ -10889,7 +10959,7 @@ private fun Divider(palette: Palette) {
 
 @Composable
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun HudButton(
+internal fun HudButton(
     text: String,
     palette: Palette,
     primary: Boolean = false,
@@ -10952,7 +11022,7 @@ private fun HudButton(
 
 @Composable
 //keeps destructive icon actions visually distinct while reusing the same tap scale feedback.
-private fun HudIconButton(
+internal fun HudIconButton(
     @DrawableRes
     icon: Int,
     contentDescription: String,
@@ -11094,7 +11164,7 @@ private fun CompactSwitchBox(
 
 @Composable
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun HudSwitch(
+internal fun HudSwitch(
     checked: Boolean,
     onChecked: (Boolean) -> Unit,
     palette: Palette,
@@ -11203,7 +11273,7 @@ private fun HudSwitch(
 
 @Composable
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun Segmented(
+internal fun Segmented(
     left: String,
     right: String,
     leftActive: Boolean,
@@ -11487,7 +11557,7 @@ private fun sessionLabel(count: Int, copy: Copy): String {
 }
 
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun darkPalette() = Palette(
+internal fun darkPalette() = Palette(
     dark = true,
     background = Color(0xFF080D12),
     surface = Color(0xFF0E151D),
@@ -11510,7 +11580,7 @@ private fun darkPalette() = Palette(
 )
 
 //keeps this HUD step isolated so cluster payload behavior stays predictable.
-private fun lightPalette() = Palette(
+internal fun lightPalette() = Palette(
     dark = false,
     background = Color(0xFFEAF1F8),
     surface = Color(0xFFFFFFFF),
@@ -11608,8 +11678,8 @@ private fun enCopy() = Copy(
     textTransliterationHint = "Convert Ukrainian Cyrillic or other scripts to Latin characters for street names and directions if the HUD does not display them correctly.",
     textDirectionOutput = "Text direction output",
     textDirectionOutputHint = "Send text direction in street output (\"Continue straight\") if no street text available. Street output has priority.",
-    showWazeAlerts = "Show Waze alerts",
-    showWazeAlertsHint = "Display Waze alerts on the HUD.",
+    showWazeAlerts = "Show alerts",
+    showWazeAlertsHint = "Display navigation alerts on the HUD.",
     tbtWithoutHudOutput = "Create a TBT card even for an active navigator session without HUD output",
     tbtWithoutHudOutputHint = "The TBT card is also created for an active navigator not selected for HUD output.\nIf two navigators are active, priority goes to the navigator with HUD output, or to the most recently started navigator when no HUD output is selected.",
     switchToTbtOnHudStart = "Switch to the TBT card when HUD output starts",
@@ -11673,8 +11743,8 @@ private fun enCopy() = Copy(
     wazeFeatures = "Waze features",
     customSurface = "Start with custom surface",
     customSurfaceHint = "Open Waze's navigation surface only after a route starts. Use ordinary Waze for search and route setup.",
-    hud = "HUD",
-    log = "Log",
+    hud = "Show on HUD",
+    log = "Record logs",
     sendDashboard = "Send to dashboard",
     sendMain = "Send to main",
     startAppFirst = "Start app first",
@@ -11852,8 +11922,8 @@ private fun uaCopy() = enCopy().copy(
     textTransliterationHint = "Перетворювати українську кирилицю або інші системи письма на латиницю для вулиць/напрямків, якщо HUD не відображає назви коректно.",
     textDirectionOutput = "Вивід напрямків текстом",
     textDirectionOutputHint = "Виводити у поле для вулиці текстові напрямки (\"Прямуйте далі\"), якщо відсутній текст вулиці. Вивід вулиці має пріоритет.",
-    showWazeAlerts = "Показувати попередження Waze",
-    showWazeAlertsHint = "Відображати попередження Waze на HUD.",
+    showWazeAlerts = "Показувати попередження",
+    showWazeAlertsHint = "Відображати навігаційні попередження на HUD.",
     tbtWithoutHudOutput = "Формувати TBT-картку навіть для активної сесії навігатора без виводу на HUD",
     tbtWithoutHudOutputHint = "TBT-картка формуватиметься і для активного навігатора, не вибраного для виводу на HUD.\nЯкщо одночасно активні два навігатори, пріоритет має навігатор з активним виводом на HUD або останній запущений навігатор, якщо вивід на HUD не вибрано.",
     switchToTbtOnHudStart = "Перемикатися на TBT-картку при початку виводу на HUD",
@@ -11917,7 +11987,8 @@ private fun uaCopy() = enCopy().copy(
     wazeFeatures = "Функції Waze",
     customSurface = "Запускати з власним surface",
     customSurfaceHint = "Відкривати навігаційний surface Waze лише після початку маршруту. Для пошуку та побудови маршруту використовуйте звичайний Waze.",
-    log = "Лог",
+    hud = "Виводити на HUD",
+    log = "Записувати логи",
     sendDashboard = "На приборку",
     sendMain = "На основний екран",
     startAppFirst = "Спочатку запусти",
@@ -12104,8 +12175,8 @@ private fun ruCopy() = enCopy().copy(
     textTransliterationHint = "Преобразовывать украинскую кириллицу и другие системы письма в латиницу для улиц и направлений, если HUD отображает их неправильно.",
     textDirectionOutput = "Вывод текстового направления",
     textDirectionOutputHint = "Передавать направление в поле улицы (\"Продолжайте прямо\"), если названия улицы нет. Название улицы имеет приоритет.",
-    showWazeAlerts = "Показывать предупреждения Waze",
-    showWazeAlertsHint = "Показывать предупреждения Waze на HUD.",
+    showWazeAlerts = "Показывать предупреждения",
+    showWazeAlertsHint = "Показывать навигационные предупреждения на HUD.",
     tbtWithoutHudOutput = "Создавать карточку TBT даже для активной сессии навигатора без вывода на HUD",
     tbtWithoutHudOutputHint = "Карточка TBT также создаётся для активного навигатора, не выбранного для вывода на HUD.\nЕсли активны два навигатора, приоритет у навигатора с выводом на HUD; если вывод не выбран — у последнего запущенного.",
     switchToTbtOnHudStart = "Переключаться на карточку TBT при запуске вывода на HUD",
@@ -12169,7 +12240,8 @@ private fun ruCopy() = enCopy().copy(
     wazeFeatures = "Возможности Waze",
     customSurface = "Запускать с собственным surface",
     customSurfaceHint = "Открывать навигационный surface Waze только после начала маршрута. Для поиска и построения маршрута используйте обычный Waze.",
-    log = "Лог",
+    hud = "Выводить на HUD",
+    log = "Записывать логи",
     sendDashboard = "На приборку",
     sendMain = "На главный экран",
     startAppFirst = "Сначала запусти",

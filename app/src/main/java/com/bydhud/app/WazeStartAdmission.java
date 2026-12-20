@@ -29,6 +29,10 @@ final class WazeStartAdmission {
 
     synchronized long epoch() { return epoch; }
 
+    synchronized boolean acceptsLegacyObservation(long expectedEpoch) {
+        return expectedEpoch == epoch && enabled && !bridgeSupported;
+    }
+
     synchronized void updateRuntime(boolean enabled, long packageUpdateMs,
             boolean bridgeSupported) {
         if (this.packageUpdateMs != Long.MIN_VALUE
@@ -54,7 +58,12 @@ final class WazeStartAdmission {
     }
 
     synchronized boolean observedWindow(long expectedEpoch, long observedElapsedMs) {
-        if (expectedEpoch != epoch || !enabled || bridgeSupported || observedElapsedMs < 0L) {
+        if (!acceptsLegacyObservation(expectedEpoch)) {
+            return false;
+        }
+        if (observedElapsedMs < 0L) {
+            legacyWindowMs = -1L;
+            legacyEvidenceMs = -1L;
             return false;
         }
         legacyWindowMs = Math.max(legacyWindowMs, observedElapsedMs);
@@ -62,13 +71,12 @@ final class WazeStartAdmission {
     }
 
     synchronized boolean hasFreshLegacyWindow(long expectedEpoch, long nowElapsedMs) {
-        return expectedEpoch == epoch && enabled && !bridgeSupported
-                && fresh(legacyWindowMs, nowElapsedMs);
+        return acceptsLegacyObservation(expectedEpoch) && fresh(legacyWindowMs, nowElapsedMs);
     }
 
     synchronized boolean observedProcess(long expectedEpoch, boolean running,
             long observedElapsedMs) {
-        if (expectedEpoch != epoch || !enabled || bridgeSupported) return false;
+        if (!acceptsLegacyObservation(expectedEpoch)) return false;
         legacyEvidenceMs = running ? observedElapsedMs : -1L;
         return running;
     }

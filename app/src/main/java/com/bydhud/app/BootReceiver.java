@@ -16,26 +16,18 @@ public final class BootReceiver extends BroadcastReceiver {
     public void onReceive(Context context, Intent intent) {
         ConfigurationExportArtifacts.checkAsync(context);
         String action = intent == null ? "" : intent.getAction();
-        if (BootCleanupGate.handlesBootAction(action)) {
-            PendingResult pendingResult = goAsync();
-            BootCleanupGate.handleBootAction(context, action, admitted -> {
-                try {
-                    if (admitted) {
-                        completeReceive(context.getApplicationContext(), action);
-                    } else {
-                        AppEventLogger.event(context,
-                                "boot_receiver recovery_fenced action=" + action);
-                    }
-                } finally {
-                    pendingResult.finish();
-                }
-            });
-            return;
-        }
         PendingResult pendingResult = goAsync();
-        BootCleanupGate.runWhenReady(context,
-                () -> completeReceive(context.getApplicationContext(), action),
-                pendingResult::finish);
+        Context appContext = context.getApplicationContext();
+        HudRuntimeSupervisor.runAsync(() -> {
+            try {
+                completeReceive(appContext, action);
+            } catch (RuntimeException failure) {
+                AppEventLogger.event(appContext, FailureDiagnostics.format(
+                        failure, "boot-receiver", "runtime-recovery"));
+            } finally {
+                pendingResult.finish();
+            }
+        });
     }
 
     private static void completeReceive(Context context, String action) {

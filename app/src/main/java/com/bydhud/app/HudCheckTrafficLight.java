@@ -82,6 +82,8 @@ final class HudCheckTrafficLight {
         private boolean owned;
         private boolean initialized;
 
+        boolean isOwned() { return owned; }
+
         boolean write(int sample, java.util.function.BiFunction<Boolean, int[], Boolean> writer) {
             boolean full = !initialized || sample == CLEAR;
             if (sample == CLEAR) initialized = false;

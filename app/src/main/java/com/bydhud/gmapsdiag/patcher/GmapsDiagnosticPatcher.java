@@ -76,6 +76,10 @@ public final class GmapsDiagnosticPatcher {
                     + "Optional.a -> Lbqmm.a -> enum.name; "
                     + "bqyl.c(Resources,Lbqmm,-1)";
     private static final List<Hook> HOOKS_2516 = Arrays.asList(
+            new Hook("bridge_initialize", "Llcv;", "onCreate", Collections.emptyList(), "V",
+                    "initialize", Collections.singletonList("Landroid/content/Context;"), 1,
+                    false, HookPlacement.POST_BODY_BEFORE_RETURN_VOID,
+                    new Marker("method", "Lkqi;", "onCreate", "V")),
             new Hook("nav_payload", "Lbpix;", "b",
                     Collections.singletonList("Lclca;"), "V",
                     "log", Collections.singletonList("Ljava/lang/Object;"), 1,
@@ -112,6 +116,38 @@ public final class GmapsDiagnosticPatcher {
                     new Marker("method", MANEUVER_VIEW_CLASS, "a", "V"))
     );
     private static final List<Hook> HOOKS_2630 = Arrays.asList(
+            new Hook("incident_native_accepted_visual", "Lbqqg;", "b", Collections.emptyList(), "V",
+                    "traceIncidentAcceptedV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("field", "Lbqqg;", "a", "Lbrai;")),
+            new Hook("incident_native_rejected_visual", "Lbqqg;", "a", Collections.emptyList(), "V",
+                    "traceIncidentRejectedV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("field", "Lbqqg;", "a", "Lbrai;")),
+            new Hook("incident_native_accepted_audio", "Lbqqh;", "b", Collections.emptyList(), "V",
+                    "traceIncidentAcceptedV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("field", "Lbqqh;", "a", "Lbrai;")),
+            new Hook("incident_native_rejected_audio", "Lbqqh;", "a", Collections.emptyList(), "V",
+                    "traceIncidentRejectedV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("field", "Lbqqh;", "a", "Lbrai;")),
+            new Hook("incident_prompt_start", "Lbrpm;", "sE", Collections.emptyList(), "V",
+                    "traceIncidentPromptV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("method", "Lbrkd;", "sE", "V")),
+            new Hook("incident_state", "Lbqqi;", "rI", Collections.singletonList("Lbqiy;"), "V",
+                    "captureIncidentStateV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("method", "Lcfru;", "bs", "Lbqyt;")),
+            new Hook("incident_show", "Lbrpo;", "a", Collections.emptyList(), "V",
+                    "captureIncidentShownV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("field", "Lbrpo;", "b", "I"),
+                    new Marker("field", "Lbrpo;", "a", "Lbrkc;")),
+            new Hook("incident_end", "Lbrpm;", "c", Collections.emptyList(), "V",
+                    "captureIncidentEndedV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    new Marker("method", "Lbrkd;", "c", "V")),
+            new Hook("incident_icon", "Lbrpi;", "q", Collections.singletonList("Lpfd;"), "V",
+                    "captureIncidentIconV26", Arrays.asList("Ljava/lang/Object;", "Ljava/lang/Object;"), 2,
+                    new Marker("field", "Lbrpi;", "l", "Lpfd;")),
+            new Hook("bridge_initialize", "Lnzo;", "onCreate", Collections.emptyList(), "V",
+                    "initialize", Collections.singletonList("Landroid/content/Context;"), 1,
+                    false, HookPlacement.POST_BODY_BEFORE_RETURN_VOID,
+                    new Marker("method", "Lnew;", "onCreate", "V")),
             new Hook("nav_payload", "Lbrjq;", "a",
                     Collections.singletonList("Ldaqn;"), "V",
                     "log", Collections.singletonList("Ljava/lang/Object;"), 1,
@@ -146,6 +182,13 @@ public final class GmapsDiagnosticPatcher {
                             "Ljava/lang/Object;"), 1,
                     HookPlacement.PRE_BODY,
                     new Marker("field", "Lbqmu;", "b", "")),
+            new Hook("maneuver_time", "Lbqmz;", "i",
+                    Arrays.asList("Lclrn;", "Lzae;", "Ljava/util/List;", "Laknv;"), "Lbqne;",
+                    "attachManeuverTimeV26", Collections.singletonList("Ljava/lang/Object;"), 1,
+                    HookPlacement.PRE_BODY,
+                    new Marker("field", "Lclrn;", "k", "I"),
+                    new Marker("field", "Lbqnd;", "i", "I"),
+                    new Marker("method", "Lbqne;", "<init>", "V")),
             new Hook("maneuver_bitmap", MANEUVER_VIEW_CLASS, "setManeuver",
                     Collections.singletonList("Lbqmm;"), "V",
                     "captureManeuverViewV26", Arrays.asList(
@@ -526,7 +569,11 @@ public final class GmapsDiagnosticPatcher {
                     byte[] source = readEntry(zip, dexEntry);
                     boolean dexChanged = false;
                     if (containsHookTarget(source, before.profile, "maneuver_bitmap")
-                            || containsHookTarget(source, before.profile, "maneuver_model")) {
+                            || containsHookTarget(source, before.profile, "maneuver_model")
+                            || containsHookTarget(source, before.profile, "maneuver_time")
+                            || ("26.30".equals(before.profile.id) && dexEntry.equals(before.gateDexEntry))
+                            || containsHookTarget(source, before.profile, "bridge_initialize")
+                            || containsHookTarget(source, before.profile, "incident_")) {
                         File hookInput = new File(work, "upgrade-hook-" + dexEntry);
                         File parentDir = hookInput.getParentFile();
                         if (parentDir != null && !parentDir.exists() && !parentDir.mkdirs()) {
@@ -621,6 +668,8 @@ public final class GmapsDiagnosticPatcher {
         inputLoggerCapabilities.put("heartbeat", before.loggerHeartbeat);
         inputLoggerCapabilities.put("bitmapGeneration", before.loggerBitmapGeneration);
         inputLoggerCapabilities.put("routeGeneration", before.loggerRouteGeneration);
+        inputLoggerCapabilities.put("readyEvents", before.loggerReadyEvents);
+        inputLoggerCapabilities.put("incidents", before.loggerIncidents);
         report.put("inputLoggerCapabilities", inputLoggerCapabilities);
         HookResult inputManeuver = before.results.get("maneuver_bitmap");
         if (inputManeuver == null || "26.30".equals(before.profile.id)) {
@@ -735,6 +784,8 @@ public final class GmapsDiagnosticPatcher {
         loggerCapabilities.put("heartbeat", inspection.loggerHeartbeat);
         loggerCapabilities.put("bitmapGeneration", inspection.loggerBitmapGeneration);
         loggerCapabilities.put("routeGeneration", inspection.loggerRouteGeneration);
+        loggerCapabilities.put("readyEvents", inspection.loggerReadyEvents);
+        loggerCapabilities.put("incidents", inspection.loggerIncidents);
         report.put("loggerCapabilities", loggerCapabilities);
         Map<String, Object> hooks = new LinkedHashMap<>();
         for (Hook hook : inspection.profile.hooks) {
@@ -876,6 +927,10 @@ public final class GmapsDiagnosticPatcher {
                     inspection.loggerBitmapGeneration = true;
                 } else if ("CAP_ROUTE_GENERATION".equals(field.getName())) {
                     inspection.loggerRouteGeneration = true;
+                } else if ("CAP_READY_EVENTS".equals(field.getName())) {
+                    inspection.loggerReadyEvents = true;
+                } else if ("CAP_INCIDENTS".equals(field.getName())) {
+                    inspection.loggerIncidents = true;
                 }
             }
         }
@@ -892,6 +947,9 @@ public final class GmapsDiagnosticPatcher {
                 SpeedScan speed = scanSpeedState(method.getImplementation(), profile);
                 inspection.speedStateCount += speed.stateCount;
                 inspection.speedHookCount += speed.hookCount;
+                if ("26.30".equals(profile.id)) {
+                    inspection.maneuverFrameBinding = scanManeuverFrameBinding(method.getImplementation());
+                }
             }
         }
         if (profile.audioOwner.equals(classDef.getType())) {
@@ -1054,6 +1112,25 @@ public final class GmapsDiagnosticPatcher {
             MethodImplementation implementation, Hook hook) {
         String markers = verifyMarkers(implementation, hook);
         if (!"ok".equals(markers)) return markers;
+        if ("maneuver_time".equals(hook.id)) {
+            List<? extends Instruction> instructions = toInstructionList(implementation);
+            int returns = 0;
+            int begins = 0;
+            for (Instruction instruction : instructions) {
+                if (instruction.getOpcode() == Opcode.RETURN_OBJECT) returns++;
+                if (isMethod(instruction, LOGGER_CLASS, "beginManeuverTimeV26",
+                        Collections.singletonList("Ljava/lang/Object;"), "V")) begins++;
+            }
+            int attaches = countLoggerCalls(implementation, hook);
+            int last = instructions.size() - 1;
+            if (returns != 1 || last < 2 || instructions.get(last).getOpcode() != Opcode.RETURN_OBJECT
+                    || attaches != begins || begins > 1
+                    || (begins == 1 && (!isMethod(instructions.get(0), LOGGER_CLASS,
+                            "beginManeuverTimeV26", Collections.singletonList("Ljava/lang/Object;"), "V")
+                            || !isLoggerCall(instructions.get(last - 1), hook)))) {
+                return "maneuver time conversion guard failed";
+            }
+        }
         if (hook.placement != HookPlacement.POST_BODY_BEFORE_RETURN_VOID) return "ok";
         int canonicalCount = countLoggerCalls(implementation, hook);
         int legacyCount = countLegacyLoggerCalls(implementation, hook);
@@ -1161,7 +1238,8 @@ public final class GmapsDiagnosticPatcher {
                     for (Hook hook : hooks) {
                         if (hook.matches(method)) {
                             counts.get(hook.id).incrementAndGet();
-                            return hook.mandatory ? inject(method, hook) : method;
+                            return hook.mandatory || "bridge_initialize".equals(hook.id)
+                                    ? inject(method, hook) : method;
                         }
                     }
                     if (patchGate && matchesProducerGate(method, profile)) {
@@ -1551,7 +1629,8 @@ public final class GmapsDiagnosticPatcher {
             byte[] dexBytes, Profile profile, String hookId) throws IOException {
         for (ClassDef classDef : readDex(dexBytes).getClasses()) {
             for (Hook hook : profile.hooks) {
-                if (!hookId.equals(hook.id) || !hook.owner.equals(classDef.getType())) continue;
+                if (!(hookId.equals(hook.id) || (hookId.endsWith("_") && hook.id.startsWith(hookId)))
+                        || !hook.owner.equals(classDef.getType())) continue;
                 for (Method method : classDef.getMethods()) {
                     if (hook.matches(method)) return true;
                 }
@@ -1583,6 +1662,22 @@ public final class GmapsDiagnosticPatcher {
             @Override
             public Rewriter<Method> getMethodRewriter(Rewriters rewriters) {
                 return method -> {
+                    if ("26.30".equals(profile.id) && matchesProducerGate(method, profile)) {
+                        targetCount.incrementAndGet();
+                        rewrittenCount.incrementAndGet();
+                        return bindManeuverFrame(method);
+                    }
+                    for (Hook hook : profile.hooks) {
+                        if ((!"bridge_initialize".equals(hook.id) && !"maneuver_time".equals(hook.id)
+                                && !hook.id.startsWith("incident_"))
+                                || !hook.matches(method)) continue;
+                        targetCount.incrementAndGet();
+                        int calls = method.getImplementation() == null ? 0
+                                : countLoggerCalls(method.getImplementation(), hook);
+                        if (calls > 1) throw new IllegalStateException("duplicate bridge initialization");
+                        rewrittenCount.incrementAndGet();
+                        return calls == 1 ? method : inject(method, hook);
+                    }
                     if (targetHook.matches(method)) {
                         targetCount.incrementAndGet();
                         MethodImplementation source = method.getImplementation();
@@ -1678,7 +1773,7 @@ public final class GmapsDiagnosticPatcher {
     private static Method inject(Method method, Hook hook) {
         MethodImplementation source = method.getImplementation();
         if (source == null) throw new IllegalStateException(hook.id + " has no implementation");
-        if (!"ok".equals(verifyMarkers(source, hook))) {
+        if (!"ok".equals(verifyHookImplementation(source, hook))) {
             throw new IllegalStateException(hook.id + " structural guard failed");
         }
         if (countLoggerCalls(source, hook) != 0) {
@@ -1705,7 +1800,19 @@ public final class GmapsDiagnosticPatcher {
         ImmutableMethodReference logger = new ImmutableMethodReference(
                 LOGGER_CLASS, hook.loggerMethod, hook.loggerParameters, "V");
         BuilderInstruction call;
-        if (hook.argumentWords == 0) {
+        if ("maneuver_time".equals(hook.id)) {
+            int returnIndex = sourceInstructions.size() - 1;
+            int model = ((OneRegisterInstruction) sourceInstructions.get(returnIndex)).getRegisterA();
+            int raw = source.getRegisterCount() - 4; // static i(clrn, zae, List, aknv)
+            if (!org.jf.dexlib2.AccessFlags.STATIC.isSet(method.getAccessFlags()) || raw < 0) {
+                throw new IllegalStateException("Maps maneuver time expected static converter");
+            }
+            mutable.addInstruction(returnIndex, new BuilderInstruction3rc(
+                    Opcode.INVOKE_STATIC_RANGE, model, 1, logger));
+            logger = new ImmutableMethodReference(LOGGER_CLASS, "beginManeuverTimeV26",
+                    Collections.singletonList("Ljava/lang/Object;"), "V");
+            call = new BuilderInstruction3rc(Opcode.INVOKE_STATIC_RANGE, raw, 1, logger);
+        } else if (hook.argumentWords == 0) {
             call = new BuilderInstruction35c(Opcode.INVOKE_STATIC, 0,
                     0, 0, 0, 0, 0, logger);
         } else {
@@ -1780,8 +1887,59 @@ public final class GmapsDiagnosticPatcher {
                 && !hasCanonicalFrameGate(mutable.getInstructions(), profile)) {
             throw new IllegalStateException("26.30 frame gate ordering verification failed");
         }
-        return new ImmutableMethod(
+        Method guarded = new ImmutableMethod(
                 method.getDefiningClass(), method.getName(), method.getParameters(),
+                method.getReturnType(), method.getAccessFlags(), method.getAnnotations(),
+                method.getHiddenApiRestrictions(), mutable);
+        return "26.30".equals(profile.id) ? bindManeuverFrame(guarded) : guarded;
+    }
+
+    private static final List<String> ONE_OBJECT = Collections.singletonList("Ljava/lang/Object;");
+
+    private static int scanManeuverFrameBinding(MethodImplementation implementation) {
+        if (implementation == null) return -1;
+        List<? extends Instruction> instructions = toInstructionList(implementation);
+        int dispatch = maneuverFrameDispatchIndex(instructions);
+        if (dispatch < 1) return -1;
+        int count = 0;
+        for (Instruction instruction : instructions) {
+            if (isMethod(instruction, LOGGER_CLASS, "bindFrameManeuverTimeV26", ONE_OBJECT, "V")) count++;
+        }
+        if (count == 0) return 0;
+        return count == 1 && isMethod(instructions.get(dispatch - 1), LOGGER_CLASS,
+                "bindFrameManeuverTimeV26", ONE_OBJECT, "V") ? 1 : -1;
+    }
+
+    private static int maneuverFrameDispatchIndex(List<? extends Instruction> instructions) {
+        int dispatch = -1;
+        int serializer = -1;
+        for (int i = 0; i < instructions.size(); i++) {
+            Instruction instruction = instructions.get(i);
+            if (isMethod(instruction, "Lbqkl;", "d", Collections.singletonList("Lbqyt;"), "V")) {
+                if (serializer >= 0) return -1;
+                serializer = i;
+            }
+            if (isMethod(instruction, "Lbrjq;", "a", Collections.singletonList("Ldaqn;"), "V")) {
+                if (dispatch >= 0 || !(instruction instanceof FiveRegisterInstruction)
+                        || ((FiveRegisterInstruction) instruction).getRegisterCount() != 2) return -1;
+                dispatch = i;
+            }
+        }
+        return serializer >= 0 && dispatch > serializer ? dispatch : -1;
+    }
+
+    private static Method bindManeuverFrame(Method method) {
+        MethodImplementation source = method.getImplementation();
+        int state = scanManeuverFrameBinding(source);
+        if (state == 1) return method;
+        if (state != 0) throw new IllegalStateException("Maps maneuver frame dispatch is unrecognized");
+        MutableMethodImplementation mutable = new MutableMethodImplementation(source);
+        int dispatch = maneuverFrameDispatchIndex(mutable.getInstructions());
+        int message = ((FiveRegisterInstruction) mutable.getInstructions().get(dispatch)).getRegisterD();
+        mutable.addInstruction(dispatch, new BuilderInstruction3rc(
+                Opcode.INVOKE_STATIC_RANGE, message, 1, new ImmutableMethodReference(LOGGER_CLASS,
+                        "bindFrameManeuverTimeV26", ONE_OBJECT, "V")));
+        return new ImmutableMethod(method.getDefiningClass(), method.getName(), method.getParameters(),
                 method.getReturnType(), method.getAccessFlags(), method.getAnnotations(),
                 method.getHiddenApiRestrictions(), mutable);
     }
@@ -2353,6 +2511,9 @@ public final class GmapsDiagnosticPatcher {
         boolean loggerHeartbeat;
         boolean loggerBitmapGeneration;
         boolean loggerRouteGeneration;
+        boolean loggerReadyEvents;
+        boolean loggerIncidents;
+        int maneuverFrameBinding;
         int geometryPayloadCount;
         int gateTargetCount;
         int stockGateCount;
@@ -2431,12 +2592,17 @@ public final class GmapsDiagnosticPatcher {
                         && results.get("maneuver_bitmap") != null
                         && results.get("maneuver_bitmap").hookCallCount
                         + results.get("maneuver_bitmap").legacyHookCallCount == 1;
+                boolean timeUpgradeBridge = "maneuver_time".equals(hook.id)
+                        && result.hookCallCount == 0 && result.legacyHookCallCount == 0;
+                boolean incidentUpgradeBridge = hook.id.startsWith("incident_")
+                        && result.hookCallCount == 0 && result.legacyHookCallCount == 0;
                 stock &= result.targetCount == 1 && result.hookCallCount == 0
                         && result.legacyHookCallCount == 0
                         && placementSatisfied(result, hook)
                         && "ok".equals(result.guard);
                 bridge &= result.targetCount == 1
-                        && (canonicalBridge || legacyBridge || modelUpgradeBridge)
+                        && (canonicalBridge || legacyBridge || modelUpgradeBridge || timeUpgradeBridge
+                                || incidentUpgradeBridge)
                         && acceptedBridgeGuard
                         && placementSatisfied(result, hook);
             }
@@ -2444,10 +2610,12 @@ public final class GmapsDiagnosticPatcher {
                     && gateBypassCount == 0 && gateBridgeCount == 0
                     && "ok".equals(gateGuard)
                     && speedStateCount == 1 && speedHookCount == 0;
+            stock &= maneuverFrameBinding == 0;
             bridge &= gateTargetCount == 1 && stockGateCount == 0
                     && gateBypassCount == 0 && gateBridgeCount == 1
                     && "ok".equals(gateGuard)
                     && speedStateCount == 1 && speedHookCount <= 1;
+            bridge &= maneuverFrameBinding >= 0;
             Hook maneuver = null;
             for (Hook hook : profile.hooks) {
                 if (("26.30".equals(profile.id) && "maneuver_model".equals(hook.id))
@@ -2475,7 +2643,10 @@ public final class GmapsDiagnosticPatcher {
             if (bridge) {
                 boolean currentLogger = loggerStateReplay && loggerHeartbeat
                         && loggerBitmapGeneration && loggerRouteGeneration
-                        && (!"26.30".equals(profile.id) || geometryPayloadCount == 1);
+                        && loggerReadyEvents && readyHookInstalled()
+                        && (!"26.30".equals(profile.id) || (geometryPayloadCount == 1
+                                && results.get("maneuver_time").hookCallCount == 1
+                                && maneuverFrameBinding == 1 && incidentHooksInstalled()));
                 if (legacyManeuverHook || !currentLogger) {
                     return "MESSENGER_BRIDGE_UPGRADEABLE";
                 }
@@ -2489,6 +2660,14 @@ public final class GmapsDiagnosticPatcher {
                     || result.normalReturnIndex >= 0;
         }
 
+        private boolean incidentHooksInstalled() {
+            if (!loggerIncidents) return false;
+            for (Hook hook : profile.hooks) {
+                if (hook.id.startsWith("incident_") && results.get(hook.id).hookCallCount != 1) return false;
+            }
+            return true;
+        }
+
         boolean isUpgradeableBridge() {
             return ("MESSENGER_BRIDGE_POC".equals(directClassification())
                     || "MESSENGER_BRIDGE_UPGRADEABLE".equals(directClassification()))
@@ -2497,6 +2676,10 @@ public final class GmapsDiagnosticPatcher {
 
         void requirePatchInput() throws IOException {
             String direct = directClassification();
+            HookResult init = results.get("bridge_initialize");
+            if (init == null || init.targetCount != 1 || !"ok".equals(init.guard)) {
+                throw new IOException("Maps application initialization target is missing or changed");
+            }
             if (!("PATCHABLE_STOCK".equals(direct) || isUpgradeableBridge())) {
                 throw new IOException("input direct classification=" + direct
                         + "; expected PATCHABLE_STOCK or upgradeable bridge: " + details());
@@ -2542,7 +2725,7 @@ public final class GmapsDiagnosticPatcher {
             if (!"MESSENGER_BRIDGE_POC".equals(directClassification())
                     || speedHookCount != 1
                     || !loggerStateReplay || !loggerHeartbeat || !loggerBitmapGeneration
-                    || !loggerRouteGeneration || maneuver == null
+                    || !loggerRouteGeneration || !loggerReadyEvents || !readyHookInstalled() || maneuver == null
                     || maneuverHook == null || !placementSatisfied(maneuver, maneuverHook)
                     || !"ok".equals(maneuver.guard)
                     || maneuver.hookCallCount != 1
@@ -2550,6 +2733,12 @@ public final class GmapsDiagnosticPatcher {
                 throw new IOException("APK direct classification=" + directClassification()
                         + "; expected v3 logger bridge with speed hook: " + details());
             }
+        }
+
+        private boolean readyHookInstalled() {
+            HookResult init = results.get("bridge_initialize");
+            return init != null && init.targetCount == 1 && init.hookCallCount == 1
+                    && init.normalReturnIndex >= 0 && "ok".equals(init.guard);
         }
 
         void requireAudioPatchable() throws IOException {

@@ -267,6 +267,13 @@ public final class DirectTbtFrame {
         return lanePng.length > 0 || !lanes.isEmpty();
     }
 
+    DirectTbtFrame withLanes(List<Lane> value) {
+        return new DirectTbtFrame(rawManeuverType, amapManeuver, bydManeuver,
+                distanceMeters, roadText, cueText, displayText, maneuverPng,
+                null, value, alertOverlay, tripMetrics, speedLimit,
+                amapBroadcastManeuver, roundaboutExitNumber, roundaboutExit, sourceDistance);
+    }
+
     DirectTbtFrame withLanesFrom(DirectTbtFrame other) {
         if (other == null || !other.hasLaneGuidance()) return this;
         return new DirectTbtFrame(rawManeuverType, amapManeuver, bydManeuver,
@@ -577,14 +584,14 @@ public final class DirectTbtFrame {
                 new AlertOverlay(false, -1, 0, false, "", null, false);
 
         private final boolean active;
-        private final int id;
+        private final long id;
         private final int distanceMeters;
         private final boolean distanceKnown;
         private final String displayText;
         private final byte[] maneuverPng;
         private final boolean useRouteFrame;
 
-        private AlertOverlay(boolean active, int id, int distanceMeters,
+        private AlertOverlay(boolean active, long id, int distanceMeters,
                              boolean distanceKnown,
                              String displayText, byte[] maneuverPng,
                              boolean useRouteFrame) {
@@ -602,7 +609,7 @@ public final class DirectTbtFrame {
         }
 
         public static AlertOverlay active(
-                int id, int distanceMeters, String displayText, byte[] maneuverPng) {
+                long id, int distanceMeters, String displayText, byte[] maneuverPng) {
             return new AlertOverlay(true, id, distanceMeters, distanceMeters >= 0,
                     displayText, maneuverPng, false);
         }
@@ -617,7 +624,7 @@ public final class DirectTbtFrame {
             return active;
         }
 
-        public int getId() {
+        public long getId() {
             return id;
         }
 

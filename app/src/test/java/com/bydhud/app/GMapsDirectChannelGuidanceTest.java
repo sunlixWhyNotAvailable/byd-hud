@@ -27,6 +27,15 @@ public final class GMapsDirectChannelGuidanceTest {
 
         assertTrue(fence.accepts(step1000First, true, "A"));
         assertTrue(fence.accepts(step1000Second, true, "B"));
+        assertTrue(fence.fromPreviousRoute(2, 1, "A"));
+        assertFalse(fence.fromPreviousRoute(2, -1, "A"));
+        assertFalse(fence.fromPreviousRoute(2, 2, "A"));
+        fence.rememberPartial(2, "missing-leg");
+        assertFalse(fence.fromPreviousRoute(2, 2, "missing-leg"));
+        assertEquals(1000, fence.lastAcceptedCurrentStepIndex());
+        assertTrue(fence.fromPreviousRoute(3, 2, "missing-leg"));
+        fence.rememberPartial(-1, "no-revision");
+        assertFalse(fence.fromPreviousRoute(3, 2, "no-revision"));
         assertTrue(fence.accepts(step1000Third, true, "A"));
         assertTrue(fence.accepts(step1000Third, true, "A"));
         assertTrue(fence.accepts(1001, true, "C"));
@@ -58,8 +67,12 @@ public final class GMapsDirectChannelGuidanceTest {
 
         List<DirectTbtFrame.Lane> mapped = GMapsDirectChannel.mapLanes(valid, true);
         assertEquals(2, mapped.size());
-        assertEquals(2, mapped.get(0).getDirection());
+        assertEquals(1, mapped.get(0).getAmapCode());
         assertEquals(3, mapped.get(1).getDirection());
+        Map<String, Object> compound = lane(Arrays.asList(arrow(1, 0, true), arrow(5, 2, false)));
+        DirectTbtFrame.Lane combined = GMapsDirectChannel.mapLanes(Collections.singletonList(compound), true).get(0);
+        assertEquals(4, combined.getAmapCode());
+        assertEquals(0, combined.getAmapRecommendationCode());
         assertTrue(GMapsDirectChannel.mapLanes(valid, false).isEmpty());
         assertTrue(GMapsDirectChannel.mapLanes(Arrays.asList(
                 lane(Collections.emptyList()), right), true).isEmpty());

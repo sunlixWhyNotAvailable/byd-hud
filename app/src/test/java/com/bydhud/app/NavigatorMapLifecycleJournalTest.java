@@ -33,10 +33,17 @@ public final class NavigatorMapLifecycleJournalTest {
         NavigatorMapLifecycleJournal.Batch prefix = NavigatorMapLifecycleJournal.select(gap, 0, 0, 0, 3, 0, 0);
         assertEquals(1, prefix.complete);
         assertEquals(1, prefix.fragments.size());
+        assertEquals("sequence_or_chunk_gap", prefix.rejection);
+        prefix = NavigatorMapLifecycleJournal.select(new JSONArray().put(fragment(3, 1, 1)),
+                prefix.complete, 0, 0, 3, 0, 0);
+        assertFalse(prefix.accepted);
+        assertEquals(1, prefix.complete);
+        assertEquals("sequence_or_chunk_gap", prefix.rejection);
         JSONArray chunks = new JSONArray().put(fragment(2, 1, 3)).put(fragment(2, 2, 3));
         prefix = NavigatorMapLifecycleJournal.select(chunks, 1, 0, 0, 1, 2, 1);
         assertEquals(1, prefix.complete);
         assertEquals(1, prefix.chunk);
+        assertEquals("outside_sent_range", prefix.rejection);
         assertEquals(1, prefix.fragments.size());
     }
 }

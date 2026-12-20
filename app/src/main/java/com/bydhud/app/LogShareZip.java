@@ -61,6 +61,10 @@ final class LogShareZip {
 
     private static final Set<String> UNCERTAIN_EXPORT_PINS = ConcurrentHashMap.newKeySet();
 
+    static void releaseResolvedPin(String operationId, List<String> days) {
+        if (UNCERTAIN_EXPORT_PINS.remove(operationId)) NavigationLogStorage.unpinExportDays(days);
+    }
+
     enum CollectionOutcome { FULL, PARTIAL, FAILED, UNKNOWN }
 
     static final class Result {
@@ -123,17 +127,23 @@ final class LogShareZip {
         } catch (IOException error) {
             return new SelectionSummary(false, 0, 0, 0L, error.getMessage());
         }
-        boolean locked = false;
+        boolean pinned = false;
         try {
             List<String> omissions = new ArrayList<>();
             Map<String, byte[]> incidents = RuntimeIncidentRecorder.snapshot(context, days, omissions);
-            locked = awaitStorageLock();
-            if (!locked) return new SelectionSummary(false, days.size(), 0, 0L,
+            List<NavigationLogStorage.StorageRoot> roots = NavigationLogStorage.accessibleRoots(context);
+            if (!awaitStorageLock()) return new SelectionSummary(false, days.size(), 0, 0L,
                     "storage busy; retry export when the current operation completes");
+            try {
+                NavigationLogStorage.pinExportDays(days);
+                pinned = true;
+            } finally { NavigationLogStorage.unlockTopologyWrite(); }
             NavigatorPatchReportStore.CachedSummary reports =
                     NavigatorPatchReportStore.cachedSummary();
-            List<SnapshotFile> files = snapshotFiles(
-                    context.getApplicationContext(), days, reports.days);
+            List<SnapshotFile> files;
+            NavigationLogStorage.lockTopologyRead();
+            try { files = snapshotFiles(roots, days, reports.days); }
+            finally { NavigationLogStorage.unlockTopologyRead(); }
             addIncidentSources(files, incidents);
             long bytes = 0L;
             for (SnapshotFile file : files) {
@@ -155,11 +165,12 @@ final class LogShareZip {
             Thread.currentThread().interrupt();
             return new SelectionSummary(false, days.size(), 0, 0L, "cancelled");
         } finally {
-            if (locked) NavigationLogStorage.unlockTopologyWrite();
+            if (pinned) NavigationLogStorage.unpinExportDays(days);
         }
     }
 
-    static Result createIndependent(Context context, List<String> days, String uploadId, String operationId) {
+    static Result createIndependent(Context context, List<String> days, String uploadId, String operationId,
+            LogMailboxSnapshot mailbox) {
         File job = null;
         boolean pinned = false;
         Exception prepareRetryable = null;
@@ -180,26 +191,37 @@ final class LogShareZip {
                 boolean checkpoint = WazeCaptureDebugWriter.get().awaitCheckpoint(WRITER_CHECKPOINT_TIMEOUT_MS);
                 org.json.JSONArray sources = new org.json.JSONArray();
                 List<String> omissions = new ArrayList<>();
+                List<NavigationLogStorage.StorageRoot> roots = NavigationLogStorage.accessibleRoots(context);
                 if (!awaitStorageLock()) throw new IOException("storage busy: existing files preserved");
                 try {
                     NavigationLogStorage.pinExportDays(days);
                     pinned = true;
-                    for (SnapshotFile file : snapshotFiles(context, days, reportDays)) {
-                        JSONObject source = new JSONObject().put("path", file.file.getCanonicalPath())
-                                .put("entry", file.entryName).put("length", file.length);
-                        if (file.file.getName().endsWith(".json")) {
-                            File frozen = new File(ShellWorkFiles.directory(new File(job, "metadata")), sources.length() + ".json");
+                } finally { NavigationLogStorage.unlockTopologyWrite(); }
+                // Pins prevent removal/rotation; the read gate permits ordinary journal appends.
+                List<SnapshotFile> files;
+                NavigationLogStorage.lockTopologyRead();
+                try { files = snapshotFiles(roots, days, reportDays); }
+                finally { NavigationLogStorage.unlockTopologyRead(); }
+                for (SnapshotFile file : files) {
+                    JSONObject source = new JSONObject().put("path", file.file.getCanonicalPath())
+                            .put("entry", file.entryName).put("length", file.length);
+                    if (file.file.getName().endsWith(".json")) {
+                        File frozen = new File(ShellWorkFiles.directory(new File(job, "metadata")), sources.length() + ".json");
+                        if (!awaitStorageLock()) throw new IOException("storage busy: metadata snapshot unavailable");
+                        try {
+                            long length = file.file.length();
                             Files.copy(file.file.toPath(), frozen.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                            if (frozen.length() != file.length) {
+                            if (frozen.length() != length) {
                                 Files.deleteIfExists(frozen.toPath());
                                 throw new IOException("Mutable metadata changed during snapshot");
                             }
-                            source.put("path", frozen.getPath()).put("length", frozen.length());
-                        }
-                        sources.put(source);
+                        } finally { NavigationLogStorage.unlockTopologyWrite(); }
+                        source.put("path", frozen.getPath()).put("length", frozen.length());
                     }
-                } finally { NavigationLogStorage.unlockTopologyWrite(); }
+                    sources.put(source);
+                }
                 JSONObject health = freezeIncidentSources(context, days, job, sources, omissions);
+                if (mailbox != null) mailbox.writeTo(health);
                 JSONObject input = new JSONObject()
                         .put("sources", sources).put("reports", reports).put("health", health)
                         .put("checkpoint", checkpoint).put("days", new org.json.JSONArray(days))
@@ -232,7 +254,7 @@ final class LogShareZip {
                     new File(result.getString("file")), result.optString("detail"), result.optBoolean("incompleteReports"));
         } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException error) {
             Log.e(TAG, "shell export result unknown id=" + operationId, error);
-            if (pinned) {
+            if (pinned && !ShellWorkClient.exportDetached(context)) {
                 UNCERTAIN_EXPORT_PINS.add(operationId);
                 pinned = false;
             }
@@ -248,7 +270,7 @@ final class LogShareZip {
             }
             if (retain) {
                 Log.e(TAG, "shell export interrupted with persisted request id=" + operationId, error);
-                if (pinned) {
+                if (pinned && !ShellWorkClient.exportDetached(context)) {
                     UNCERTAIN_EXPORT_PINS.add(operationId);
                     pinned = false;
                 }
@@ -530,15 +552,8 @@ final class LogShareZip {
         return days;
     }
 
-    private static List<SnapshotFile> snapshotFiles(Context context, List<String> days)
-            throws IOException {
-        return snapshotFiles(context, days, NavigatorPatchReportStore.reportDays(context));
-    }
-
-    private static List<SnapshotFile> snapshotFiles(Context context, List<String> days,
-            Map<String, Long> reportDays) throws IOException {
-        List<NavigationLogStorage.StorageRoot> roots =
-                NavigationLogStorage.accessibleRoots(context);
+    private static List<SnapshotFile> snapshotFiles(List<NavigationLogStorage.StorageRoot> roots,
+            List<String> days, Map<String, Long> reportDays) throws IOException {
         rejectDuplicateRoots(roots);
         List<SnapshotFile> files = new ArrayList<>();
         Set<String> canonicalFiles = new HashSet<>();
@@ -748,7 +763,7 @@ final class LogShareZip {
         }
     }
 
-    private static NavigatorPatchReportStore.ExportResult writeZip(
+    static NavigatorPatchReportStore.ExportResult writeZip(
             File part, List<SnapshotFile> files, Context context, JSONObject reportSnapshot)
             throws IOException {
         byte[] buffer = new byte[BUFFER_BYTES];

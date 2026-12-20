@@ -36,7 +36,7 @@ public final class NavInfoLogger {
     public static final String EXTRA_IDENTITY = "com.bydhud.gmapsbridge.IDENTITY";
     public static final String EXTRA_CHANNEL_ID = "com.bydhud.gmapsbridge.CHANNEL_ID";
     public static final String EXTRA_DIAGNOSTICS = "com.bydhud.gmapsbridge.DIAGNOSTICS";
-    public static final String BRIDGE_BUILD = "gmaps-navinfo-bridge-r2";
+    public static final String BRIDGE_BUILD = "gmaps-navinfo-bridge-ready-r3";
     public static final int PROTOCOL_VERSION = 3;
     public static final int MESSAGE_HELLO = 1;
     public static final int MESSAGE_START = 2;
@@ -46,10 +46,15 @@ public final class NavInfoLogger {
     public static final int MESSAGE_SPEED_LIMIT = 6;
     public static final int MESSAGE_HEARTBEAT = 7;
     public static final int MESSAGE_DIAGNOSTIC = 8;
+    public static final int MESSAGE_INCIDENT = 9;
     public static final int CAP_STATE_REPLAY = 1;
     public static final int CAP_HEARTBEAT = 1 << 1;
     public static final int CAP_BITMAP_GENERATION = 1 << 2;
     public static final int CAP_ROUTE_GENERATION = 1 << 3;
+    public static final int CAP_READY_EVENTS = 1 << 4;
+    public static final int CAP_INCIDENTS = 1 << 5;
+    private static final String ACTION_READY = "com.bydhud.gmapsbridge.READY";
+    private static final AtomicLong NEXT_READY_SEQUENCE = new AtomicLong();
 
     private static final String TAG = "BYD_GMAPS_BRIDGE";
     private static final String CLIENT_PACKAGE = "com.bydhud.app";
@@ -70,6 +75,359 @@ public final class NavInfoLogger {
     private static final AtomicReference<Event> PENDING_FRAME_FOR_REPLAY =
             new AtomicReference<>();
     private static final ThreadLocal<ModelToken> FRAME_MODEL = new ThreadLocal<>();
+    private static final ThreadLocal<ManeuverTime> CONVERTING_MANEUVER_TIME = new ThreadLocal<>();
+    private static final ThreadLocal<ManeuverTime> FRAME_MANEUVER_TIME = new ThreadLocal<>();
+    private static final ThreadLocal<Object> FRAME_MANEUVER_MESSAGE = new ThreadLocal<>();
+    private static final java.util.ArrayDeque<ManeuverTime> NATIVE_MANEUVER_TIMES =
+            new java.util.ArrayDeque<>();
+    private static boolean maneuverTimeErrorLogged;
+    private static final AtomicLong INCIDENT_SEQUENCE = new AtomicLong();
+    private static Incident activeIncident;
+    private static Bundle lastIncident;
+    private static long incidentCalls, incidentRouteFreeCalls, lastIncidentCoverageMs;
+    private static int incidentCameraCount;
+    private static Object lastIncidentAnnotations;
+    private static long nativeIncidentRouteRevision = -1;
+    private static final java.util.Set<String> INCIDENT_ERRORS = new java.util.LinkedHashSet<>();
+    private static final java.util.Map<String, Long> INCIDENT_STAGES = new java.util.LinkedHashMap<>();
+    private static final java.util.Map<String, String> INCIDENT_LAST_TRACE = new java.util.LinkedHashMap<>();
+
+    /** Observe native admission independently of our UI activation hook; never activates a warning. */
+    public static void traceIncidentAcceptedV26(Object callback) {
+        traceIncidentCallback(callback, "accepted");
+    }
+
+    public static void traceIncidentRejectedV26(Object callback) {
+        traceIncidentCallback(callback, "rejected");
+    }
+
+    private static void traceIncidentCallback(Object callback, String outcome) {
+        try {
+            Object model = requiredField(callback, "a");
+            incidentTrace("native_" + outcome + ":" + callback.getClass().getName(), model, "");
+        } catch (Throwable error) { incidentFailure("trace-native-" + outcome, error); }
+    }
+
+    /** Keep the existing APK hook entry point when replacing the bridge payload. */
+    public static void traceIncidentPromptV26(Object owner) {
+        captureIncidentPromptV26(owner);
+    }
+
+    private static void incidentTrace(String stage, Object model, String detail) {
+        try {
+            String identity = model == null ? "model=null"
+                    : "id=" + ((Number) invokeObject(model, "b")).longValue()
+                            + " type=" + enumName(invokeObject(model, "p"))
+                            + " model=" + model.getClass().getName();
+            synchronized (STATE_LOCK) {
+                INCIDENT_STAGES.put(stage, INCIDENT_STAGES.getOrDefault(stage, 0L) + 1);
+                String trace = identity + " nativeRoute=" + nativeIncidentRouteRevision + " " + detail;
+                if (!trace.equals(INCIDENT_LAST_TRACE.put(stage, trace))) {
+                    diagnostic(client, clientChannelId, "incident_trace", "stage=" + stage + " " + trace);
+                }
+            }
+        } catch (Throwable error) { incidentFailure("trace:" + stage, error); }
+    }
+
+    private static final class Incident {
+        final long id;
+        final String type;
+        String text;
+        final java.lang.ref.WeakReference<Object> controller;
+        boolean viewSampled;
+        byte[] png = new byte[0];
+        long meters = -1, seconds = -1, metricMs = -1;
+        long routeRevision = -1;
+        Incident(Object owner, Object model) throws Exception {
+            controller = new java.lang.ref.WeakReference<>(owner);
+            id = ((Number) invokeObject(model, "b")).longValue();
+            type = enumName(invokeObject(model, "p"));
+            Object title = invokeObject(model, "A");
+            text = title == null ? "" : String.valueOf(title);
+            try {
+                Object current = invokeObject(requiredField(owner, "W"), "a");
+                if (current != null) {
+                    Object navigation = nativeStatic(current.getClass().getClassLoader(), "cfru", "bs",
+                            new Class<?>[]{current.getClass()}, current);
+                    if (navigation != null) {
+                        routeRevision = ((Number) requiredField(requiredField(
+                                invokeObject(navigation, "d"), "b"), "ab")).longValue();
+                    }
+                }
+            } catch (Throwable error) { incidentFailure("route-association", error); }
+        }
+    }
+
+    /** Start from the real prompt lifecycle; its deferred timer may never complete. */
+    private static void captureIncidentPromptV26(Object owner) {
+        try {
+            Object prompt = requiredField(owner, "n");
+            if (prompt == null || !"bqpn".equals(prompt.getClass().getName())) {
+                incidentTrace("activation_drop", null, "reason=prompt_class prompt="
+                        + (prompt == null ? "null" : prompt.getClass().getName()));
+                return;
+            }
+            Object model = requiredField(prompt, "f");
+            incidentTrace("prompt_start", model, "prompt=" + prompt.getClass().getName());
+            Incident next = new Incident(owner, model);
+            if (next.id < 0) {
+                incidentTrace("activation_drop", model, "reason=negative_native_id");
+                return;
+            }
+            synchronized (STATE_LOCK) {
+                if (activeIncident != null && activeIncident.id == next.id
+                        && activeIncident.controller.get() == owner
+                        && activeIncident.routeRevision == next.routeRevision) {
+                    incidentTrace("activation_drop", model, "reason=already_active_controller");
+                    return;
+                }
+                incidentTrace("activation_enter", model, "source=prompt_start");
+                if (activeIncident != null) publishIncident("end", activeIncident);
+                activeIncident = next;
+                publishIncident("start", next);
+            }
+        } catch (Throwable error) { incidentFailure("activation", error); }
+    }
+
+    /** Retained for existing patched APKs; timer completion cannot activate or revive a prompt. */
+    public static void captureIncidentShownV26(Object callback) {
+        try {
+            incidentTrace("timer_callback", null,
+                    "branch=" + intField(callback, "b") + " activates=false");
+        } catch (Throwable error) { incidentFailure("trace-timer", error); }
+    }
+
+    public static void captureIncidentEndedV26(Object owner) {
+        try {
+            synchronized (STATE_LOCK) {
+                if (activeIncident == null || activeIncident.controller.get() != owner) {
+                    incidentTrace("end_drop", null, "reason=no_matching_controller");
+                    return;
+                }
+                publishIncident("end", activeIncident);
+                activeIncident = null;
+                lastIncident = null;
+            }
+        } catch (Throwable error) { incidentFailure("end", error); }
+    }
+
+    /** Native asynchronous image loading can finish after the prompt is shown. */
+    public static void captureIncidentIconV26(Object viewModel, Object icon) {
+        try {
+            synchronized (STATE_LOCK) {
+                if (activeIncident == null) return;
+                Object owner = activeIncident.controller.get();
+                if (owner == null || requiredField(owner, "f") != viewModel) return;
+                if (requiredField(viewModel, "h") != requiredField(requiredField(owner, "n"), "f")) return;
+                activeIncident.png = incidentIcon(icon);
+                publishIncident("update", activeIncident);
+            }
+        } catch (Throwable error) { incidentFailure("icon", error); }
+    }
+
+    /** The raw observer is also counted when Maps supplies no navigation state. */
+    public static void captureIncidentStateV26(Object aggregate) {
+        try {
+            if (aggregate == null) return;
+            ClassLoader loader = aggregate.getClass().getClassLoader();
+            Object navigation = nativeStatic(loader, "cfru", "bs",
+                    new Class<?>[]{aggregate.getClass()}, aggregate);
+            synchronized (STATE_LOCK) {
+                incidentCalls++;
+                if (navigation == null) {
+                    incidentRouteFreeCalls++;
+                    incidentTrace("state_drop", null, "reason=no_navigation_state");
+                    return;
+                }
+                Object state = invokeObject(navigation, "d");
+                Object route = requiredField(state, "b");
+                nativeIncidentRouteRevision = ((Number) requiredField(route, "ab")).longValue();
+                Object annotations = requiredField(route, "q");
+                if (annotations != lastIncidentAnnotations) {
+                    incidentCameraCount = 0;
+                    Object values = requiredField(annotations, "g");
+                    if (values instanceof Iterable) {
+                        for (Object value : (Iterable<?>) values) {
+                            if (intField(value, "c") != 22) continue;
+                            Object detail = requiredField(value, "d");
+                            Object typeValue = nativeStatic(loader, "cpdz", "a",
+                                    new Class<?>[]{int.class}, intField(detail, "e"));
+                            String type = typeValue == null ? "" : enumName(typeValue);
+                            if (type.contains("CAMERA") || "SPEED_CONTROL_ZONE".equals(type)) incidentCameraCount++;
+                        }
+                    }
+                    lastIncidentAnnotations = annotations;
+                }
+                if (activeIncident == null) {
+                    incidentTrace("state_drop", null, "reason=no_activated_incident");
+                    return;
+                }
+                if (activeIncident.routeRevision >= 0
+                        && activeIncident.routeRevision != nativeIncidentRouteRevision) {
+                    incidentTrace("state_drop", null, "reason=route_changed id=" + activeIncident.id
+                            + " expected=" + activeIncident.routeRevision);
+                    publishIncident("end", activeIncident);
+                    activeIncident = null;
+                    lastIncident = null;
+                    return;
+                }
+                activeIncident.routeRevision = nativeIncidentRouteRevision;
+                Object owner = activeIncident.controller.get();
+                if (owner == null) {
+                    incidentTrace("state_drop", null, "reason=controller_collected id=" + activeIncident.id);
+                    publishIncident("end", activeIncident);
+                    activeIncident = null;
+                    lastIncident = null;
+                    return;
+                }
+                long now = SystemClock.elapsedRealtime();
+                long progress = intField(state, "l") < 0 || intField(state, "l") > intField(route, "K") ? -1
+                        : ((Number) nativeStatic(loader, "bdtj", "a",
+                                new Class<?>[]{state.getClass()}, state)).longValue();
+                Object model = requiredField(requiredField(owner, "n"), "f");
+                // brpi may deliver its first icon before brpm assigns owner.f.
+                if (!activeIncident.viewSampled) {
+                    try {
+                        Object viewModel = requiredField(owner, "f");
+                        if (viewModel != null && requiredField(viewModel, "h") == model) {
+                            activeIncident.viewSampled = true;
+                            try {
+                                Object title = invokeObject(viewModel, "m");
+                                if (title != null && !String.valueOf(title).trim().isEmpty()) {
+                                    activeIncident.text = String.valueOf(title);
+                                }
+                            } catch (Throwable error) { incidentFailure("activation-title", error); }
+                            try {
+                                if (activeIncident.png.length == 0) {
+                                    activeIncident.png = incidentIcon(invokeObject(viewModel, "a"));
+                                }
+                            } catch (Throwable error) { incidentFailure("activation-icon", error); }
+                        }
+                    } catch (Throwable error) { incidentFailure("activation-view", error); }
+                }
+                Object offset = invokeObject(model, "X");
+                long meters = -1, seconds = -1;
+                if (progress >= 0 && booleanField(state, "p") && offset != null
+                        && (intField(offset, "b") & 1) != 0) {
+                    int anchor = intField(offset, "c");
+                    meters = anchor >= progress ? anchor - progress : -1;
+                    if (meters >= 0) {
+                        try {
+                            Object duration = nativeCall(route, "ab", new Class<?>[]{double.class, double.class},
+                                    (double) progress, (double) anchor);
+                            seconds = ((Number) invokeObject(duration, "toSeconds")).longValue();
+                            if (seconds < 0) seconds = -1;
+                        } catch (Throwable error) { incidentFailure("time", error); }
+                    }
+                }
+                activeIncident.meters = meters;
+                activeIncident.seconds = seconds;
+                activeIncident.metricMs = now;
+                publishIncident("update", activeIncident);
+            }
+        } catch (Throwable error) { incidentFailure("state", error); }
+    }
+
+    private static void incidentFailure(String stage, Throwable error) {
+        synchronized (STATE_LOCK) {
+            StringBuilder causes = new StringBuilder(stage);
+            Throwable cause = error;
+            for (int depth = 0; cause != null && depth < 8; depth++, cause = cause.getCause()) {
+                causes.append(" | ").append(cause.getClass().getName()).append(": ").append(cause.getMessage());
+            }
+            String key = diagnosticText(causes.toString(), 768);
+            if (INCIDENT_ERRORS.size() < 16 && INCIDENT_ERRORS.add(key)) {
+                Log.w(TAG, "INCIDENT_FAILED|stage=" + stage, error);
+                diagnostic(client, clientChannelId, "incident_failed", key + "\n" + Log.getStackTraceString(error));
+            }
+        }
+    }
+
+    private static Bundle incidentBundle(String kind, long id, String type, String text, long observed) {
+        Bundle data = baseBundle();
+        data.putString("incidentKind", kind);
+        data.putLong("incidentId", id);
+        data.putString("incidentType", diagnosticText(type, 96));
+        data.putString("incidentText", diagnosticText(text, 1024));
+        data.putLong("incidentSequence", INCIDENT_SEQUENCE.incrementAndGet());
+        data.putLong("sourceElapsedMs", observed);
+        data.putLong("nativeRouteRevision", nativeIncidentRouteRevision);
+        return data;
+    }
+
+    private static void publishIncident(String kind, Incident incident) {
+        incidentTrace("publish:" + kind, null, "id=" + incident.id + " type=" + incident.type
+                + " route=" + incident.routeRevision);
+        Bundle data = incidentBundle(kind, incident.id, incident.type, incident.text, SystemClock.elapsedRealtime());
+        data.putLong("metricElapsedMs", incident.metricMs);
+        data.putLong("nativeRouteRevision", incident.routeRevision);
+        data.putBoolean("incidentActive", !"end".equals(kind));
+        data.putLong("meters", incident.meters);
+        data.putLong("seconds", incident.seconds);
+        data.putByteArray("incidentPng", incident.png);
+        lastIncident = "end".equals(kind) ? null : new Bundle(data);
+        send(MESSAGE_INCIDENT, data);
+    }
+
+    private static void replayIncident(Messenger recipient) {
+        synchronized (STATE_LOCK) {
+            if (lastIncident == null) return;
+            Bundle data = new Bundle(lastIncident);
+            data.putString("channelId", clientChannelId);
+            data.putString("incidentKind", "start");
+            data.putLong("incidentSequence", INCIDENT_SEQUENCE.incrementAndGet());
+            send(recipient, MESSAGE_INCIDENT, data);
+        }
+    }
+
+    private static void incidentCoverage() {
+        synchronized (STATE_LOCK) {
+            long now = SystemClock.elapsedRealtime();
+            if (now - lastIncidentCoverageMs < 10_000L) return;
+            lastIncidentCoverageMs = now;
+            Bundle data = incidentBundle("coverage", -1, "", "", now);
+            data.putLong("observerCalls", incidentCalls);
+            data.putLong("routeFreeCalls", incidentRouteFreeCalls);
+            data.putInt("cameraCount", incidentCameraCount);
+            data.putInt("errorTypes", INCIDENT_ERRORS.size());
+            data.putString("incidentStages", diagnosticText(INCIDENT_STAGES.toString(), 1024));
+            send(MESSAGE_INCIDENT, data);
+        }
+    }
+
+    private static Object nativeStatic(ClassLoader loader, String owner, String name,
+            Class<?>[] types, Object... args) throws Exception {
+        Method method = Class.forName(owner, false, loader).getDeclaredMethod(name, types);
+        method.setAccessible(true);
+        return method.invoke(null, args);
+    }
+
+    private static Object nativeCall(Object target, String name, Class<?>[] types,
+            Object... args) throws Exception {
+        Method method = target.getClass().getMethod(name, types);
+        method.setAccessible(true);
+        return method.invoke(target, args);
+    }
+
+    private static byte[] incidentIcon(Object icon) throws Exception {
+        Context context = applicationContext;
+        if (icon == null || context == null) return new byte[0];
+        Object value = nativeCall(icon, "a", new Class<?>[]{Context.class}, context);
+        if (!(value instanceof Drawable)) return new byte[0];
+        Drawable drawable = (Drawable) value;
+        Rect bounds = new Rect(drawable.getBounds());
+        Bitmap bitmap = Bitmap.createBitmap(80, 80, Bitmap.Config.ARGB_8888);
+        try {
+            drawable.setBounds(0, 0, 80, 80);
+            drawable.draw(new Canvas(bitmap));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out);
+            return out.toByteArray();
+        } finally {
+            drawable.setBounds(bounds);
+            bitmap.recycle();
+        }
+    }
 
     private static volatile Messenger client;
     private static volatile IBinder clientBinder;
@@ -94,7 +452,7 @@ public final class NavInfoLogger {
     private static String lastSpeedUnit = "";
     private static boolean speedReflectionErrorLogged;
 
-    static {
+    private static void startWorkers() {
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
@@ -130,6 +488,7 @@ public final class NavInfoLogger {
                             Bundle data = baseBundle(snapshot.epoch, snapshot.active);
                             data.putInt("capabilities", capabilities());
                             send(MESSAGE_HEARTBEAT, data);
+                            incidentCoverage();
                         }
                     } catch (InterruptedException ignored) {
                         Thread.currentThread().interrupt();
@@ -149,14 +508,65 @@ public final class NavInfoLogger {
     private NavInfoLogger() {
     }
 
+    /** Runs from the Maps Application, before any HUD registration or route. */
+    public static synchronized void initialize(Context context) {
+        if (applicationContext != null || context == null) return;
+        try {
+            Context app = context.getApplicationContext();
+            if (app == null) return;
+            String processName = null;
+            if (android.os.Build.VERSION.SDK_INT >= 28) {
+                processName = android.app.Application.getProcessName();
+            } else {
+                android.app.ActivityManager manager = app.getSystemService(android.app.ActivityManager.class);
+                java.util.List<android.app.ActivityManager.RunningAppProcessInfo> processes =
+                        manager == null ? null : manager.getRunningAppProcesses();
+                if (processes != null) for (android.app.ActivityManager.RunningAppProcessInfo process : processes) {
+                    if (process.pid == android.os.Process.myPid()) processName = process.processName;
+                }
+            }
+            if (!app.getApplicationInfo().processName.equals(processName)) return;
+            applicationContext = app;
+            startWorkers();
+            announceReady("initialized");
+        } catch (Throwable error) {
+            Log.e(TAG, "INITIALIZE_FAILED", error);
+        }
+    }
+
+    private static void announceReady(String reason) {
+        Context app = applicationContext;
+        if (app == null) return;
+        try {
+            PendingIntent identity = PendingIntent.getBroadcast(app, 91,
+                    new Intent("com.bydhud.gmapsbridge.PRODUCER_IDENTITY").setPackage(app.getPackageName()),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Intent ready = new Intent(ACTION_READY).setPackage(CLIENT_PACKAGE)
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+                    .putExtra(EXTRA_IDENTITY, identity)
+                    .putExtra(EXTRA_PROTOCOL_VERSION, PROTOCOL_VERSION)
+                    .putExtra("producerEpoch", PROCESS_EPOCH)
+                    .putExtra("readySequence", NEXT_READY_SEQUENCE.incrementAndGet())
+                    .putExtra("reason", reason);
+            app.sendBroadcast(ready);
+            Log.i(TAG, "READY_SENT|reason=" + reason + "|epoch=" + PROCESS_EPOCH);
+        } catch (Throwable error) {
+            Log.e(TAG, "READY_FAILED|reason=" + reason, error);
+        }
+    }
+
     /** Called at the exported stock receiver entry before it starts the requested channel. */
     public static void registerClient(Context context, Intent intent) {
         if (context == null || intent == null) {
             Log.w(TAG, "REGISTER_IGNORED|reason=null_context_or_intent");
             return;
         }
-        applicationContext = context.getApplicationContext();
-        com.bydhud.navexport.GoogleRouteExport.init(applicationContext);
+        initialize(context);
+        try {
+            com.bydhud.navexport.GoogleRouteExport.init(applicationContext);
+        } catch (Throwable error) {
+            Log.e(TAG, "ROUTE_EXPORT_INITIALIZE_FAILED", error);
+        }
         Messenger diagnosticClient = null;
         String diagnosticChannel = "";
         try {
@@ -244,13 +654,19 @@ public final class NavInfoLogger {
     public static void log(Object message) {
         Event replaced = null;
         long eventSequence = -1L;
+        ManeuverTime maneuverTime = null;
+        if (message != null && message == FRAME_MANEUVER_MESSAGE.get()) {
+            maneuverTime = FRAME_MANEUVER_TIME.get();
+            FRAME_MANEUVER_TIME.remove();
+            FRAME_MANEUVER_MESSAGE.remove();
+        }
         synchronized (STATE_LOCK) {
             if (!routeActive) return;
             ModelToken model = FRAME_MODEL.get();
             FRAME_MODEL.remove();
             Event event = new Event(
                     NEXT_SEQUENCE.incrementAndGet(), SystemClock.elapsedRealtime(),
-                    STATE_EPOCH.get(), message, model);
+                    STATE_EPOCH.get(), message, model, maneuverTime);
             eventSequence = event.sequence;
             // Keep the latest event for a client which registers after the producer
             // emitted it. Replay is published by the single worker only after its
@@ -276,11 +692,62 @@ public final class NavInfoLogger {
             epoch = STATE_EPOCH.get();
         }
         sendControl(MESSAGE_START, "start", className(session), epoch, true);
+        announceReady("route_start");
     }
 
     /** Clears the model token at the 26.30 producer-frame boundary. */
     public static void beginFrameCaptureV26() {
         FRAME_MODEL.remove();
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
+    }
+
+    public static void bindFrameManeuverTimeV26(Object message) {
+        if (FRAME_MANEUVER_TIME.get() != null) FRAME_MANEUVER_MESSAGE.set(message);
+    }
+
+    public static void beginManeuverTimeV26(Object raw) {
+        CONVERTING_MANEUVER_TIME.remove();
+        try {
+            if (raw == null || (intField(raw, "b") & 0x408) != 0x408) return;
+            int seconds = intField(raw, "k");
+            if (seconds >= 0) {
+                CONVERTING_MANEUVER_TIME.set(new ManeuverTime(
+                        null, seconds, SystemClock.elapsedRealtime(), -1L));
+            }
+        } catch (Exception error) {
+            reportManeuverTimeFailure(error);
+        }
+    }
+
+    public static void attachManeuverTimeV26(Object state) {
+        ManeuverTime conversion = CONVERTING_MANEUVER_TIME.get();
+        CONVERTING_MANEUVER_TIME.remove();
+        if (state == null || conversion == null) return;
+        synchronized (NATIVE_MANEUVER_TIMES) {
+            if (NATIVE_MANEUVER_TIMES.size() == 32) NATIVE_MANEUVER_TIMES.removeFirst();
+            NATIVE_MANEUVER_TIMES.addLast(new ManeuverTime(
+                    state, conversion.seconds, conversion.observedMs, -1L));
+        }
+    }
+
+    private static void captureFrameManeuverTimeV26(Object state, RouteSnapshot snapshot) {
+        FRAME_MANEUVER_TIME.remove();
+        if (!snapshot.active || state == null) return;
+        synchronized (NATIVE_MANEUVER_TIMES) {
+            for (ManeuverTime candidate : NATIVE_MANEUVER_TIMES) {
+                if (candidate.state.get() != state) continue;
+                FRAME_MANEUVER_TIME.set(new ManeuverTime(
+                        null, candidate.seconds, candidate.observedMs, snapshot.epoch));
+                return;
+            }
+        }
+    }
+
+    private static synchronized void reportManeuverTimeFailure(Exception error) {
+        if (maneuverTimeErrorLogged) return;
+        maneuverTimeErrorLogged = true;
+        Log.w(TAG, "maneuver time capture failed", error);
     }
 
     /** Captures the background-live 26.30 step model before payload production. */
@@ -445,8 +912,15 @@ public final class NavInfoLogger {
 
     /** Maps 26.30 successor of captureSpeedLimitState. */
     public static void captureSpeedLimitStateV26(Object aggregateState) {
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
         if (aggregateState == null) return;
         RouteSnapshot snapshot = routeSnapshot();
+        try {
+            captureFrameManeuverTimeV26(invokeObject(aggregateState, "d"), snapshot);
+        } catch (Exception error) {
+            reportManeuverTimeFailure(error);
+        }
         synchronized (STATE_LOCK) {
             if (routeActive && snapshot.epoch == STATE_EPOCH.get()) {
                 com.bydhud.navexport.GoogleRouteExport.capture(aggregateState);
@@ -553,6 +1027,7 @@ public final class NavInfoLogger {
                         clientBinder = binder;
                         clientDeathRecipient = deathRecipient;
                         published = true;
+                        replayIncident(candidate);
                         Event pending = PENDING_FRAME_FOR_REPLAY.get();
                         if (pending != null && pending.epoch == snapshot.epoch) {
                             synchronized (FRAME_SIGNAL) {
@@ -870,6 +1345,10 @@ public final class NavInfoLogger {
         Bundle data = baseBundle(event.epoch, true);
         data.putLong("sequence", event.sequence);
         data.putLong("sourceElapsedMs", event.elapsedMs);
+        if (event.maneuverTime != null && event.maneuverTime.epoch == event.epoch) {
+            data.putInt("maneuverSeconds", event.maneuverTime.seconds);
+            data.putLong("maneuverTimeElapsedMs", event.maneuverTime.observedMs);
+        }
         data.putString("case", clean(String.valueOf(caseValue)));
         data.putString("messageClass", className(message));
         data.putString("payloadClass", className(payload));
@@ -981,7 +1460,8 @@ public final class NavInfoLogger {
     }
 
     private static int capabilities() {
-        return CAP_STATE_REPLAY | CAP_HEARTBEAT | CAP_BITMAP_GENERATION | CAP_ROUTE_GENERATION;
+        return CAP_STATE_REPLAY | CAP_HEARTBEAT | CAP_BITMAP_GENERATION | CAP_ROUTE_GENERATION
+                | CAP_READY_EVENTS | CAP_INCIDENTS;
     }
 
     private static boolean send(int what, Bundle data) {
@@ -1011,8 +1491,10 @@ public final class NavInfoLogger {
     }
 
     private static void clearClient(String reason, IBinder expectedBinder) {
+        boolean hadClient;
         synchronized (CLIENT_LOCK) {
             if (expectedBinder != null && clientBinder != expectedBinder) return;
+            hadClient = clientBinder != null;
             unlinkCurrentClientLocked();
             client = null;
             clientBinder = null;
@@ -1020,15 +1502,27 @@ public final class NavInfoLogger {
             clientChannelId = "";
         }
         Log.i(TAG, "CLIENT_DISCONNECTED|reason=" + clean(reason));
+        if (hadClient && ("binder_died".equals(reason) || "send_failed".equals(reason))) {
+            announceReady("client_lost:" + reason);
+        }
     }
 
     private static void resetTransientState() {
+        activeIncident = null;
+        INCIDENT_STAGES.clear();
+        INCIDENT_LAST_TRACE.clear();
+        lastIncident = null;
+        lastIncidentAnnotations = null;
+        incidentCameraCount = 0;
+        nativeIncidentRouteRevision = -1;
         com.bydhud.navexport.GoogleRouteExport.clear();
         STATE_EPOCH.incrementAndGet();
         LATEST_FRAME.set(null);
         LAST_FRAME_FOR_REPLAY.set(null);
         PENDING_FRAME_FOR_REPLAY.set(null);
         FRAME_MODEL.remove();
+        FRAME_MANEUVER_TIME.remove();
+        FRAME_MANEUVER_MESSAGE.remove();
         routeActive = false;
         synchronized (BITMAP_LOCK) {
             lastManeuverName = "";
@@ -1268,13 +1762,30 @@ public final class NavInfoLogger {
         final long epoch;
         final Object message;
         final ModelToken model;
+        final ManeuverTime maneuverTime;
 
-        Event(long sequence, long elapsedMs, long epoch, Object message, ModelToken model) {
+        Event(long sequence, long elapsedMs, long epoch, Object message, ModelToken model,
+                ManeuverTime maneuverTime) {
             this.sequence = sequence;
             this.elapsedMs = elapsedMs;
             this.epoch = epoch;
             this.message = message;
             this.model = model;
+            this.maneuverTime = maneuverTime;
+        }
+    }
+
+    private static final class ManeuverTime {
+        final java.lang.ref.WeakReference<Object> state;
+        final int seconds;
+        final long observedMs;
+        final long epoch;
+
+        ManeuverTime(Object state, int seconds, long observedMs, long epoch) {
+            this.state = new java.lang.ref.WeakReference<>(state);
+            this.seconds = seconds;
+            this.observedMs = observedMs;
+            this.epoch = epoch;
         }
     }
 

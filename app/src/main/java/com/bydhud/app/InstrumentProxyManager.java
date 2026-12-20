@@ -85,6 +85,9 @@ final class InstrumentProxyManager {
     private final ExecutorService shellControls = newShellCallExecutor("BydHudShellControl");
     private final ExecutorService shellBulk = newShellCallExecutor("BydHudShellBulk");
     private final Map<String, Future<?>> pendingShellCalls = new ConcurrentHashMap<>();
+    private final Object shellRecoveryLock = new Object();
+    private long shellRecoveryRevision;
+    private final CopyOnWriteArrayList<Runnable> shellRecoveryListeners = new CopyOnWriteArrayList<>();
     private ExecutorService calls;
     private long callEpoch;
     private long navigationOutputGeneration;
@@ -108,6 +111,9 @@ final class InstrumentProxyManager {
     private PendingTerminalGuidanceClear deferredTerminalClear;
     private PendingTrafficLight pendingTrafficLight;
     private PendingTrafficLight deferredTrafficLight;
+    private boolean liveLightClearPending;
+    private ResultCallback liveLightClearCallback;
+    private long liveLightWriteGeneration = -1L;
     private boolean trafficLightScheduled;
     private boolean trafficLightBarrierActive;
     private long trafficLightBarrierToken;
@@ -165,6 +171,7 @@ final class InstrumentProxyManager {
     private CapabilityMode capabilityMode = CapabilityMode.NONE;
     private boolean directFidCapable;
     private boolean trafficLightCapable;
+    private boolean cruiseLightCapable;
     private boolean nativeSpeedCapable;
     private boolean navigationOutputReady;
     private boolean clusterDebugOutputReady;
@@ -338,6 +345,7 @@ final class InstrumentProxyManager {
                     .put("clusterDebugOutputReady", current.clusterDebugOutputReady)
                     .put("directFidCapable", current.directFidCapable)
                     .put("trafficLightCapable", current.trafficLightCapable)
+                    .put("cruiseLightCapable", current.cruiseLightCapable)
                     .put("nativeSpeedCapable", current.nativeSpeedCapable)
                     .put("lastResult", new JSONObject().put("status", "unsupported")
                             .put("reason", "not_recorded"))
@@ -608,6 +616,45 @@ final class InstrumentProxyManager {
         if (listener != null) unavailableListeners.addIfAbsent(listener);
     }
 
+    long shellRecoveryRevision() {
+        synchronized (shellRecoveryLock) { return shellRecoveryRevision; }
+    }
+
+    void awaitShellRecovery(long observedRevision) throws InterruptedException {
+        synchronized (shellRecoveryLock) {
+            while (shellRecoveryRevision == observedRevision) shellRecoveryLock.wait();
+        }
+    }
+
+    void addShellRecoveryListener(Runnable listener) {
+        if (listener != null) shellRecoveryListeners.addIfAbsent(listener);
+    }
+
+    private void signalShellRecovery() {
+        synchronized (shellRecoveryLock) {
+            shellRecoveryRevision++;
+            shellRecoveryLock.notifyAll();
+        }
+        for (Runnable listener : shellRecoveryListeners) {
+            try { listener.run(); }
+            catch (RuntimeException error) {
+                log(FailureDiagnostics.format(error, "shell-recovery", "listener"));
+            }
+        }
+    }
+
+    private final class RetainedShellCall<T> extends FutureTask<T> {
+        private volatile boolean unconfirmed;
+        RetainedShellCall(Callable<T> call) { super(call); }
+        void markUnconfirmed() {
+            unconfirmed = true;
+            if (isDone()) signalShellRecovery();
+        }
+        @Override protected void done() {
+            if (unconfirmed) signalShellRecovery();
+        }
+    }
+
     /** Invalidates queued status/guidance work and completes after prior calls drain. */
     void fenceNavigationOutput(Runnable onFenced) {
         PendingGuidance pending;
@@ -707,15 +754,40 @@ final class InstrumentProxyManager {
                 "superseded by navigation output policy change");
     }
 
+    long navigationStatusGeneration(boolean requireRead) {
+        synchronized (lock) {
+            return state == State.READY && navigationOutputReady && !shanghaiSuspended
+                    && (!requireRead || directFidCapable)
+                    && proxy != null && proxyBinder != null && proxyBinder.isBinderAlive()
+                    ? generation : -1L;
+        }
+    }
+
+    void readNavigationStatus(long expectedGeneration, BooleanSupplier admitted,
+            ResultCallback callback) {
+        long outputGeneration = navigationOutputGenerationSnapshot();
+        submitCall("navigation_status_read", callback, (current, currentGeneration) ->
+                currentGeneration == expectedGeneration
+                        && navigationStatusGeneration(true) == expectedGeneration
+                        && isNavigationOutputGenerationCurrent(outputGeneration)
+                        && admitted.getAsBoolean()
+                        ? current.readNavigationStatus(currentGeneration)
+                        : staleNavigationOutputResult());
+    }
+
     void sendNavigationStatus(int status, ResultCallback callback) {
+        sendNavigationStatus(status, null, callback);
+    }
+
+    void sendNavigationStatus(int status, BooleanSupplier admitted, ResultCallback callback) {
         if (!InstrumentProxyContract.validStatus(status)) {
             deliver(callback, Result.unavailable("invalid navigation status"));
             return;
         }
         long outputGeneration = navigationOutputGenerationSnapshot();
         submitCall("navigation_status", callback,
-                (current, currentGeneration) -> isNavigationOutputGenerationCurrent(
-                        outputGeneration)
+                (current, currentGeneration) -> isNavigationOutputGenerationCurrent(outputGeneration)
+                        && (admitted == null || admitted.getAsBoolean())
                         ? current.sendNavigationStatus(currentGeneration, status)
                         : staleNavigationOutputResult());
     }
@@ -848,16 +920,140 @@ final class InstrumentProxyManager {
             sendTrafficLightClear(reason, callback);
             return;
         }
-        if (!trafficLightCapabilityAvailable()) {
-            deliver(callback, Result.unavailable("traffic-light capability unavailable"));
+        enqueueTrafficLight(new PendingTrafficLight(sampleIndex, null, -1L,
+                preserveText(reason), callback));
+    }
+
+    boolean sendLiveManeuverLight(int state, int direction, int digits, ResultCallback callback) {
+        final long expectedGeneration;
+        synchronized (lock) {
+            if (!trafficLightCapabilityAvailable()) return false;
+            expectedGeneration = generation;
+        }
+        enqueueTrafficLight(new PendingTrafficLight(0, new int[]{state, direction, digits},
+                expectedGeneration, "live-maneuver", callback));
+        return true;
+    }
+
+    boolean sendLiveCruiseLights(int[] values, ResultCallback callback) {
+        if (!CruiseTrafficLight.validValues(values)) {
+            deliver(callback, Result.unavailable("invalid cruise traffic-light frame"));
+            return false;
+        }
+        final long expectedGeneration;
+        synchronized (lock) {
+            if (!cruiseLightCapabilityAvailable()) return false;
+            expectedGeneration = generation;
+        }
+        enqueueTrafficLight(new PendingTrafficLight(0, values.clone(), expectedGeneration,
+                "live-cruise", callback));
+        return true;
+    }
+
+    void clearLiveManeuverLight(ResultCallback callback) {
+        final boolean ready;
+        synchronized (lock) {
+            ready = trafficLightCapabilityAvailable() || cruiseLightCapabilityAvailable();
+        }
+        final ExecutorService executor;
+        final long epoch;
+        synchronized (callLock) {
+            if (pendingTrafficLight != null && pendingTrafficLight.live != null) {
+                pendingTrafficLight = null;
+            }
+            if (deferredTrafficLight != null && deferredTrafficLight.live != null) {
+                deferredTrafficLight = null;
+            }
+            if (!ready) {
+                deliver(callback, Result.unavailable("live maneuver traffic-light helper not ready"));
+                return;
+            }
+            if (liveLightClearPending) {
+                deliver(callback, Result.unavailable("live maneuver traffic-light clear already pending"));
+                return;
+            }
+            executor = calls;
+            epoch = callEpoch;
+            if (executor == null) {
+                deliver(callback, Result.unavailable("proxy call worker unavailable"));
+                return;
+            }
+            liveLightClearPending = true;
+            liveLightClearCallback = callback;
+        }
+        if (!enqueueCall(executor, () -> {
+            synchronized (callLock) {
+                if (epoch != callEpoch || !liveLightClearPending) return;
+            }
+            executeCall("traffic_light_clear:live-maneuver",
+                    result -> finishLiveManeuverLightClear(epoch, callback, result),
+                    this::clearDispatchedManeuverLight);
+        })) {
+            finishLiveManeuverLightClear(epoch, callback,
+                    Result.unavailable("proxy call worker unavailable"));
+        }
+    }
+
+    private Bundle clearDispatchedManeuverLight(IInstrumentNavigationProxy current,
+            long currentGeneration) throws RemoteException {
+        synchronized (lock) {
+            if (liveLightWriteGeneration < 0) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(), "");
+            }
+            if (currentGeneration != liveLightWriteGeneration) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                        "cleanup of retired traffic-light ownership is unconfirmed",
+                        true, "retired_live_light_generation");
+            }
+        }
+        Bundle navigation = current.sendLiveManeuverLight(currentGeneration, 0, 0, 0);
+        Bundle cruise = current.sendLiveCruiseLights(currentGeneration, CruiseTrafficLight.clearValues());
+        if (navigation == null || cruise == null) {
+            return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                    "live traffic-light cleanup returned no result");
+        }
+        List<InstrumentProxyContract.Operation> operations = new ArrayList<>(InstrumentProxyContract.operations(navigation));
+        operations.addAll(InstrumentProxyContract.operations(cruise));
+        String error = InstrumentProxyContract.error(navigation);
+        String cruiseError = InstrumentProxyContract.error(cruise);
+        if (!cruiseError.isEmpty()) error += (error.isEmpty() ? "" : "; cruise: ") + cruiseError;
+        boolean skipped = InstrumentProxyContract.intentionallySkipped(navigation)
+                || InstrumentProxyContract.intentionallySkipped(cruise);
+        Bundle cleared = InstrumentProxyContract.operationResult(operations, error, skipped,
+                skipped ? InstrumentProxyContract.skipReason(navigation) + " "
+                        + InstrumentProxyContract.skipReason(cruise) : "");
+        if (cleared != null && InstrumentProxyContract.error(cleared).isEmpty()
+                && !InstrumentProxyContract.intentionallySkipped(cleared)) {
+            synchronized (lock) {
+                if (liveLightWriteGeneration == currentGeneration) liveLightWriteGeneration = -1;
+            }
+        }
+        return cleared;
+    }
+
+    private void finishLiveManeuverLightClear(long epoch, ResultCallback callback, Result result) {
+        synchronized (callLock) {
+            if (epoch != callEpoch || !liveLightClearPending) return;
+            liveLightClearPending = false;
+            liveLightClearCallback = null;
+        }
+        deliver(callback, result);
+    }
+
+    private void enqueueTrafficLight(PendingTrafficLight next) {
+        if (!(next.live != null && next.live.length == 9
+                ? cruiseLightCapabilityAvailable() : trafficLightCapabilityAvailable())) {
+            deliver(next.callback, Result.unavailable("traffic-light capability unavailable"));
             return;
         }
         PendingTrafficLight superseded;
         ExecutorService executor = null;
         boolean deferredPath;
         synchronized (callLock) {
-            PendingTrafficLight next = new PendingTrafficLight(sampleIndex,
-                    preserveText(reason), callback);
+            if (next.live != null && liveLightClearPending) {
+                deliver(next.callback, Result.unavailable("waiting for live traffic-light clear"));
+                return;
+            }
             deferredPath = trafficLightBarrierActive;
             if (deferredPath) {
                 superseded = deferredTrafficLight;
@@ -883,9 +1079,18 @@ final class InstrumentProxyManager {
 
     private boolean trafficLightCapabilityAvailable() {
         synchronized (lock) {
-            return state == State.READY && proxy != null && navigationOutputReady
-                    && trafficLightCapable;
+            return state == State.READY && proxy != null && trafficLightCapable;
         }
+    }
+
+    private boolean cruiseLightCapabilityAvailable() {
+        synchronized (lock) {
+            return state == State.READY && proxy != null && cruiseLightCapable;
+        }
+    }
+
+    boolean liveLightAvailable(boolean cruise) {
+        return cruise ? cruiseLightCapabilityAvailable() : trafficLightCapabilityAvailable();
     }
 
     private void sendTrafficLightClear(String reason, ResultCallback callback) {
@@ -977,8 +1182,35 @@ final class InstrumentProxyManager {
         }
         if (request == null) return;
         executeCall("traffic_light:" + request.reason, request.callback,
-                (current, currentGeneration) -> current.sendHudCheckTrafficLight(
-                        currentGeneration, request.sampleIndex));
+                (current, currentGeneration) -> request.live == null
+                        ? current.sendHudCheckTrafficLight(currentGeneration, request.sampleIndex)
+                        : dispatchLiveManeuverLight(current, currentGeneration, request));
+    }
+
+    private Bundle dispatchLiveManeuverLight(IInstrumentNavigationProxy current,
+            long currentGeneration, PendingTrafficLight request) throws RemoteException {
+        final long previousOwnership;
+        synchronized (lock) {
+            if (request.generation != currentGeneration || proxy != current || generation != currentGeneration) {
+                return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                        "", true, "stale_live_light_generation");
+            }
+            previousOwnership = liveLightWriteGeneration;
+            liveLightWriteGeneration = currentGeneration;
+        }
+        Bundle result = request.live.length == 9
+                ? current.sendLiveCruiseLights(currentGeneration, request.live)
+                : current.sendLiveManeuverLight(currentGeneration,
+                        request.live[0], request.live[1], request.live[2]);
+        if (result != null && InstrumentProxyContract.operations(result).isEmpty()) {
+            // A rejection before Bodywork does not replace an earlier, possibly dirty generation.
+            synchronized (lock) {
+                if (liveLightWriteGeneration == currentGeneration) {
+                    liveLightWriteGeneration = previousOwnership;
+                }
+            }
+        }
+        return result;
     }
 
     private void failPendingTrafficLight(String reason) {
@@ -1308,6 +1540,53 @@ final class InstrumentProxyManager {
         });
     }
 
+    // Called on the dashboard worker; uses the existing authenticated helper and call queue.
+    Result setNaviautoLayout(int operation, BooleanSupplier current) throws InterruptedException {
+        if (operation != 1 && operation != 2 && operation != 4) {
+            return Result.unavailable("naviauto ordinary-meter operation unsupported: " + operation);
+        }
+        ensureStarted("naviauto-layout");
+        long expectedGeneration;
+        while (true) {
+            if (!current.getAsBoolean()) return Result.unavailable("naviauto layout request cancelled");
+            synchronized (lock) {
+                long remaining = startupDeadlineAtMs - SystemClock.elapsedRealtime();
+                if (state == State.STARTING && remaining > 0L) {
+                    lock.wait(Math.min(remaining, 100L));
+                    continue;
+                }
+                if (state != State.READY || proxy == null || proxyBinder == null
+                        || !proxyBinder.isBinderAlive()) {
+                    return Result.unavailable("naviauto layout helper unavailable: " + state + " stage=" + startStage);
+                }
+                expectedGeneration = generation;
+                break;
+            }
+        }
+        long deadline = SystemClock.elapsedRealtime() + NaviautoLayout.TIMEOUT_MS;
+        long responseDeadline = deadline + NaviautoLayout.RESPONSE_TIMEOUT_MS - NaviautoLayout.TIMEOUT_MS;
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Result> reply = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean waiting = new java.util.concurrent.atomic.AtomicBoolean(true);
+        try {
+            submitCall("naviauto_layout", result -> { reply.set(result); done.countDown(); },
+                    (remote, requestGeneration) -> {
+                        if (!waiting.get() || requestGeneration != expectedGeneration
+                                || !current.getAsBoolean() || SystemClock.elapsedRealtime() >= deadline) {
+                            return InstrumentProxyContract.operationResult(Collections.emptyList(),
+                                    "naviauto layout cancelled before dispatch");
+                        }
+                        return remote.setNaviautoLayout(requestGeneration, operation, deadline);
+                    });
+            long remaining = responseDeadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0L || !done.await(remaining, TimeUnit.MILLISECONDS)) {
+                return Result.unavailable("naviauto layout outcome unconfirmed after "
+                        + NaviautoLayout.RESPONSE_TIMEOUT_MS + "ms");
+            }
+            return reply.get();
+        } finally { waiting.set(false); }
+    }
+
     private void executeAllowedCall(
             String operation, ResultCallback callback, RemoteCall remoteCall) {
         IInstrumentNavigationProxy current;
@@ -1325,14 +1604,25 @@ final class InstrumentProxyManager {
             currentGeneration = generation;
             if (isClusterDebugOperation(operation)) {
                 outputReady = clusterDebugOutputReady;
+            } else if (isLiveTrafficLightOperation(operation)) {
+                outputReady = state == State.READY && clusterDebugOutputReady
+                        && ("traffic_light_clear:live-maneuver".equals(operation)
+                            ? trafficLightCapable || cruiseLightCapable
+                            : "traffic_light:live-cruise".equals(operation)
+                                ? cruiseLightCapable : trafficLightCapable);
+            } else if (isTrafficLightOperation(operation)) {
+                outputReady = navigationOutputReady && directFidCapable && trafficLightCapable;
             } else {
                 outputReady = navigationOutputReady || operation.startsWith("native_speed:")
-                        || ("vehicle_power".equals(operation) && state == State.READY);
+                        || (("vehicle_power".equals(operation) || "naviauto_layout".equals(operation))
+                            && state == State.READY);
             }
         }
         if (!outputReady) {
             deliver(callback, Result.unavailable(isClusterDebugOperation(operation)
                     ? "ClusterDebug shell output unavailable"
+                    : isTrafficLightOperation(operation)
+                    ? "traffic-light output capability unavailable"
                     : "navigation output capability unavailable"));
             return;
         }
@@ -1354,15 +1644,21 @@ final class InstrumentProxyManager {
         worker.schedule(
                 () -> handleCallTimeout(operationId, currentGeneration,
                         currentBinder, epoch, operation),
-                CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                "naviauto_layout".equals(operation) ? NaviautoLayout.WATCHDOG_TIMEOUT_MS : CALL_TIMEOUT_MS,
+                TimeUnit.MILLISECONDS);
         Result result;
         try {
             result = Result.from(remoteCall.invoke(current, currentGeneration));
         } catch (RemoteException | RuntimeException error) {
-            result = Result.unavailable("vehicle_power".equals(operation)
+            result = Result.unavailable(operation.startsWith("navigation_status")
+                    || "naviauto_layout".equals(operation)
+                    ? FailureDiagnostics.format(error, operation, "IPC")
+                    : "vehicle_power".equals(operation)
                     ? "vehicle_power IPC: " + Log.getStackTraceString(error)
                     : isClusterDebugOperation(operation)
-                            ? describeClusterDebugFailure(operation, error) : describe(error));
+                            ? describeClusterDebugFailure(operation, error)
+                    : isTrafficLightOperation(operation)
+                            ? FailureDiagnostics.format(error, "traffic-light", operation) : describe(error));
             handleCallFailure(currentGeneration, currentBinder, error);
         }
         boolean currentResult;
@@ -1444,6 +1740,7 @@ final class InstrumentProxyManager {
         ExecutorService previous;
         ResultCallback activeCallback;
         ResultCallback powerCallback;
+        ResultCallback liveLightCallback;
         PendingGuidance pending;
         PendingGuidance deferred;
         PendingTrafficLight trafficPending;
@@ -1502,6 +1799,9 @@ final class InstrumentProxyManager {
             trafficPending = pendingTrafficLight;
             pendingTrafficLight = null;
             trafficLightScheduled = false;
+            liveLightClearPending = false;
+            liveLightCallback = liveLightClearCallback;
+            liveLightClearCallback = null;
             if (trafficLightBarrierActive) {
                 resetTrafficLightCallbacks = new ArrayList<>(trafficLightClearCallbacks);
                 trafficLightClearCallbacks.clear();
@@ -1517,6 +1817,9 @@ final class InstrumentProxyManager {
         // Generic queued work is discarded by shutdownNow even before it becomes active.
         if (powerCallback != null) {
             deliver(powerCallback, Result.unavailable("vehicle power read cancelled: " + safe(reason)));
+        }
+        if (liveLightCallback != null) {
+            deliver(liveLightCallback, Result.unavailable("live traffic-light clear cancelled: " + safe(reason)));
         }
         if (activeCallback != null && !activeTerminal) {
             deliver(activeCallback, Result.unavailable("proxy reset: " + safe(reason)));
@@ -1630,6 +1933,7 @@ final class InstrumentProxyManager {
             InstrumentProxyStore.Identity staleIdentity = helperIdentitySnapshot();
             LocalAdbBridge.ShellResult cleanup =
                     LocalAdbBridge.stopInstrumentProxy(context, staleIdentity);
+            if (deferLaunch(requestGeneration, cleanup)) return;
             if (!cleanup.success()) {
                 failStart(requestGeneration,
                         "stale cleanup exit=" + cleanup.exitCode, false);
@@ -1672,6 +1976,7 @@ final class InstrumentProxyManager {
                 }
                 return;
             }
+            if (deferLaunch(requestGeneration, result)) return;
             if (!result.success()) {
                 failStart(requestGeneration,
                         "launch exit=" + result.exitCode, result.exitCode != 126);
@@ -1691,6 +1996,20 @@ final class InstrumentProxyManager {
         }
     }
 
+    // Keep the original generation and startup deadline. launch rechecks both ownership and demand.
+    private boolean deferLaunch(long requestGeneration, LocalAdbBridge.ShellResult result) {
+        if (!result.deferred()) return false;
+        synchronized (lock) {
+            if (generation != requestGeneration || state != State.STARTING) return true;
+            String requestNonce = nonce;
+            String requestToken = launchToken;
+            log("startup deferred generation=" + generation + " stage=" + startStage);
+            LocalAdbBridge.afterForegroundAuthorization(this, () ->
+                    worker.execute(() -> launch(requestGeneration, requestNonce, requestToken)));
+        }
+        return true;
+    }
+
     private boolean observeStartStage(long requestGeneration, String stage) {
         synchronized (lock) {
             if (shanghaiSuspended || !runtimeActive || state != State.STARTING
@@ -1708,6 +2027,7 @@ final class InstrumentProxyManager {
         if (InstrumentProxyStore.legacyMigrationComplete(context, appUid)) return true;
         LocalAdbBridge.ShellResult result =
                 LocalAdbBridge.stopLegacyInstrumentProxy(context, appUid);
+        if (deferLaunch(requestGeneration, result)) return false;
         if (!result.success()) {
             failStart(requestGeneration,
                     "legacy cleanup exit=" + result.exitCode, false);
@@ -1860,6 +2180,8 @@ final class InstrumentProxyManager {
             navigationOutputReady = false;
             clusterDebugOutputReady = false;
             trafficLightCapable = connectedTrafficLight;
+            cruiseLightCapable = InstrumentProxyContract.hasCapability(result,
+                    InstrumentProxyContract.CAP_CRUISE_LIGHT);
             nativeSpeedCapable = InstrumentProxyContract.hasCapability(result,
                     InstrumentProxyContract.CAP_NATIVE_SPEED);
             directFidCapable = InstrumentProxyContract.hasCapability(result,
@@ -1907,6 +2229,7 @@ final class InstrumentProxyManager {
         worker.execute(() -> clearStartupDiagnostic(connectedIdentity));
         LogcatRecorder.recoverShellCapture(context);
         if (outputReady || clusterDebugReady) notifyReadyListeners();
+        signalShellRecovery();
     }
 
     Bundle registerWork(String id, String type, java.io.File artifact, JSONObject request,
@@ -1943,9 +2266,31 @@ final class InstrumentProxyManager {
     }
 
     Bundle workState(String id) throws IOException {
-        IInstrumentNavigationProxy current = awaitShellProxy("independent-work-state");
-        long currentGeneration;
-        synchronized (lock) { currentGeneration = generation; }
+        IInstrumentNavigationProxy ready;
+        long readyGeneration;
+        synchronized (lock) {
+            ready = state == State.READY && proxyBinder != null && proxyBinder.isBinderAlive() ? proxy : null;
+            readyGeneration = generation;
+            if (ready != null && !shanghaiSuspended) {
+                if (HudPrefs.isUserShutdownActive(context)) {
+                    runtimeActive = false;
+                    outputRetry.setActive(false);
+                } else {
+                    runtimeActive = true;
+                    schedulePingLocked(ready, readyGeneration);
+                }
+            }
+        }
+        if (ready == null) {
+            ready = awaitShellProxy("independent-work-state");
+            synchronized (lock) {
+                if (ready != proxy || state != State.READY)
+                    throw new IOException("Trusted shell runtime changed before work-state read");
+                readyGeneration = generation;
+            }
+        }
+        IInstrumentNavigationProxy current = ready;
+        long currentGeneration = readyGeneration;
         return shellCall("state:" + operationId(id), shellReads, SHELL_READ_TIMEOUT_MS,
                 "work-state", id, () -> current.workState(currentGeneration, id), null);
     }
@@ -2010,8 +2355,9 @@ final class InstrumentProxyManager {
             }
             if (state == State.READY && proxy != null && proxyBinder != null && proxyBinder.isBinderAlive())
                 return proxy;
-            throw new IOException("Trusted shell runtime unavailable: " + state.name().toLowerCase(java.util.Locale.ROOT)
-                    + " stage=" + startStage);
+            throw new ShellWorkNotDispatchedException(reason, "unknown",
+                    new IOException("Trusted shell runtime unavailable: " + state.name().toLowerCase(java.util.Locale.ROOT)
+                            + " stage=" + startStage));
         }
     }
 
@@ -2020,7 +2366,16 @@ final class InstrumentProxyManager {
     }
 
     boolean cancelWork(String id, boolean resetAnyMockGps) throws IOException {
-        IInstrumentNavigationProxy current = awaitShellProxy("independent-work-cancel");
+        IInstrumentNavigationProxy current;
+        try {
+            if (ShellWorkClient.exportDetached(context))
+                throw new java.io.InterruptedIOException("Export detached before cancellation");
+            current = awaitShellProxy("independent-work-cancel");
+        } catch (ShellWorkNotDispatchedException unavailable) {
+            throw unavailable;
+        } catch (IOException unavailable) {
+            throw new ShellWorkNotDispatchedException("cancel-work", id, unavailable);
+        }
         long currentGeneration;
         synchronized (lock) { currentGeneration = generation; }
         boolean cancelled = shellCall("cancel:" + operationId(id) + ":reset=" + resetAnyMockGps, shellControls,
@@ -2092,8 +2447,15 @@ final class InstrumentProxyManager {
             reused = future != null;
             if (future == null) {
                 pruneCompletedShellCalls(key);
-                FutureTask<T> candidate = new FutureTask<>(call);
+                FutureTask<T> candidate = new RetainedShellCall<>(call);
                 try {
+                    // Registration, proxy acquisition and checkpoint fsync may span shutdown.
+                    // Only a new submission can be declined as definitely not dispatched.
+                    if (ShellWorkClient.exportDetached(context)) {
+                        if (notSubmitted != null) notSubmitted.run();
+                        throw new ShellWorkNotDispatchedException(operation, id,
+                                new java.io.InterruptedIOException("Export detached before dispatch"));
+                    }
                     executor.execute(candidate);
                     future = candidate;
                     pendingShellCalls.put(key, candidate);
@@ -2109,6 +2471,8 @@ final class InstrumentProxyManager {
             pendingShellCalls.remove(key, future);
             return result;
         } catch (TimeoutException error) {
+            if (future instanceof InstrumentProxyManager.RetainedShellCall)
+                ((RetainedShellCall<?>) future).markUnconfirmed();
             log("shell call timeout " + FailureDiagnostics.format(error, operation, "binder-wait")
                     + " id=" + operationId(id) + " outcome=unknown replay=false");
             // Keep the Future so a same-ID retry joins this exact Binder call instead of resending it.
@@ -2116,6 +2480,8 @@ final class InstrumentProxyManager {
                     "response wait exceeded " + timeoutMs + " ms; the Binder call was not cancelled",
                     true, error);
         } catch (InterruptedException error) {
+            if (future instanceof InstrumentProxyManager.RetainedShellCall)
+                ((RetainedShellCall<?>) future).markUnconfirmed();
             Thread.currentThread().interrupt();
             log("shell call interrupted " + FailureDiagnostics.format(error, operation, "binder-wait")
                     + " id=" + operationId(id) + " outcome=unknown replay=false");
@@ -2334,6 +2700,18 @@ final class InstrumentProxyManager {
         try {
             LocalAdbBridge.ShellResult result =
                     LocalAdbBridge.stopInstrumentProxy(context, expected);
+            if (result.deferred()) {
+                log("cleanup deferred reason=" + safe(reason) + " generation=" + expected.generation);
+                LocalAdbBridge.afterForegroundAuthorization(worker, () -> worker.execute(() -> {
+                    synchronized (lock) {
+                        if (!expected.sameLaunch(helperIdentitySnapshot())
+                                || (generation == expected.generation
+                                && (state == State.READY || state == State.STARTING))) return;
+                    }
+                    cleanupHelper(reason);
+                }));
+                return false;
+            }
             if (!result.success()) {
                 log("cleanup failed reason=" + safe(reason)
                         + " generation=" + expected.generation + " exit=" + result.exitCode);
@@ -2420,6 +2798,7 @@ final class InstrumentProxyManager {
         navigationOutputReady = false;
         clusterDebugOutputReady = false;
         trafficLightCapable = false;
+        cruiseLightCapable = false;
         directFidCapable = false;
         nativeSpeedCapable = false;
     }
@@ -2540,6 +2919,17 @@ final class InstrumentProxyManager {
                 || "terminal_clusterdebug_guidance_clear".equals(operation));
     }
 
+    private static boolean isTrafficLightOperation(String operation) {
+        return operation != null && (operation.startsWith("traffic_light:")
+                || operation.startsWith("traffic_light_clear:"));
+    }
+
+    private static boolean isLiveTrafficLightOperation(String operation) {
+        return "traffic_light:live-maneuver".equals(operation)
+                || "traffic_light:live-cruise".equals(operation)
+                || "traffic_light_clear:live-maneuver".equals(operation);
+    }
+
     private static String describeClusterDebugFailure(String operation, Throwable error) {
         StringWriter trace = new StringWriter();
         if (error != null) error.printStackTrace(new PrintWriter(trace));
@@ -2651,11 +3041,16 @@ final class InstrumentProxyManager {
 
     private static final class PendingTrafficLight {
         final int sampleIndex;
+        final int[] live;
+        final long generation;
         final String reason;
         final ResultCallback callback;
 
-        PendingTrafficLight(int sampleIndex, String reason, ResultCallback callback) {
+        PendingTrafficLight(int sampleIndex, int[] live, long generation,
+                String reason, ResultCallback callback) {
             this.sampleIndex = sampleIndex;
+            this.live = live;
+            this.generation = generation;
             this.reason = reason == null ? "" : reason;
             this.callback = callback;
         }
@@ -2669,6 +3064,7 @@ final class InstrumentProxyManager {
         final String skipReason;
         final String navigationDetail;
         NativeSpeedLimitEngine.Result nativeSpeed;
+        Integer navigationStatus;
         int vehiclePower = -1;
 
         private Result(boolean available,
@@ -2691,6 +3087,9 @@ final class InstrumentProxyManager {
                     InstrumentProxyContract.skipReason(result),
                     InstrumentProxyContract.navigationDetail(result));
             if (result != null && error.isEmpty()) {
+                if (result.containsKey(InstrumentProxyContract.KEY_NAV_STATUS)) {
+                    parsed.navigationStatus = result.getInt(InstrumentProxyContract.KEY_NAV_STATUS);
+                }
                 parsed.vehiclePower = result.getInt("vehicle_power", -1);
             }
             if (result != null && result.containsKey("native_started")) {

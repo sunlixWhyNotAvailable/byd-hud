@@ -30,6 +30,9 @@ public final class NavigatorMapCapture {
     static final String MAPS_PACKAGE = GMapsDirectChannel.PACKAGE_NAME;
 
     private static final Object LOCK = new Object();
+    private static final com.bydhud.mapcapture.RepeatedFailure bitmapFailures = new com.bydhud.mapcapture.RepeatedFailure();
+    private static final com.bydhud.mapcapture.RepeatedFailure processingFailures = new com.bydhud.mapcapture.RepeatedFailure();
+    private static final com.bydhud.mapcapture.RepeatedFailure artifactFailures = new com.bydhud.mapcapture.RepeatedFailure();
     private static final long POST_STOP_JOURNAL_MS = 10000L;
     private static final long MAX_BITMAP_BYTES = 1920L * 1920L * 4L;
     private static final int MAX_BITMAP_SIDE = 1920;
@@ -435,12 +438,25 @@ public final class NavigatorMapCapture {
         }
         String producerSession = string(data, "lifecycleSessionId", "");
         try {
-            NavigatorMapLifecycleJournal.Result saved = NavigatorMapLifecycleJournal.accept(app,
+            boolean acceptsPending = data.getBoolean("journalAcceptsPending", false);
+            NavigatorMapLifecycleJournal.Result saved = NavigatorMapLifecycleJournal.collect(app,
                     callerPackage, producerSession, new JSONArray(string(data, "lifecycleEvents", "[]")),
                     longValue(data, "lifecycleCursorSequence", 0L),
                     longValue(data, "lifecycleChunkSequence", 0L), integer(data, "lifecycleChunkIndex", 0),
-                    (owner, producer, fragments) -> storeJournalBatch(app, owner, producer, frameSession, fragments));
+                    (owner, producer, fragments) -> storeJournalBatch(app, owner, producer, frameSession, fragments),
+                    acceptsPending ? 0L : NavigatorMapLifecycleJournal.LEGACY_WAIT_MS);
             if (!saved.error.isEmpty()) answer.putString("journalError", saved.error);
+            if (saved.resumeSequence > 0) {
+                answer.putString("journalOwner", callerPackage);
+                answer.putString("journalSessionId", producerSession);
+                answer.putLong("journalResumeSequence", saved.resumeSequence);
+                answer.putInt("journalResumeChunk", saved.resumeChunk);
+            }
+            if (acceptsPending && saved.pending) {
+                answer.putBoolean("journalPending", true);
+                answer.putString("journalOwner", callerPackage);
+                answer.putString("journalSessionId", producerSession);
+            }
             if (saved.accepted) {
                 answer.putBoolean("journalAccepted", true);
                 answer.putString("journalOwner", callerPackage);
@@ -739,9 +755,22 @@ public final class NavigatorMapCapture {
         }
 
         String status = string(data, "status", "missing_status");
-        long copyStarted = SystemClock.elapsedRealtimeNanos();
-        Bitmap bitmap = bitmap(data);
-        data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
+        boolean detailedCopy = HudPrefs.isDetailedDebugArtifactsEnabled(app);
+        long copyStarted = detailedCopy ? SystemClock.elapsedRealtimeNanos() : 0L;
+        if (detailedCopy) data.putLong("collectorReceiptMs", receivedAt);
+        Bitmap bitmap;
+        try {
+            bitmap = bitmap(data);
+            logFailureEpisode(app, bitmapFailures.recovered());
+        } catch (android.system.ErrnoException | RuntimeException | OutOfMemoryError error) {
+            logFailureEpisode(app, bitmapFailures.record(FailureDiagnostics.format(error, "map-bitmap", callerPackage)));
+            finishProcessing(resultSession, id);
+            if (detailedCopy) data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
+            logResultError(app, callerPackage, resultSession, id, status, "bitmap_decode_failed", data);
+            answer.putString("error", "bitmap_decode_failed");
+            return answer;
+        }
+        if (detailedCopy) data.putLong("receiverCopyNs", SystemClock.elapsedRealtimeNanos() - copyStarted);
         String invalidReason = validateBitmap(bitmap, status);
         answer.putBoolean("accepted", true);
         if (invalidReason != null) {
@@ -753,6 +782,12 @@ public final class NavigatorMapCapture {
         HudMapProfile.Source validatedSource = classifySource(callerPackage, string(data, "source", ""),
                 string(data, "frameSourceMode", ""), string(data, "backgroundState", ""), modeAtRequest,
                 longValue(data, "captureProtocol", 0L));
+        if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+            recycle(bitmap);
+            finishProcessing(resultSession, id);
+            logResultError(app, callerPackage, resultSession, id, status, "expired_during_copy", data);
+            return answer;
+        }
         synchronized (LOCK) {
             if ((expectedAtRequest != null && validatedSource != expectedAtRequest)
                     || (WAZE_PACKAGE.equals(callerPackage) && activeSourceModeRevision != modeRevision)
@@ -769,7 +804,7 @@ public final class NavigatorMapCapture {
             scheduleExpiryLocked(callerPackage, generation, resultSession, FRAME.frameSequence(), receivedAt);
         }
         Bitmap acceptedBitmap = bitmap;
-        if (HudPrefs.isDetailedDebugArtifactsEnabled(app)) {
+        if (detailedCopy) {
             data.putLong("collectorEnqueueNs", SystemClock.elapsedRealtimeNanos());
         }
         if (receiverWorker == null || !receiverWorker.post(() -> processFrame(
@@ -832,18 +867,22 @@ public final class NavigatorMapCapture {
                 }
             }
 
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_before_crop", data);
+                return;
+            }
             ProfileSelection selection = profileSelection(app, frameSource);
             long cropStart = SystemClock.elapsedRealtimeNanos();
             long cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             crop = HudMapImage.profileCrop(bitmap, selection.profile);
             if (detailedTiming) data.putLong("cropCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
             if (crop == null) throw new IllegalStateException("empty_crop");
-            data.putLong("cropNs", SystemClock.elapsedRealtimeNanos() - cropStart);
+            if (detailedTiming) data.putLong("cropNs", SystemClock.elapsedRealtimeNanos() - cropStart);
             long compareStart = SystemClock.elapsedRealtimeNanos();
             cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             String inputHash = pixelHash(crop);
             if (detailedTiming) data.putLong("cropHashCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
-            data.putLong("cropHashNs", SystemClock.elapsedRealtimeNanos() - compareStart);
+            if (detailedTiming) data.putLong("cropHashNs", SystemClock.elapsedRealtimeNanos() - compareStart);
             NavigatorMapSessionState.FrameUpdate update = NavigatorMapSessionState.FrameUpdate.REJECTED;
             long sequence = 0L;
             long revision = 0L;
@@ -884,15 +923,24 @@ public final class NavigatorMapCapture {
                 return;
             }
 
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_before_encode", data);
+                return;
+            }
             long encodeStart = SystemClock.elapsedRealtimeNanos();
             cpuStart = detailedTiming ? android.os.Debug.threadCpuTimeNanos() : 0L;
             byte[] png = HudMapImage.encodePng(crop);
             if (detailedTiming) data.putLong("pngEncodeCpuNs", android.os.Debug.threadCpuTimeNanos() - cpuStart);
-            data.putLong("pngEncodeNs", SystemClock.elapsedRealtimeNanos() - encodeStart);
+            if (detailedTiming) data.putLong("pngEncodeNs", SystemClock.elapsedRealtimeNanos() - encodeStart);
             if (png == null || png.length == 0) {
                 logResultError(app, callerPackage, resultSession, id, status, "empty_cropped_png", data);
                 return;
             }
+            if (!NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())) {
+                logResultError(app, callerPackage, resultSession, id, status, "expired_after_encode", data);
+                return;
+            }
+            long publishStart = detailedTiming ? SystemClock.elapsedRealtimeNanos() : 0;
             String outputHash = sha256(png);
             long latestCatalogRevision = HudMapProfiles.revision(app);
             String publishFailure = null;
@@ -944,6 +992,7 @@ public final class NavigatorMapCapture {
                 }
             }
             recycle(replacedRaw);
+            if (detailedTiming) data.putLong("collectorPublishNs", SystemClock.elapsedRealtimeNanos() - publishStart);
             if (publishFailure != null) {
                 log(app, "navigator_map_capture frame_discarded owner="
                         + field(callerPackage, 96) + " id=" + id + " reason=" + publishFailure
@@ -954,14 +1003,17 @@ public final class NavigatorMapCapture {
             }
             if (update == NavigatorMapSessionState.FrameUpdate.REJECTED) {
                 logResultError(app, callerPackage, resultSession, id, status,
-                        "late_crop_or_stale_session", data);
+                        NavigatorMapSessionState.isFreshReceipt(receivedAt, SystemClock.elapsedRealtime())
+                                ? "stale_session" : "expired_at_publish", data);
                 return;
             }
             logFrame(app, callerPackage, resultSession, id, status,
                     update == NavigatorMapSessionState.FrameUpdate.SAME ? "same_crop" : "changed",
                     bitmap, receivedAt, data, inputHash, png, frameSource, selection);
+            logFailureEpisode(app, processingFailures.recovered());
             runCallback(notify, app);
-        } catch (RuntimeException | NoSuchAlgorithmException error) {
+        } catch (RuntimeException | NoSuchAlgorithmException | OutOfMemoryError error) {
+            logFailureEpisode(app, processingFailures.record(FailureDiagnostics.format(error, "map-process", callerPackage)));
             logResultError(app, callerPackage, resultSession, id, status,
                     "processing_" + error.getClass().getSimpleName(), data);
         } finally {
@@ -1170,7 +1222,7 @@ public final class NavigatorMapCapture {
                 + " profileRevision=" + selection.catalogRevision
                 + " profileEpoch=" + selection.epoch
                 + " revision=" + revision
-                + " result=" + update.name().toLowerCase());
+                + " result=" + update.name().toLowerCase(java.util.Locale.ROOT));
         if (update != NavigatorMapSessionState.FrameUpdate.REJECTED) {
             saveFrameArtifacts(app, expectedOwner, expectedSession, sequence,
                     png, source, selection);
@@ -1357,8 +1409,7 @@ public final class NavigatorMapCapture {
         return false;
     }
 
-    private static Bitmap bitmap(Bundle data) {
-        try {
+    private static Bitmap bitmap(Bundle data) throws android.system.ErrnoException {
             data.setClassLoader(Bitmap.class.getClassLoader());
             SharedMemory shared = data.getParcelable("sourceMemory");
             if (shared != null) {
@@ -1367,7 +1418,7 @@ public final class NavigatorMapCapture {
                     int width = data.getInt("bitmapWidth"), height = data.getInt("bitmapHeight");
                     long bytes = (long) width * height * 4;
                     if (width < 1 || height < 1 || width > MAX_BITMAP_SIDE || height > MAX_BITMAP_SIDE
-                            || bytes != shared.getSize()) return null;
+                            || bytes != shared.getSize()) throw new IllegalArgumentException("Invalid shared bitmap dimensions or size");
                     source = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
                     ByteBuffer pixels = shared.mapReadOnly();
                     try { source.copyPixelsFromBuffer(pixels); }
@@ -1375,17 +1426,16 @@ public final class NavigatorMapCapture {
                     Bitmap result = source;
                     source = null;
                     return result;
-                } catch (android.system.ErrnoException failed) {
-                    return null;
                 } finally {
                     recycle(source);
                 }
             }
             Object value = data.getParcelable("bitmap");
             return value instanceof Bitmap ? (Bitmap) value : null;
-        } catch (RuntimeException | OutOfMemoryError ignored) {
-            return null;
-        }
+    }
+
+    private static void logFailureEpisode(Context app, String detail) {
+        if (detail != null) log(app, detail);
     }
 
     private static String validateBitmap(Bitmap bitmap, String status) {
@@ -1482,6 +1532,7 @@ public final class NavigatorMapCapture {
                 + " pngEncodeNs=" + longValue(data, "pngEncodeNs", 0L)
                 + " conversionNs=" + longValue(data, "conversionNs", 0L)
                 + " sharedCopyNs=" + longValue(data, "sharedCopyNs", 0L)
+                + " collectorPublishNs=" + longValue(data, "collectorPublishNs", 0L)
                 + " frameSource=" + sourceName(source)
                 + " profile=" + profileName(selection.profile)
                 + " profileRevision=" + selection.catalogRevision
@@ -1531,6 +1582,7 @@ public final class NavigatorMapCapture {
                                 + " result=" + (cropName.isEmpty() ? "write_failed" : "saved"));
                     });
                 } catch (RuntimeException | OutOfMemoryError error) {
+                    logFailureEpisode(app, artifactFailures.record(FailureDiagnostics.format(error, "map-artifact", "write")));
                     WazeCaptureDebugWriter.recordMapArtifactFailure("map artifact write: " + error);
                     log(app, "navigator_map_capture artifacts_error id=" + id
                             + " reason=" + error.getClass().getSimpleName());
@@ -1541,6 +1593,7 @@ public final class NavigatorMapCapture {
             if (queued) return;
             log(app, "navigator_map_capture artifacts_dropped id=" + id + " reason=writer_queue_full");
         } catch (RuntimeException | OutOfMemoryError error) {
+            logFailureEpisode(app, artifactFailures.record(FailureDiagnostics.format(error, "map-artifact", "queue")));
             WazeCaptureDebugWriter.recordMapArtifactFailure("map artifact queue: " + error);
             log(app, "navigator_map_capture artifacts_error id=" + id
                     + " reason=" + error.getClass().getSimpleName());
@@ -1564,6 +1617,7 @@ public final class NavigatorMapCapture {
                 + " status=" + field(status, 96) + " reason=" + field(reason, 96)
                 + " source=" + field(string(data, "source", ""), 96)
                 + " producerError=" + field(string(data, "producerError", ""), 384)
+                + (HudPrefs.isDetailedDebugArtifactsEnabled(app) ? collectorTiming(data) : "")
                 + timing(data));
     }
 
@@ -1655,6 +1709,17 @@ public final class NavigatorMapCapture {
         } catch (RuntimeException ignored) {
             return fallback;
         }
+    }
+
+    private static String collectorTiming(Bundle data) {
+        long receipt = longValue(data, "collectorReceiptMs", -1L);
+        StringBuilder detail = new StringBuilder(256);
+        if (receipt >= 0L) detail.append(" receivedAgeMs=").append(SystemClock.elapsedRealtime() - receipt);
+        for (String key : new String[] {"receiverCopyNs", "collectorQueueNs", "cropNs", "cropCpuNs",
+                "cropHashNs", "cropHashCpuNs", "pngEncodeNs", "pngEncodeCpuNs", "collectorPublishNs"}) {
+            if (data.containsKey(key)) detail.append(' ').append(key).append('=').append(longValue(data, key, 0L));
+        }
+        return detail.toString();
     }
 
     private static String timing(Bundle data) {

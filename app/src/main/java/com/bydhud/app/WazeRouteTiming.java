@@ -12,6 +12,31 @@ final class WazeRouteTiming {
     private static final Object PENDING_LOCK = new Object();
     private static final ArrayDeque<WazeRouteTiming> PENDING = new ArrayDeque<>();
 
+    private long summaryAt = UNSET, maxDelay;
+    private int frames, slowFrames, coalesced;
+    private boolean delayed;
+    private String worstStage = "none";
+
+    private synchronized String summarize(long now, boolean first, int merged, long delay, String stage) {
+        frames++;
+        coalesced += merged;
+        if (delay > maxDelay) { maxDelay = delay; worstStage = stage; }
+        boolean slow = delay >= SLOW_PATH_THRESHOLD_MS;
+        if (slow) slowFrames++;
+        boolean transition = delayed != slow;
+        delayed = slow;
+        if (!first && !transition && summaryAt >= 0 && now - summaryAt < 10_000L) return null;
+        String line = "waze_timing stage=frame_health channel=" + channel + " first=" + first
+                + " slow=" + slow + " transition=" + transition + " frames=" + frames
+                + " coalesced=" + coalesced + " slowFrames=" + slowFrames
+                + " maxMs=" + maxDelay + " worstStage=" + worstStage;
+        summaryAt = now;
+        frames = slowFrames = coalesced = 0;
+        maxDelay = 0;
+        worstStage = "none";
+        return line;
+    }
+
     private final String channel;
     private final String eventType;
     private final long producerElapsedMs;
@@ -361,7 +386,7 @@ final class WazeRouteTiming {
         private long tripDrainStartElapsedMs = UNSET;
         private long tripRenderEndElapsedMs = UNSET;
         private int tripCoalescedCount;
-        private String ingressDetails = "";
+        private Ingress ingressDetails;
         private long tripReadyElapsedMs = UNSET;
         private long listenerHandoffElapsedMs = UNSET;
         private long listenerCallbackElapsedMs = UNSET;
@@ -386,7 +411,7 @@ final class WazeRouteTiming {
 
         synchronized void markIngressDetails(Ingress ingress) {
             if (ingress == null) return;
-            ingressDetails = ingress.fields();
+            ingressDetails = ingress;
             tripReadyElapsedMs = Math.max(ingress.barrierRelease, ingress.drainPost);
         }
 
@@ -410,16 +435,20 @@ final class WazeRouteTiming {
             }
         }
 
-        synchronized boolean shouldLog(boolean detailed,
-                long tbtDispatchElapsedMs, long hudDispatchElapsedMs) {
-            return detailed || firstFrame || tripCoalescedCount > 0
-                    || slow(tripIngressElapsedMs, tripDrainStartElapsedMs)
-                    || slow(tripDrainStartElapsedMs, tripRenderEndElapsedMs)
-                    || slow(tripRenderEndElapsedMs, listenerHandoffElapsedMs)
-                    || slow(frameElapsedMs, listenerHandoffElapsedMs)
-                    || slow(listenerHandoffElapsedMs, listenerCallbackElapsedMs)
-                    || slow(listenerCallbackElapsedMs, tbtDispatchElapsedMs)
-                    || slow(listenerCallbackElapsedMs, hudDispatchElapsedMs);
+        private long longest;
+        private String stage;
+
+        synchronized String summary(long tbtDispatchElapsedMs, long hudDispatchElapsedMs) {
+            longest = 0;
+            stage = "none";
+            measure("queue", tripIngressElapsedMs, tripDrainStartElapsedMs);
+            measure("render", tripDrainStartElapsedMs, tripRenderEndElapsedMs);
+            measure("handoff", tripRenderEndElapsedMs, listenerHandoffElapsedMs);
+            measure("frame", frameElapsedMs, listenerHandoffElapsedMs);
+            measure("callback", listenerHandoffElapsedMs, listenerCallbackElapsedMs);
+            measure("tbt", listenerCallbackElapsedMs, tbtDispatchElapsedMs);
+            measure("hud", listenerCallbackElapsedMs, hudDispatchElapsedMs);
+            return parent.summarize(frameElapsedMs, firstFrame, tripCoalescedCount, longest, stage);
         }
 
         boolean markFirstTbtDispatch(long elapsedMs) {
@@ -458,7 +487,7 @@ final class WazeRouteTiming {
 
         private String tripQueueFields() {
             return " tripIngressSequence=" + tripIngressSequence
-                    + ingressDetails
+                    + (ingressDetails == null ? "" : ingressDetails.fields())
                     + " tripIngressElapsedMs=" + tripIngressElapsedMs
                     + " tripDrainStartElapsedMs=" + tripDrainStartElapsedMs
                     + " tripRenderEndElapsedMs=" + tripRenderEndElapsedMs
@@ -473,8 +502,9 @@ final class WazeRouteTiming {
             return firstFrame;
         }
 
-        private static boolean slow(long start, long end) {
-            return delta(start, end) >= SLOW_PATH_THRESHOLD_MS;
+        private void measure(String name, long start, long end) {
+            long duration = delta(start, end);
+            if (duration > longest) { longest = duration; stage = name; }
         }
     }
 }

@@ -11,8 +11,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -85,12 +88,43 @@ private fun DrawScope.drawHudHelpScene(
     }
 
     drawWarningSprite(scene.warning, warningArtwork)
-    drawDistance(scene)
+    if (scene.cruiseLightSignals.isEmpty()) drawDistance(scene)
     drawStreet(scene, language)
     if (scene.warning != HudHelpWarning.Maneuver) drawEta(scene, language, presentation)
     drawSeparateWarning(scene, language, presentation)
     drawAddedSpeedSign(scene, atlas)
     drawMap(scene.map, mapArtwork)
+    scene.maneuverLightDigits?.let { drawManeuverLight(it, Color(scene.maneuverLightColor)) }
+    if (scene.cruiseLightSignals.isNotEmpty()) drawCruiseLightExample(scene.cruiseLightSignals)
+}
+
+private fun DrawScope.drawManeuverLight(digits: Int, color: Color) {
+    drawRoundRect(Color(0xFF00D8E7), Offset(344f, 184f), Size(474f, 144f),
+        CornerRadius(16f), style = Stroke(4f))
+    val elbow = Offset(546f, 244f)
+    val tip = Offset(504f, 244f)
+    drawLine(color, Offset(546f, 290f), elbow, 9f, StrokeCap.Round)
+    drawLine(color, elbow, tip, 9f, StrokeCap.Round)
+    drawLine(color, tip, Offset(521f, 228f), 9f, StrokeCap.Round)
+    drawLine(color, tip, Offset(521f, 260f), 9f, StrokeCap.Round)
+    drawCenteredBoxText(digits.toString(), RectF(571f, 202f, 681f, 312f), 52f, color, bold = true)
+}
+
+private fun DrawScope.drawCruiseLightExample(signals: List<HudHelpCruiseSignal>) {
+    val slotWidth = 216f
+    val width = slotWidth * maxOf(2, signals.size)
+    val left = 982f - width
+    drawRoundRect(HUD_CYAN, Offset(left, 232f), Size(width, 236f), CornerRadius(16f), style = Stroke(4f))
+    signals.forEachIndexed { index, signal ->
+        val center = left + slotWidth * (index + 0.5f)
+        val color = Color(signal.argb)
+        val tip = Offset(center, 268f)
+        drawLine(color, Offset(center, 326f), tip, 9f, StrokeCap.Round)
+        drawLine(color, tip, Offset(center - 18f, 287f), 9f, StrokeCap.Round)
+        drawLine(color, tip, Offset(center + 18f, 287f), 9f, StrokeCap.Round)
+        drawCenteredBoxText(signal.value.coerceAtMost(255).toString(),
+            RectF(center - 80f, 348f, center + 80f, 442f), 56f, color, bold = true)
+    }
 }
 
 private fun DrawScope.drawStandardHud(scene: HudHelpScene, atlas: ImageBitmap) {
@@ -103,9 +137,11 @@ private fun DrawScope.drawStandardHud(scene: HudHelpScene, atlas: ImageBitmap) {
     if (scene.map != HudHelpMap.Sl07 && scene.lanes && scene.speed != HudHelpSpeed.Lanes) {
         drawSprite(atlas, 810, 440, 700, 100)
     }
-    drawSprite(atlas, 1700, 330, 190, 230)
+    val cruise = scene.cruiseLightSignals.isNotEmpty()
+    drawSprite(atlas, 1700, 330, 190, 230, destinationX = if (cruise) 1172 else 1700)
     if (scene.nativeSignVisible) {
-        drawSpeedSign(atlas, 1546f, 347f, 110f, if (scene.speed == HudHelpSpeed.Native) "115" else "40", targetHeight = 111f)
+        drawSpeedSign(atlas, if (cruise) 1392f else 1546f, 347f, 110f,
+            if (scene.speed == HudHelpSpeed.Native) "115" else "40", targetHeight = 111f)
     }
 }
 
@@ -132,7 +168,7 @@ private fun DrawScope.drawWarningSprite(warning: HudHelpWarning, artwork: ImageB
 
 private fun DrawScope.drawDistance(scene: HudHelpScene) {
     val text = if (scene.warning == HudHelpWarning.Maneuver) "120" else when (scene.distance) {
-        HudHelpDistance.Normal -> "350"
+        HudHelpDistance.Normal -> if (scene.maneuverLightDigits != null) "30" else "350"
         HudHelpDistance.Clamped -> "11"
         HudHelpDistance.Native -> null
     }

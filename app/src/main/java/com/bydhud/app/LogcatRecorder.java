@@ -662,11 +662,13 @@ final class LogcatRecorder {
         session.mode = "full_system_adb";
         session.shellOwned = true;
         session.manifest.put("writerOwner", "shell-runtime");
+        session.manifest.put("captureBoot", ShellRuntimeSession.boot(session.context));
         writeLog(session, "=== BYD HUD shell capture start attempt " + session.captureId + " ===\n");
         writeManifest(session);
         if (!ShellRuntimeSession.prefs(session.context).edit()
                 .putString("capture_id", session.captureId).putString("capture_day", session.day)
                 .putString("capture_directory", session.directory.getAbsolutePath())
+                .putInt("capture_boot", session.manifest.optInt("captureBoot", -1))
                 .putBoolean("capture_stop", false).commit()) throw new IOException("capture intent persistence failed");
         try (android.os.ParcelFileDescriptor file = android.os.ParcelFileDescriptor.open(
                 session.logFile.file(), android.os.ParcelFileDescriptor.MODE_WRITE_ONLY
@@ -714,11 +716,17 @@ final class LogcatRecorder {
     private static void recoverShellCaptureNow(Context context) {
             android.content.SharedPreferences saved = ShellRuntimeSession.prefs(context);
             synchronized (LogcatRecorder.class) {
-                if (activeSession != null || finalizingSession != null
-                        || (!ShellRuntimeSession.mayRestore(context) && !saved.getBoolean("capture_stop", false))) return;
+                if (activeSession != null || finalizingSession != null) return;
             }
             String id = saved.getString("capture_id", "");
             if (id.isEmpty()) return;
+            int recordedBoot = ShellRuntimeSession.captureBoot(context);
+            int currentBoot = ShellRuntimeSession.boot(context);
+            if (!LogcatCaptureRecovery.sameBoot(recordedBoot, currentBoot)) {
+                finalizeInterruptedCapture(context, saved, id, recordedBoot, currentBoot);
+                return;
+            }
+            if (!ShellRuntimeSession.mayRestore(context) && !saved.getBoolean("capture_stop", false)) return;
             Session session = null;
             try {
                 android.os.Bundle writer = InstrumentProxyManager.get(context).systemCaptureState(id, false);
@@ -728,7 +736,8 @@ final class LogcatRecorder {
                 session.shellWriterMissing = !id.equals(writer.getString("id", ""));
                 JSONObject manifest = new JSONObject(new String(new android.util.AtomicFile(
                         session.manifestFile).readFully(), StandardCharsets.UTF_8));
-                if ("saved".equals(manifest.optString("status")) && !writer.getBoolean("running")) {
+                if (("saved".equals(manifest.optString("status"))
+                        || "interrupted".equals(manifest.optString("status"))) && !writer.getBoolean("running")) {
                     clearShellCaptureIntent(context);
                     synchronized (LogcatRecorder.class) {
                         lastSavedFile = session.manifestFile;
@@ -796,14 +805,73 @@ final class LogcatRecorder {
                 publishUiState();
                 AppEventLogger.event(context, "shell_capture reattached id=" + id + " bytes=" + writer.getLong("bytes"));
             } catch (Exception error) {
-                AppEventLogger.event(context, "shell_capture recovery_failed type=" + error.getClass().getSimpleName());
+                AppEventLogger.event(context, FailureDiagnostics.format(error, "shell_capture", "recovery"));
                 if (session != null) fail(session, "shell capture recovery failed: " + errorDetail(error));
             }
     }
 
-    private static void clearShellCaptureIntent(Context context) {
-        ShellRuntimeSession.prefs(context).edit().remove("capture_id").remove("capture_day")
-                .remove("capture_directory").remove("capture_stop").commit();
+    private static void finalizeInterruptedCapture(Context context, android.content.SharedPreferences saved,
+            String id, int recordedBoot, int currentBoot) {
+        File directory = new File(saved.getString("capture_directory", ""));
+        try {
+            // Validate the persisted path under an owned storage root before touching evidence.
+            retentionActiveFile(context);
+            if (!LogcatCaptureRecovery.differentBoot(recordedBoot, currentBoot)) {
+                android.os.Bundle writer = InstrumentProxyManager.get(context).systemCaptureState(id, true);
+                if (writer.getBoolean("running")) throw new IOException("Unknown-boot capture writer is still running");
+            }
+            String outcome;
+            NavigationLogStorage.lockTopologyRead();
+            try {
+                File file = new File(directory, "manifest.json");
+                JSONObject manifest;
+                android.util.AtomicFile atomic = new android.util.AtomicFile(file);
+                if (file.exists() || new File(file.getPath() + ".bak").exists()) {
+                    manifest = new JSONObject(new String(atomic.readFully(), StandardCharsets.UTF_8));
+                } else {
+                    manifest = new JSONObject().put("captureId", id).put("manifestMissing", true);
+                }
+                if (LogcatCaptureRecovery.finishInterrupted(directory, id, manifest, recordedBoot, currentBoot,
+                        System.currentTimeMillis())) {
+                    NavigationLogStorage.markStorageFileChanged(file);
+                    NavigationLogStorage.markStorageFileChanged(new File(directory, "logcat.log.part"));
+                    NavigationLogStorage.markStorageFileChanged(new File(directory, "logcat.log"));
+                }
+                outcome = manifest.getString("status");
+                if (!clearShellCaptureIntent(context))
+                    throw new IOException("Capture checkpoint retirement persistence failed");
+                synchronized (LogcatRecorder.class) {
+                    lastSavedFile = file;
+                    lastStatus = STATUS_SAVED;
+                    lastDetail = outcome + " capture=" + id + " boot=" + recordedBoot + "->" + currentBoot;
+                    postCompletions(new ArrayList<>(pendingStopCompletions));
+                    pendingStopCompletions.clear();
+                }
+            } finally { NavigationLogStorage.unlockTopologyRead(); }
+            AppEventLogger.event(context, "shell_capture " + outcome + " id=" + id
+                    + " captureBoot=" + recordedBoot + " currentBoot=" + currentBoot);
+            publishUiState();
+        } catch (Exception error) {
+            // Keep the checkpoint pinned; admission and retention must not consume unresolved evidence.
+            AppEventLogger.event(context, FailureDiagnostics.format(error, "shell_capture", "interrupted-finalization"));
+        }
+    }
+
+    private static boolean clearShellCaptureIntent(Context context) {
+        android.content.SharedPreferences state = ShellRuntimeSession.prefs(context);
+        String id = state.getString("capture_id", "");
+        String day = state.getString("capture_day", "");
+        String directory = state.getString("capture_directory", "");
+        boolean stop = state.getBoolean("capture_stop", false);
+        int boot = ShellRuntimeSession.captureBoot(context);
+        if (state.edit().remove("capture_id").remove("capture_day")
+                .remove("capture_directory").remove("capture_stop").remove("capture_boot").commit()) return true;
+        // SharedPreferences publishes memory before commit; retain the pin even when disk persistence fails.
+        state.edit().putString("capture_id", id).putString("capture_day", day)
+                .putString("capture_directory", directory).putBoolean("capture_stop", stop)
+                .putInt("capture_boot", boot).apply();
+        AppEventLogger.event(context, "shell_capture checkpoint retirement persistence failed id=" + id);
+        return false;
     }
 
     interface IoAction {

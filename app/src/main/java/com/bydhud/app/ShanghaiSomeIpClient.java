@@ -129,7 +129,7 @@ final class ShanghaiSomeIpClient implements Closeable {
                     if (!reconnect && !acceptedTopics.contains(topic)) acceptedTopics.add(topic);
                 }
             } catch (Throwable error) {
-                item.put("accepted", false).put("error", error.toString());
+                item.put("accepted", false).put("error", android.util.Log.getStackTraceString(error));
             }
             results.put(item);
         }
@@ -159,7 +159,7 @@ final class ShanghaiSomeIpClient implements Closeable {
                     cancelled, initialSubscriptionsCompleted);
         } catch (Exception error) {
             disconnected = true;
-            journal.status("reconnect_failed " + error);
+            journal.status("reconnect_failed " + android.util.Log.getStackTraceString(error));
         }
     }
 
@@ -179,7 +179,7 @@ final class ShanghaiSomeIpClient implements Closeable {
             int result;
             try { result = transactInt(binder, 4, serviceId); }
             catch (Throwable error) {
-                item.put("accepted", false).put("error", error.toString());
+                item.put("accepted", false).put("error", android.util.Log.getStackTraceString(error));
                 clientResults.put(item);
                 continue;
             }
@@ -228,7 +228,7 @@ final class ShanghaiSomeIpClient implements Closeable {
             long topic = subscribed.get(index);
             JSONObject item = ShanghaiJson.object("topic", ShanghaiTopics.hex(topic));
             try { ShanghaiJson.put(item, "result", transactInt(9, topic)); }
-            catch (Throwable error) { ShanghaiJson.put(item, "error", error.toString()); }
+            catch (Throwable error) { ShanghaiJson.put(item, "error", android.util.Log.getStackTraceString(error)); }
             unsubscribe.put(item);
         }
         ShanghaiJson.put(cleanup, "unsubscribeResults", unsubscribe);
@@ -237,7 +237,7 @@ final class ShanghaiSomeIpClient implements Closeable {
             long serviceId = startedServices.get(index);
             JSONObject item = ShanghaiJson.object("service", ShanghaiTopics.hex(serviceId));
             try { ShanghaiJson.put(item, "result", transactInt(5, serviceId)); }
-            catch (Throwable error) { ShanghaiJson.put(item, "error", error.toString()); }
+            catch (Throwable error) { ShanghaiJson.put(item, "error", android.util.Log.getStackTraceString(error)); }
             stoppedClients.put(item);
         }
         ShanghaiJson.put(cleanup, "stopClientResults", stoppedClients);
@@ -251,7 +251,7 @@ final class ShanghaiSomeIpClient implements Closeable {
                 reply.readException();
                 ShanghaiJson.put(cleanup, "callbackUnregistered", true);
             } catch (Throwable ignored) {
-                ShanghaiJson.put(cleanup, "callbackUnregisterError", ignored.toString());
+                ShanghaiJson.put(cleanup, "callbackUnregisterError", android.util.Log.getStackTraceString(ignored));
             } finally {
                 reply.recycle();
                 data.recycle();
@@ -266,7 +266,7 @@ final class ShanghaiSomeIpClient implements Closeable {
                 context.unbindService(connection);
                 ShanghaiJson.put(cleanup, "unbound", true);
             } catch (Throwable error) {
-                ShanghaiJson.put(cleanup, "unbindError", error.toString());
+                ShanghaiJson.put(cleanup, "unbindError", android.util.Log.getStackTraceString(error));
             }
         }
         bound = false;
@@ -329,7 +329,7 @@ final class ShanghaiSomeIpClient implements Closeable {
                         journal.rejectAfterSeal(frame.topic, frame.payload);
                     }
                 } catch (RuntimeException error) {
-                    journal.malformed(error.getClass().getSimpleName());
+                    journal.malformed(android.util.Log.getStackTraceString(error));
                 } finally {
                     if (admitted) end();
                 }

@@ -5,6 +5,8 @@ import android.content.ComponentName;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageInfo;
 import android.graphics.BitmapFactory;
 import android.os.Bundle;
 import android.os.Handler;
@@ -26,7 +28,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Receives bounded navigation snapshots from the separately patched ReVanced GMaps process. */
 final class GMapsDirectChannel {
@@ -42,6 +43,7 @@ final class GMapsDirectChannel {
     private static final String EXTRA_IDENTITY = "com.bydhud.gmapsbridge.IDENTITY";
     private static final String EXTRA_CHANNEL_ID = "com.bydhud.gmapsbridge.CHANNEL_ID";
     private static final String EXTRA_DIAGNOSTICS = "com.bydhud.gmapsbridge.DIAGNOSTICS";
+    private static final String ACTION_READY = "com.bydhud.gmapsbridge.READY";
     private static final int PROTOCOL_VERSION = 3;
     private static final int MESSAGE_HELLO = 1;
     private static final int MESSAGE_START = 2;
@@ -51,15 +53,17 @@ final class GMapsDirectChannel {
     private static final int MESSAGE_SPEED_LIMIT = 6;
     private static final int MESSAGE_HEARTBEAT = 7;
     private static final int MESSAGE_DIAGNOSTIC = 8;
+    private static final int MESSAGE_INCIDENT = 9;
     private static final int CAP_STATE_REPLAY = 1;
     private static final int CAP_HEARTBEAT = 1 << 1;
     private static final int CAP_BITMAP_GENERATION = 1 << 2;
     private static final int CAP_ROUTE_GENERATION = 1 << 3;
+    private static final int CAP_READY_EVENTS = 1 << 4;
+    private static final int CAP_INCIDENTS = 1 << 5;
     private static final int MAX_FRAME_BYTES = 512 * 1024;
     private static final int MAX_BITMAP_DIMENSION = 256;
     static final int MAX_MANEUVER_BITMAP_CACHE = 64;
     static final int MAX_ROUTE_PAYLOAD_HISTORY = 128;
-    private static final long REGISTER_RETRY_MS = 5000L;
     private static final long PRODUCER_LEASE_MS = 5000L;
     private static final long LEASE_CHECK_MS = 2000L;
 
@@ -74,6 +78,20 @@ final class GMapsDirectChannel {
             new RoutePayloadResurrectionFence();
     private final Runnable registrationRetry = this::retryRegistration;
     private final Runnable leaseCheck = this::checkProducerLease;
+    private final GMapsRegistrationSchedule registrationSchedule = new GMapsRegistrationSchedule();
+    private final BroadcastReceiver readyReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context ignored, Intent intent) {
+            handleReady(intent);
+        }
+    };
+    private boolean readyReceiverRegistered;
+    private boolean readyEvents;
+    private boolean registrationPending;
+    private long lastReadyEpoch = -1L;
+    private long lastReadySequence = -1L;
+    private String producerInstall = "";
+    private final java.util.Set<String> capturedIdentityFailures = new java.util.HashSet<>();
+    private volatile long identityEvidenceEpoch;
 
     private volatile boolean running;
     private boolean connected;
@@ -96,14 +114,11 @@ final class GMapsDirectChannel {
     private String registrationOutcome = "not_sent";
     private boolean registrationHelloReceived;
     private boolean identityEnvironmentLogged;
-    private final AtomicBoolean identitySystemCaptureRunning = new AtomicBoolean();
-    private long lastIdentitySystemCaptureMs = -60_000L;
+    private IdentityEvidenceRequest activeIdentityEvidence;
     private static final long IDENTITY_EVIDENCE_BACKOFF_MS = 60_000L;
     private final Object identitySystemCaptureLock = new Object();
     private final java.util.ArrayDeque<IdentityEvidenceRequest> pendingIdentityEvidence = new java.util.ArrayDeque<>();
     private final java.util.LinkedHashMap<String, Long> identityEvidenceBackoffByKey = new java.util.LinkedHashMap<>();
-    private String activeIdentityEvidenceKey = "";
-    private String lastIdentityEvidenceKey = "";
     private long lastSequence = -1L;
     private long currentStructuredFrameAtMs;
     private String currentManeuver = "";
@@ -116,6 +131,14 @@ final class GMapsDirectChannel {
     private boolean guidanceUnavailable;
     private long instructionStartSequence = -1L;
     private DirectTbtFrame currentFrame;
+    private final GMapsLaneState laneState = new GMapsLaneState();
+    private final GMapsIncidentState incidentState = new GMapsIncidentState();
+    private final Runnable incidentExpiry = () -> publishIncidentFrame("incident-expired");
+    private boolean incidentCapable;
+    private int expectedProducerUid = -1;
+    private String lastIncidentDiagnostic = "";
+    private long lastIncidentMetricLogMs;
+    private long nativeRouteRevision = -1;
     // Retain the last explicit index for identity fences; presence gates same-frame partial updates.
     private int activeCurrentStepIndex = -1;
     private boolean activeCurrentStepIndexPresent;
@@ -124,8 +147,10 @@ final class GMapsDirectChannel {
         final String channelId;
         final String reason;
         final String key;
+        final long epoch;
 
-        IdentityEvidenceRequest(String channelId, String reason, long sessionGeneration) {
+        IdentityEvidenceRequest(String channelId, String reason, long sessionGeneration, long epoch) {
+            this.epoch = epoch;
             this.channelId = channelId == null ? "" : channelId;
             this.reason = reason == null ? "unknown" : reason;
             this.key = sessionGeneration + "\u0000" + this.reason;
@@ -141,8 +166,17 @@ final class GMapsDirectChannel {
         inbound = new Messenger(handler);
     }
 
+    private boolean maneuverLightSupported;
+    private ManeuverTrafficLight.Reading lastManeuverReading;
+    private int lastLightStepIndex = -1;
+    private int lastLightManeuver = -1;
+    private String lastLightRoad;
+    private String lastLightCue;
+    private String lastLightQualifier;
+
     void start(String reason) {
         handler.post(() -> {
+            identityEvidenceEpoch++;
             sessionGeneration++;
             running = true;
             connected = false;
@@ -157,7 +191,12 @@ final class GMapsDirectChannel {
             navigating = false;
             terminalLatched = false;
             resetSession();
-            registerClient("start:" + safe(reason));
+            producerInstall = producerInstall();
+            readyEvents = !producerInstall.isEmpty() && producerInstall.equals(
+                    context.getSharedPreferences("gmaps_direct", Context.MODE_PRIVATE)
+                            .getString("ready_events_install", ""));
+            registerReadyReceiver();
+            beginRegistration("start:" + safe(reason));
             handler.removeCallbacks(leaseCheck);
             handler.postDelayed(leaseCheck, LEASE_CHECK_MS);
             listener.onChannelStarted(OWNER_PACKAGE, sessionGeneration, safe(reason));
@@ -168,7 +207,7 @@ final class GMapsDirectChannel {
         handler.post(() -> {
             if (!running) return;
             connected = false;
-            registerClient("retry:" + safe(reason));
+            beginRegistration("retry:" + safe(reason));
         });
     }
 
@@ -179,13 +218,19 @@ final class GMapsDirectChannel {
             sendRegistration(ACTION_UNREGISTER, false, PROTOCOL_VERSION);
             registrationIdentity = null;
             identityChannelId = "";
+            identityEvidenceEpoch++;
             sessionGeneration++;
             running = false;
             connected = false;
             navigating = false;
             terminalLatched = false;
             handler.removeCallbacks(registrationRetry);
+            registrationPending = false;
             handler.removeCallbacks(leaseCheck);
+            if (readyReceiverRegistered) {
+                context.unregisterReceiver(readyReceiver);
+                readyReceiverRegistered = false;
+            }
             resetSession();
             listener.onLog("stopped reason=" + safe(reason));
         });
@@ -274,6 +319,16 @@ final class GMapsDirectChannel {
             return true;
         }
 
+        boolean fromPreviousRoute(long current, long incoming, String digest) {
+            return current >= 0 && incoming >= 0 && current != incoming && acceptedPayloads.containsKey(digest);
+        }
+
+        void rememberPartial(long revision, String digest) {
+            // A partial frame can change the revision without advancing the step.
+            if (revision >= 0 && digest != null && !digest.isEmpty() && !"unavailable".equals(digest))
+                acceptedPayloads.put(digest, -1);
+        }
+
         void reset() {
             acceptedPayloads.clear();
             lastAcceptedPayloadDigest = "";
@@ -317,7 +372,8 @@ final class GMapsDirectChannel {
             listener.onLog("identity_reply channelId=" + channelId + " "
                     + GMapsIdentityDiagnostics.replySender(context, message.sendingUid));
             logRegistrationIdentity("reply_" + stage);
-            if ("rejected".equals(stage)) captureIdentitySystemEvidence("rejected");
+            if ("rejected".equals(stage)) captureIdentitySystemEvidence(
+                    "rejected:" + diagnosticText(data.getString("detail"), 1024));
             return true;
         }
         long bridgeElapsedMs = data == null
@@ -419,10 +475,17 @@ final class GMapsDirectChannel {
                 }
                 int capabilities = data.getInt("capabilities", 0);
                 heartbeatCapable = (capabilities & CAP_HEARTBEAT) != 0;
+                rememberReadyCapability((capabilities & CAP_READY_EVENTS) != 0);
                 generationAwareProducer = (capabilities & CAP_BITMAP_GENERATION) != 0;
                 routeGenerationCapable = (capabilities & CAP_ROUTE_GENERATION) != 0;
+                incidentCapable = (capabilities & CAP_INCIDENTS) != 0;
                 lastHeartbeatElapsedMs = SystemClock.elapsedRealtime();
                 handler.removeCallbacks(registrationRetry);
+                registrationPending = false;
+                synchronized (identitySystemCaptureLock) {
+                    identityEvidenceEpoch++;
+                    capturedIdentityFailures.clear();
+                }
                 String helloReason = producerEpochChanged
                         ? "hello-producer-replaced" : (staleHelloRoute
                         ? "hello-stale-route" : "hello");
@@ -447,6 +510,15 @@ final class GMapsDirectChannel {
                         advertisedRouteActive, incomingRouteGeneration, activeRouteGeneration)) {
                     listener.onLiveness(OWNER_PACKAGE, sessionGeneration, helloReason);
                 }
+                return true;
+            case MESSAGE_INCIDENT:
+                if (!connected || !incidentCapable || expectedProducerUid < 0
+                        || message.sendingUid != expectedProducerUid) {
+                    listener.onLog("gmaps_incident rejected reason=identity_or_capability uid="
+                            + message.sendingUid + " expected=" + expectedProducerUid);
+                    return true;
+                }
+                handleIncident(data, incomingRouteGeneration);
                 return true;
             case MESSAGE_HEARTBEAT:
                 boolean staleHeartbeatRoute = incomingRouteGeneration >= 0L
@@ -759,12 +831,37 @@ final class GMapsDirectChannel {
         timing = timing.withParse(parseStartElapsedMs, parseEndElapsedMs);
         try {
             String shape = stringValue(summary.get("shape"));
+            if ("navigation_realtime".equals(shape)) {
+                Object lanes = laneState.realtime(summary);
+                if (lanes != null && navigating && currentFrame != null && currentFrame.hasGuidance()) {
+                    currentFrame = currentFrame.withLanes(mapLanes(lanes, true));
+                    listener.onFrame(OWNER_PACKAGE, sessionGeneration, currentFrame,
+                            "realtime-lanes-" + sequence, null, timing);
+                }
+                return;
+            }
             if ("navigation_terminal".equals(shape)) {
                 finishNavigation("terminal-shape");
                 return;
             }
+            long nextNativeRevision = longValue(summary.get("routeRevision"), -1);
+            String payloadDigest = sha256(payload);
+            if (routePayloadFence.fromPreviousRoute(nativeRouteRevision, nextNativeRevision, payloadDigest)) {
+                listener.onLog("frame ignored reason=previous-route sequence=" + sequence);
+                return;
+            }
+            if (nextNativeRevision >= 0 && nativeRouteRevision != nextNativeRevision) {
+                if (nativeRouteRevision >= 0) {
+                    currentFrame = null;
+                    clearGuidance(sequence, "route-revision-changed");
+                }
+                incidentState.reset();
+                handler.removeCallbacks(incidentExpiry);
+                nativeRouteRevision = nextNativeRevision;
+            }
             if (!"route_state".equals(shape)) {
                 if ("route_without_state".equals(shape)) {
+                    routePayloadFence.rememberPartial(nextNativeRevision, payloadDigest);
                     clearGuidance(sequence, "no-current-step:" + shape);
                 } else {
                     listener.onLog("frame ignored sequence=" + sequence + " shape=" + shape);
@@ -772,13 +869,13 @@ final class GMapsDirectChannel {
                 return;
             }
             if (!Boolean.TRUE.equals(summary.get("currentStepAvailable"))) {
+                routePayloadFence.rememberPartial(nextNativeRevision, payloadDigest);
                 clearGuidance(sequence, "no-current-step:" + shape);
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
             Integer stepIndex = integerValue(summary.get("currentStepIndex"));
             boolean stepIndexPresent = Boolean.TRUE.equals(summary.get("currentStepIndexPresent"));
-            String payloadDigest = sha256(payload);
             if (!routePayloadFence.accepts(stepIndex, stepIndexPresent, payloadDigest)) {
                 listener.onLog("frame ignored reason=payload-resurrection sequence="
                         + sequence + " currentStepIndex=" + stepIndex
@@ -859,13 +956,50 @@ final class GMapsDirectChannel {
             long distanceValue = longValue(summary.get("distanceMeters"), -1L);
             boolean distanceAvailable = distanceValue >= 0L
                     && distanceValue <= Integer.MAX_VALUE;
-            if (!distanceAvailable && !sameInstruction) {
+            long frameAtMs = data.getLong("sourceElapsedMs", -1L);
+            long seconds = data.getInt("maneuverSeconds", -1);
+            long timeAtMs = data.getLong("maneuverTimeElapsedMs", -1L);
+            int lightStep = stepIndexPresent && stepIndex != null ? stepIndex : -1;
+            boolean lightTextChanged = (roadTextPresent && lastLightRoad != null && !road.equals(lastLightRoad))
+                    || (summary.containsKey("contentDescription") && lastLightCue != null
+                            && !cue.equals(lastLightCue))
+                    || (summary.containsKey("maneuverQualifierText") && lastLightQualifier != null
+                            && !maneuverQualifierText.equals(lastLightQualifier));
+            boolean sameLightStep = lightStep >= 0 && lightStep == lastLightStepIndex
+                    && lastManeuverReading != null && !lightTextChanged
+                    && (!maneuverPresent || wireValue == lastLightManeuver);
+            if (maneuverAvailable || sameLightStep) {
+                int direction = maneuverAvailable ? lightDirection(mapping)
+                        : lastManeuverReading.direction;
+                long lightMeters = distanceAvailable ? distanceValue
+                        : sameLightStep ? lastManeuverReading.meters : -1L;
+                long distanceAt = distanceAvailable ? frameAtMs
+                        : sameLightStep ? lastManeuverReading.distanceAtMs : -1L;
+                boolean newTime = seconds >= 0 && timeAtMs >= 0 && timeAtMs <= frameAtMs;
+                lastManeuverReading = new ManeuverTrafficLight.Reading(direction, lightMeters,
+                        distanceAt, newTime ? seconds
+                                : sameLightStep ? lastManeuverReading.seconds : -1L,
+                        newTime ? timeAtMs
+                                : sameLightStep ? lastManeuverReading.timeAtMs : -1L);
+                lastLightStepIndex = lightStep;
+                if (maneuverAvailable) lastLightManeuver = wireValue;
+                if (roadTextPresent || !sameLightStep) lastLightRoad = roadTextPresent ? road : null;
+                if (summary.containsKey("contentDescription") || !sameLightStep) {
+                    lastLightCue = summary.containsKey("contentDescription") ? cue : null;
+                }
+                if (summary.containsKey("maneuverQualifierText") || !sameLightStep) {
+                    lastLightQualifier = summary.containsKey("maneuverQualifierText")
+                            ? maneuverQualifierText : null;
+                }
+                emitManeuverReading(sequence, lastManeuverReading);
+            }
+            if (maneuverAvailable && !distanceAvailable && !sameInstruction) {
                 clearGuidance(sequence, "distance-unavailable");
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
             if (!maneuverAvailable) {
-                clearGuidance(sequence, "maneuver-unavailable");
+                clearGuidance(sequence, sameLightStep ? "partial-maneuver" : "maneuver-unavailable");
                 publishGuidanceIndependentMetrics(summary, sequence, timing);
                 return;
             }
@@ -882,8 +1016,7 @@ final class GMapsDirectChannel {
                     || (summary.containsKey("maneuverQualifierText")
                     && !maneuverQualifierText.equals(currentManeuverQualifierText));
             if (instructionChanged) instructionStartSequence = sequence;
-            long frameAtMs = data.getLong(
-                    "sourceElapsedMs", SystemClock.elapsedRealtime());
+            frameAtMs = frameAtMs < 0L ? SystemClock.elapsedRealtime() : frameAtMs;
             DirectTbtFrame.SourceDistance sourceDistance = distanceAvailable && frameAtMs >= 0L
                     ? new DirectTbtFrame.SourceDistance((int) distanceValue, frameAtMs)
                     : sameInstruction ? currentFrame.getSourceDistance() : null;
@@ -906,8 +1039,7 @@ final class GMapsDirectChannel {
             currentFallbackPng = fallbackPng;
             currentInstructionFallbackSource = mapping.fallbackSource;
             currentManeuverQualifierText = maneuverQualifierText;
-            List<DirectTbtFrame.Lane> lanes = mapLanes(summary.get("lanes"),
-                    !Boolean.FALSE.equals(summary.get("laneGuidanceActive")));
+            List<DirectTbtFrame.Lane> lanes = mapLanes(laneState.route(summary), true);
             currentFrame = new DirectTbtFrame(
                     wireValue,
                     mapping.intermediate,
@@ -923,6 +1055,7 @@ final class GMapsDirectChannel {
                     tripMetrics).withVehicleTbt(
                     mapping.amapBroadcastManeuver, mapping.roundaboutExitNumber,
                     mapping.roundaboutExit).withSourceDistance(sourceDistance);
+            currentFrame = withIncident(currentFrame);
             if (stepIndexPresent && stepIndex != null) {
                 activeCurrentStepIndex = stepIndex;
             } else if (instructionChanged) {
@@ -973,6 +1106,11 @@ final class GMapsDirectChannel {
     }
 
     private void clearGuidance(long sequence, String reason) {
+        laneState.reset();
+        if (!"distance-unavailable".equals(reason) && !"partial-maneuver".equals(reason)) {
+            resetManeuverReading();
+            emitManeuverReading(sequence, null);
+        }
         currentFrame = currentFrame == null ? null : currentFrame.withoutGuidance();
         currentManeuver = "";
         currentFallbackPng = new byte[0];
@@ -1148,6 +1286,11 @@ final class GMapsDirectChannel {
     }
 
     private void resetSession() {
+        laneState.reset();
+        incidentState.reset();
+        nativeRouteRevision = -1;
+        handler.removeCallbacks(incidentExpiry);
+        resetManeuverReading();
         lastSequence = -1L;
         currentStructuredFrameAtMs = 0L;
         currentManeuver = "";
@@ -1168,20 +1311,223 @@ final class GMapsDirectChannel {
         routePayloadFence.reset();
     }
 
+    private void registerReadyReceiver() {
+        if (readyReceiverRegistered) return;
+        try {
+            IntentFilter filter = new IntentFilter(ACTION_READY);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(readyReceiver, filter, null, handler, Context.RECEIVER_EXPORTED);
+            } else {
+                context.registerReceiver(readyReceiver, filter, null, handler);
+            }
+            readyReceiverRegistered = true;
+        } catch (RuntimeException error) {
+            listener.onLog("ready receiver failed error=" + GMapsIdentityDiagnostics.error(error));
+        }
+    }
+
+    private String producerInstall() {
+        maneuverLightSupported = false;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(PACKAGE_NAME, 0);
+            expectedProducerUid = info.applicationInfo.uid;
+            maneuverLightSupported = "26.30.09.950492155".equals(info.versionName);
+            return info.applicationInfo.uid + ":" + info.versionCode + ":" + info.lastUpdateTime;
+        } catch (Exception error) {
+            listener.onLog("ready capability lookup failed error=" + GMapsIdentityDiagnostics.error(error));
+            return "";
+        }
+    }
+
+    private void emitManeuverReading(long sequence, ManeuverTrafficLight.Reading reading) {
+        if (maneuverLightSupported) {
+            listener.onManeuverReading(OWNER_PACKAGE, sessionGeneration, sequence, reading);
+        }
+    }
+
+    private void handleIncident(Bundle data, long routeGeneration) {
+        String kind = safe(data.getString("incidentKind"));
+        long id = data.getLong("incidentId", -1);
+        String type = safe(data.getString("incidentType"));
+        long meters = data.getLong("meters", -1), seconds = data.getLong("seconds", -1);
+        long now = SystemClock.elapsedRealtime();
+        String key = kind + ":" + id + ":" + type + ":" + data.getBoolean("routeActive", false)
+                + ":" + (meters >= 0) + ":" + (seconds >= 0) + ":" + routeGeneration
+                + ":" + data.getLong("nativeRouteRevision", -1);
+        if ("coverage".equals(kind)) {
+            listener.onLog("gmaps_incident coverage observerCalls=" + data.getLong("observerCalls", 0)
+                    + " routeFreeCalls=" + data.getLong("routeFreeCalls", 0)
+                    + " routeCatalogCameras=" + data.getInt("cameraCount", 0)
+                    + " errorTypes=" + data.getInt("errorTypes", 0)
+                    + " stages=" + safe(data.getString("incidentStages"))
+                    + " routeActive=" + data.getBoolean("routeActive", false));
+            return;
+        }
+        boolean logDecision = !key.equals(lastIncidentDiagnostic) || now - lastIncidentMetricLogMs >= 5_000L
+                || HudPrefs.isDetailedDebugArtifactsEnabled(context);
+        if (logDecision) {
+            lastIncidentDiagnostic = key;
+            lastIncidentMetricLogMs = now;
+            listener.onLog("gmaps_incident kind=" + kind + " id=" + id + " type=" + type
+                    + " meters=" + meters + " seconds=" + seconds
+                    + " metricMs=" + data.getLong("metricElapsedMs", -1)
+                    + " sourceMs=" + data.getLong("sourceElapsedMs", -1)
+                    + " nativeRoute=" + data.getLong("nativeRouteRevision", -1)
+                    + " route=" + routeGeneration + " routeActive=" + data.getBoolean("routeActive", false));
+        }
+        // Route-free camera observations stay diagnostic until their source is validated.
+        if (!navigating || !data.getBoolean("routeActive", false)
+                || routeGeneration < 0 || routeGeneration != activeRouteGeneration) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=inactive_or_route_generation id=" + id);
+            return;
+        }
+        long incidentRoute = data.getLong("nativeRouteRevision", -1);
+        if (nativeRouteRevision < 0 || incidentRoute != nativeRouteRevision) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=native_route_revision id=" + id
+                    + " expected=" + nativeRouteRevision + " actual=" + incidentRoute);
+            return;
+        }
+        byte[] png = data.getByteArray("incidentPng");
+        String text = safe(data.getString("incidentText"));
+        if (text.length() > 1024 || type.length() > 96
+                || (png != null && png.length > MAX_FRAME_BYTES)) {
+            listener.onLog("gmaps_incident rejected reason=size id=" + id);
+            return;
+        }
+        if (png != null && png.length > 0 && !validPngBounds(png, 80, 80)) {
+            listener.onLog("gmaps_incident rejected reason=icon-bounds id=" + id);
+            return;
+        }
+        // An admitted native prompt snapshot can arrive after its initial start/frame was replaced.
+        String acceptedKind = "update".equals(kind) && data.getBoolean("incidentActive", false)
+                && !incidentState.overlay(now).isActive() ? "start" : kind;
+        GMapsIncidentState.Event event = new GMapsIncidentState.Event(acceptedKind, id, type, text, png,
+                nativeRouteRevision, data.getLong("incidentSequence", -1),
+                data.getLong("sourceElapsedMs", -1), data.getLong("metricElapsedMs", -1), meters, seconds);
+        if (!incidentState.accept(event, now)) {
+            if (logDecision) listener.onLog("gmaps_incident rejected reason=event_admission id=" + id
+                    + " kind=" + acceptedKind + " sequence=" + event.sequence
+                    + " source=" + event.observedMs + " now=" + now);
+            return;
+        }
+        if (logDecision) listener.onLog("gmaps_incident accepted kind=" + acceptedKind + " id=" + id);
+        publishIncidentFrame("incident-" + kind);
+        handler.removeCallbacks(incidentExpiry);
+        long remaining = incidentState.remainingMs(now);
+        if (remaining > 0) handler.postDelayed(incidentExpiry, remaining);
+    }
+
+    private DirectTbtFrame withIncident(DirectTbtFrame frame) {
+        DirectTbtFrame.AlertOverlay overlay = HudPrefs.isWazeAlertsEnabled(context)
+                ? incidentState.overlay(SystemClock.elapsedRealtime()) : DirectTbtFrame.AlertOverlay.inactive();
+        return frame.withAlertOverlay(WazeDirectChannel.selectAlertOverlayCandidate(
+                overlay, frame, frame.getSourceDistance() != null));
+    }
+
+    private void publishIncidentFrame(String reason) {
+        if (!running || !navigating || currentFrame == null) return;
+        currentFrame = withIncident(currentFrame);
+        listener.onFrame(OWNER_PACKAGE, sessionGeneration, currentFrame, reason, null, null);
+    }
+
+    private void resetManeuverReading() {
+        lastManeuverReading = null;
+        lastLightStepIndex = -1;
+        lastLightManeuver = -1;
+        lastLightRoad = null;
+        lastLightCue = null;
+        lastLightQualifier = null;
+    }
+
+    private static int lightDirection(GMapsDirectManeuverMap.Result mapping) {
+        if ("DESTINATION_LEFT".equals(mapping.maneuverName)) return HudCheckTrafficLight.DIRECTION_LEFT;
+        if ("DESTINATION_RIGHT".equals(mapping.maneuverName)) return HudCheckTrafficLight.DIRECTION_RIGHT;
+        return ManeuverTrafficLight.direction(mapping.intermediate, mapping.roundaboutExit);
+    }
+
+    private void rememberReadyCapability(boolean supported) {
+        readyEvents = supported;
+        if (producerInstall.isEmpty()) return;
+        context.getSharedPreferences("gmaps_direct", Context.MODE_PRIVATE).edit()
+                .putString("ready_events_install", supported ? producerInstall : "").apply();
+    }
+
+    private void handleReady(Intent intent) {
+        if (!running || intent == null || !ACTION_READY.equals(intent.getAction())) return;
+        try {
+            PendingIntent identity = intent.getParcelableExtra(EXTRA_IDENTITY);
+            int uid = context.getPackageManager().getApplicationInfo(PACKAGE_NAME, 0).uid;
+            String creatorPackage = identity == null ? "missing" : identity.getCreatorPackage();
+            int creatorUid = identity == null ? -1 : identity.getCreatorUid();
+            int protocol = intent.getIntExtra(EXTRA_PROTOCOL, -1);
+            if (!PACKAGE_NAME.equals(creatorPackage) || uid != creatorUid || protocol != PROTOCOL_VERSION) {
+                listener.onLog("ready ignored reason=identity_or_protocol protocol=" + protocol
+                        + " creatorPackage=" + creatorPackage + " creatorUid=" + creatorUid + " expectedUid=" + uid);
+                return;
+            }
+            long epoch = intent.getLongExtra("producerEpoch", -1L);
+            long sequence = intent.getLongExtra("readySequence", -1L);
+            if (epoch <= 0L || sequence <= 0L || epoch < lastReadyEpoch
+                    || epoch < producerEpoch || (epoch == lastReadyEpoch && sequence <= lastReadySequence)) return;
+            boolean newProducer = epoch != producerEpoch && epoch != lastReadyEpoch;
+            lastReadyEpoch = epoch;
+            lastReadySequence = sequence;
+            rememberReadyCapability(true);
+            // Readiness never changes route ownership or supplies navigation data.
+            boolean lostClient = safe(intent.getStringExtra("reason")).startsWith("client_lost:");
+            if (connected && !newProducer && !lostClient) return;
+            if (!connected && registrationPending && registrationSchedule.attempts() < 3) return;
+            listener.onLog("ready received epoch=" + epoch + " reason="
+                    + diagnosticText(intent.getStringExtra("reason"), 80));
+            connected = false;
+            beginRegistration("bridge-ready");
+        } catch (RuntimeException | android.content.pm.PackageManager.NameNotFoundException error) {
+            listener.onLog("ready ignored error=" + GMapsIdentityDiagnostics.error(error));
+        }
+    }
+
+    private void beginRegistration(String reason) {
+        handler.removeCallbacks(registrationRetry);
+        if (!identityChannelId.isEmpty()) {
+            listener.onLog("identity_request_end channelId=" + identityChannelId
+                    + " outcome=" + registrationOutcome + " helloReceived=" + registrationHelloReceived);
+        }
+        channelId = "byd_hud_" + sessionGeneration + "_"
+                + (++registrationNonce) + "_" + SystemClock.elapsedRealtime();
+        identityChannelId = channelId;
+        registrationOutcome = "creating";
+        registrationHelloReceived = false;
+        registrationIdentity = null;
+        registrationSchedule.begin(SystemClock.elapsedRealtime());
+        registerClient(reason);
+    }
+
     private void registerClient(String reason) {
         handler.removeCallbacks(registrationRetry);
         boolean current = sendRegistration(ACTION_REGISTER, true, PROTOCOL_VERSION);
         if (current) {
-            listener.onLog("registration sent reason=" + reason);
+            listener.onLog("registration sent reason=" + reason
+                    + (registrationSchedule.attempts() < 3
+                    ? " attempt=" + (registrationSchedule.attempts() + 1) : " legacy=true")
+                    + " channelId=" + channelId);
         } else {
             listener.onHandshakeUnavailable(
                     OWNER_PACKAGE, sessionGeneration, "registration-failed");
         }
-        if (running && !connected) handler.postDelayed(registrationRetry, REGISTER_RETRY_MS);
+        long delay = registrationSchedule.afterAttempt(SystemClock.elapsedRealtime(),
+                readyEvents && readyReceiverRegistered);
+        registrationPending = running && !connected && delay >= 0L;
+        if (registrationPending) handler.postDelayed(registrationRetry, delay);
+        else if (running && !connected) listener.onLog("registration waiting_for_ready channelId=" + channelId);
     }
 
     private void retryRegistration() {
-        if (running && !connected) registerClient("periodic");
+        registrationPending = false;
+        if (!running || connected) return;
+        if (!registrationHelloReceived && !"rejected".equals(registrationOutcome)) {
+            captureIdentitySystemEvidence("missing_hello_or_registration_result");
+        }
+        registerClient(registrationSchedule.attempts() < 3 ? "bounded-retry" : "legacy-discovery");
     }
 
     private void checkProducerLease() {
@@ -1192,7 +1538,7 @@ final class GMapsDirectChannel {
             connected = false;
             listener.onLog("producer lease expired elapsedMs="
                     + (now - lastHeartbeatElapsedMs));
-            registerClient("producer-lease-expired");
+            beginRegistration("producer-lease-expired");
         }
         handler.postDelayed(leaseCheck, LEASE_CHECK_MS);
     }
@@ -1202,23 +1548,6 @@ final class GMapsDirectChannel {
         boolean sent = false;
         String stage = "prepare";
         try {
-            if (includeClient) {
-                if (!identityChannelId.isEmpty()) {
-                    listener.onLog("identity_request_end channelId=" + identityChannelId
-                            + " outcome=" + registrationOutcome + " helloReceived=" + registrationHelloReceived);
-                    logRegistrationIdentity("before_replace");
-                    if (!registrationHelloReceived
-                            && !"rejected".equals(registrationOutcome)) {
-                        captureIdentitySystemEvidence("missing_hello_or_registration_result");
-                    }
-                }
-                channelId = "byd_hud_" + sessionGeneration + "_"
-                        + (++registrationNonce) + "_" + SystemClock.elapsedRealtime();
-                identityChannelId = channelId;
-                registrationOutcome = "creating";
-                registrationHelloReceived = false;
-                registrationIdentity = null;
-            }
             if (!identityEnvironmentLogged) {
                 listener.onLog("identity_environment " + GMapsIdentityDiagnostics.environment(context));
                 identityEnvironmentLogged = true;
@@ -1229,7 +1558,7 @@ final class GMapsDirectChannel {
             stage = "create_identity";
             PendingIntent token = identity();
             if (includeClient) registrationIdentity = token;
-            listener.onLog("identity_snapshot channelId=" + channelId + " stage=before_send"
+            if (registrationSchedule.attempts() == 0) listener.onLog("identity_snapshot channelId=" + channelId + " stage=before_send"
                     + " action=" + action + " requestCode=" + GMapsIdentityDiagnostics.REQUEST
                     + " flags=" + GMapsIdentityDiagnostics.FLAGS + " "
                     + GMapsIdentityDiagnostics.snapshot(context, token, true));
@@ -1253,13 +1582,13 @@ final class GMapsDirectChannel {
             }, handler, 0, null, null);
             sent = true;
             if (includeClient) registrationOutcome = "sent";
-            logRegistrationIdentity("after_send");
+            if (registrationSchedule.attempts() == 0) logRegistrationIdentity("after_send");
             return true;
         } catch (Throwable error) {
             registrationOutcome = "exception_" + stage;
             listener.onLog("registration failed action=" + action + " channelId=" + channelId
                     + " stage=" + stage + " error=" + GMapsIdentityDiagnostics.error(error));
-            captureIdentitySystemEvidence(registrationOutcome);
+            captureIdentitySystemEvidence(registrationOutcome + ":" + GMapsIdentityDiagnostics.error(error));
             return false;
         } finally {
             listener.onLog("gmaps_timing "
@@ -1281,41 +1610,51 @@ final class GMapsDirectChannel {
 
     private void captureIdentitySystemEvidence(String reason) {
         IdentityEvidenceRequest requested = new IdentityEvidenceRequest(
-                identityChannelId, reason, sessionGeneration);
-        IdentityEvidenceRequest start = null;
+                identityChannelId, reason, sessionGeneration, identityEvidenceEpoch);
         long now = SystemClock.elapsedRealtime();
         synchronized (identitySystemCaptureLock) {
-            if (requested.key.equals(activeIdentityEvidenceKey)) return;
+            if (capturedIdentityFailures.contains(requested.reason)) return;
+            if (activeIdentityEvidence != null && activeIdentityEvidence.epoch == requested.epoch
+                    && requested.key.equals(activeIdentityEvidence.key)) return;
             for (IdentityEvidenceRequest pending : pendingIdentityEvidence) {
-                if (requested.key.equals(pending.key)) return;
+                if (pending.epoch == requested.epoch && requested.key.equals(pending.key)) return;
             }
-            // A changed reason/channel is new evidence and bypasses same-reason backoff.
+            // Capture each cause once until a successful HELLO; retry nonces are not new evidence.
             Long lastForKey = identityEvidenceBackoffByKey.get(requested.key);
             if (lastForKey != null && now - lastForKey < IDENTITY_EVIDENCE_BACKOFF_MS) return;
-            // Preserve a previously started legacy capture while its identity is unknown.
-            if (lastIdentityEvidenceKey.isEmpty() && lastIdentitySystemCaptureMs > 0L
-                    && now - lastIdentitySystemCaptureMs < IDENTITY_EVIDENCE_BACKOFF_MS) return;
-            if (identitySystemCaptureRunning.get()) {
+            if (activeIdentityEvidence != null) {
                 pendingIdentityEvidence.addLast(requested);
                 return;
             }
-            identitySystemCaptureRunning.set(true);
-            activeIdentityEvidenceKey = requested.key;
-            lastIdentityEvidenceKey = requested.key;
-            lastIdentitySystemCaptureMs = now;
-            rememberIdentityEvidenceSchedule(requested.key, now);
-            start = requested;
+            activeIdentityEvidence = requested;
         }
-        startIdentityEvidenceCapture(start);
+        startIdentityEvidenceCapture(requested);
+    }
+
+    private void deferIdentityEvidence(IdentityEvidenceRequest request) {
+        LocalAdbBridge.afterForegroundAuthorization(identitySystemCaptureLock,
+                () -> handler.post(() -> startIdentityEvidenceCapture(request)));
     }
 
     private void startIdentityEvidenceCapture(IdentityEvidenceRequest request) {
         if (request == null) return;
+        if (request.epoch != identityEvidenceEpoch) {
+            finishIdentityEvidenceCapture(request);
+            return;
+        }
+        if (!LocalAdbBridge.admitsBackgroundAdbHandshake(SystemClock.elapsedRealtime())) {
+            deferIdentityEvidence(request);
+            return;
+        }
         listener.onLog("identity_system channelId=" + request.channelId
                 + " state=scheduled reason=" + request.reason);
         Thread capture = new Thread(() -> {
+            boolean deferred = false;
+            long started = SystemClock.elapsedRealtime();
             try {
                 LocalAdbBridge.ShellResult result = LocalAdbBridge.captureGMapsIdentityEvidence(context);
+                deferred = result.deferred();
+                if (deferred) return;
                 listener.onLog("identity_system channelId=" + request.channelId + " exit=" + result.exitCode
                         + " status=" + result.status + " error=" + GMapsIdentityDiagnostics.text(result.error, 900)
                         + " truncated=" + result.truncated + " droppedBytes=" + result.droppedBytes);
@@ -1329,7 +1668,15 @@ final class GMapsDirectChannel {
                 listener.onLog("identity_system channelId=" + request.channelId + " state=failed error="
                         + GMapsIdentityDiagnostics.error(error));
             } finally {
-                finishIdentityEvidenceCapture(request);
+                if (deferred) {
+                    deferIdentityEvidence(request);
+                } else {
+                    synchronized (identitySystemCaptureLock) {
+                        if (request.epoch == identityEvidenceEpoch) capturedIdentityFailures.add(request.reason);
+                        rememberIdentityEvidenceSchedule(request.key, started);
+                    }
+                    finishIdentityEvidenceCapture(request);
+                }
             }
         }, "BydHudIdentityEvidence");
         try { capture.start(); }
@@ -1343,22 +1690,17 @@ final class GMapsDirectChannel {
     private void finishIdentityEvidenceCapture(IdentityEvidenceRequest finished) {
         IdentityEvidenceRequest next = null;
         synchronized (identitySystemCaptureLock) {
-            if (finished != null && finished.key.equals(activeIdentityEvidenceKey)) {
-                activeIdentityEvidenceKey = "";
-            }
+            if (finished != activeIdentityEvidence) return;
             while (!pendingIdentityEvidence.isEmpty()) {
                 IdentityEvidenceRequest candidate = pendingIdentityEvidence.removeFirst();
+                if (candidate.epoch != identityEvidenceEpoch) continue;
                 long now = SystemClock.elapsedRealtime();
                 Long lastForKey = identityEvidenceBackoffByKey.get(candidate.key);
                 if (lastForKey != null && now - lastForKey < IDENTITY_EVIDENCE_BACKOFF_MS) continue;
                 next = candidate;
-                activeIdentityEvidenceKey = candidate.key;
-                lastIdentityEvidenceKey = candidate.key;
-                lastIdentitySystemCaptureMs = now;
-                rememberIdentityEvidenceSchedule(candidate.key, now);
                 break;
             }
-            identitySystemCaptureRunning.set(next != null);
+            activeIdentityEvidence = next;
         }
         if (next != null) startIdentityEvidenceCapture(next);
     }
@@ -1432,11 +1774,11 @@ final class GMapsDirectChannel {
             if (!(arrowsValue instanceof List) || ((List<?>) arrowsValue).isEmpty()) {
                 return Collections.emptyList();
             }
-            Map<?, ?> firstSupported = null;
-            Map<?, ?> recommendedSupported = null;
+            int fullMask = 0;
+            int recommendedMask = 0;
             StringBuilder raw = new StringBuilder();
             for (Object arrowValue : (List<?>) arrowsValue) {
-                if (!(arrowValue instanceof Map)) continue;
+                if (!(arrowValue instanceof Map)) return Collections.emptyList();
                 Map<?, ?> arrow = (Map<?, ?>) arrowValue;
                 if (raw.length() > 0) raw.append('|');
                 raw.append("shape=").append(stringValue(arrow.get("shape")))
@@ -1445,21 +1787,16 @@ final class GMapsDirectChannel {
                         .append("(").append(intValue(arrow.get("sideEnum"), -1)).append(')')
                         .append(",recommended=")
                         .append(Boolean.TRUE.equals(arrow.get("recommended")));
-                int direction = mapLaneDirection(arrow);
-                if (direction == 0) continue;
-                if (firstSupported == null) firstSupported = arrow;
-                if (Boolean.TRUE.equals(arrow.get("recommended"))
-                        && recommendedSupported == null) {
-                    recommendedSupported = arrow;
-                }
+                int direction = mapLaneMask(arrow);
+                if (direction == 0) return Collections.emptyList();
+                fullMask |= direction;
+                if (Boolean.TRUE.equals(arrow.get("recommended"))) recommendedMask |= direction;
             }
-            Map<?, ?> selected = recommendedSupported == null
-                    ? firstSupported : recommendedSupported;
-            if (selected == null) return Collections.emptyList();
-            int direction = mapLaneDirection(selected);
+            int direction = DirectTbtFrame.Lane.instrumentCodeForMask(fullMask);
+            if (direction < 0) return Collections.emptyList();
+            int recommendation = DirectTbtFrame.Lane.instrumentCodeForMask(recommendedMask);
             mapped.add(new DirectTbtFrame.Lane(
-                    direction,
-                    Boolean.TRUE.equals(selected.get("recommended")),
+                    direction, recommendation < 0 ? DirectTbtFrame.Lane.NO_RECOMMENDATION : recommendation,
                     raw.toString()));
         }
         return mapped;
@@ -1473,16 +1810,16 @@ final class GMapsDirectChannel {
                 && left.getSourceMode().equals(right.getSourceMode());
     }
 
-    private static int mapLaneDirection(Map<?, ?> arrow) {
+    private static int mapLaneMask(Map<?, ?> arrow) {
         int shape = intValue(arrow.get("shapeEnum"), -1);
-        if (shape == 1 || shape == 2) return 9;
+        if (shape == 1 || shape == 2) return 1;
         if (shape < 3 || shape > 10) return 0;
         int side = intValue(arrow.get("sideEnum"), -1);
-        if (side == 1) return 2;
-        if (side == 2) return 3;
+        if (side == 1) return shape >= 9 ? 8 : 2;
+        if (side == 2) return shape >= 9 ? 16 : 4;
         String sideText = safe(stringValue(arrow.get("side"))).toUpperCase(Locale.US);
-        if (sideText.contains("LEFT")) return 2;
-        if (sideText.contains("RIGHT")) return 3;
+        if (sideText.contains("LEFT")) return shape >= 9 ? 8 : 2;
+        if (sideText.contains("RIGHT")) return shape >= 9 ? 16 : 4;
         return 0;
     }
 
@@ -1776,6 +2113,8 @@ final class GMapsDirectChannel {
         void onNavigationStarted(String ownerPackage, long sessionGeneration, String reason);
         void onGuidanceUnavailable(
                 String ownerPackage, long sessionGeneration, long sequence, String reason);
+        default void onManeuverReading(String ownerPackage, long sessionGeneration,
+                long sequence, ManeuverTrafficLight.Reading reading) {}
         void onFrame(String ownerPackage, long sessionGeneration,
                 DirectTbtFrame frame, String reason, BitmapSelection bitmapSelection,
                 GMapsTimingDiagnostics.Frame timing);

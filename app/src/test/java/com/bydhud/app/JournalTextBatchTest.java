@@ -106,6 +106,27 @@ public final class JournalTextBatchTest {
         assertTrue(LogShareZip.appendLog(partShard));
     }
 
+    @Test public void shellRecoveryContextTerminatorDoesNotMarkExportPartial() throws Exception {
+        String label = "u:r:shell:s0";
+        assertEquals(label, FailureDiagnostics.selinuxContextForLog(label));
+        assertEquals("u:r:\0shell:s0\\0", FailureDiagnostics.selinuxContextForLog("u:r:\0shell:s0\0"));
+        File source = temporaryFolder.newFile("shell-runtime-recovery-1.log");
+        String line = "proxySelinux=" + FailureDiagnostics.selinuxContextForLog(label + "\0") + "\n";
+        Files.write(source.toPath(), line.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        File staging = temporaryFolder.newFolder();
+        String entry = "day/logs/" + source.getName();
+        List<String> omissions = new ArrayList<>(), corruptions = new ArrayList<>();
+        List<LogShareZip.SnapshotFile> copied = LogShareZip.copySnapshotToStaging(staging,
+                Collections.singletonList(new LogShareZip.SnapshotFile(source, entry, source.length())),
+                omissions, corruptions);
+        assertArrayEquals("proxySelinux=u:r:shell:s0\\0\n".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                Files.readAllBytes(new File(staging, entry).toPath()));
+        JSONObject health = new JSONObject().put("lossObserved", false);
+        LogShareZip.addWriterStatus(staging, copied, Collections.singletonList("day"), true, true,
+                new JSONObject().put("generatedAt", 1_700_000_000_000L), omissions, corruptions, health);
+        assertEquals("FULL", health.getString("collectionOutcome"));
+    }
+
     @Test public void exportPreservesNulDamagedLogsAndMarksRecordingIncomplete() throws Exception {
         File source = temporaryFolder.newFile("events.log.1");
         byte[] bytes = (repeat('a', 65_534) + "\0\0\0\0\nlast record").getBytes(Charset.defaultCharset());

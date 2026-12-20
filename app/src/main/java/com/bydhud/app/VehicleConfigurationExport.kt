@@ -12,7 +12,7 @@ import java.util.concurrent.Executors
 
 enum class ConfigurationExportPhase {
     INVENTORY, DIAGNOSTICS, COPYING, ARCHIVING, WAITING_FOR_SHARE, READY,
-    FAILED, CANCELLING, CANCELLED, EXPIRED,
+    FAILED, CANCELLING, CANCELLED, EXPIRED, OUTCOME_UNKNOWN,
     WAITING_FOR_DESTINATION, SAVING_DOCUMENT, SAVE_RESULT
 }
 
@@ -46,7 +46,8 @@ data class ConfigurationExportSnapshot(
     val saveStartedAtElapsedMs: Long = 0L,
     val saveSucceeded: Boolean? = null,
     val saveCancelled: Boolean = false,
-    val autoOpenDestination: Boolean = false
+    val autoOpenDestination: Boolean = false,
+    val lastPhase: String = ""
 )
 
 internal fun configurationExportElapsedSeconds(
@@ -66,6 +67,8 @@ object VehicleConfigurationExport {
     private var archives: List<File> = emptyList()
     private var eventContext: Context? = null
     private val loggedPhases = mutableSetOf<String>()
+    @Volatile private var generation = 0L
+    private const val PENDING = "configuration_pending_"
 
     @JvmStatic
     @Synchronized
@@ -88,13 +91,16 @@ object VehicleConfigurationExport {
         restoredId: String?
     ): Boolean {
         val current = state.value
-        if (active != null || current?.phase in setOf(ConfigurationExportPhase.WAITING_FOR_DESTINATION,
-                ConfigurationExportPhase.SAVING_DOCUMENT) || !MainActivity.claimShareOperation()) return false
-        val control = VehicleConfigurationZip.Control()
         val app = context.applicationContext
         val operationId = restoredId ?: UUID.randomUUID().toString()
         val restored = if (restoredId == null) null else ShellRuntimeSession.prefs(app)
             .getString("configuration_work", "")?.takeIf { it.isNotEmpty() }?.let { org.json.JSONObject(it) }
+        if (restoredId != null && (restored?.optString("id") != restoredId ||
+                !ShellWorkClient.sameExportBoot(app, restored, "configuration") ||
+                HudPrefs.isUserShutdownActive(app) || current != null)) return false
+        if (active != null || current?.phase in setOf(ConfigurationExportPhase.WAITING_FOR_DESTINATION,
+                ConfigurationExportPhase.SAVING_DOCUMENT) || !MainActivity.claimShareOperation()) return false
+        val control = VehicleConfigurationZip.Control()
         val startedElapsedMs = restored?.optLong("elapsed") ?: SystemClock.elapsedRealtime()
         val startedEpochMs = restored?.optLong("started") ?: System.currentTimeMillis()
         val savedDestination = restored?.optString("destination")?.let {
@@ -117,13 +123,17 @@ object VehicleConfigurationExport {
         persist()
         logEvent("started")
         var cancellationConfirmed = false
-        var resumeAfterCancelRace = false
         var outcomeUnknown = false
         var restoringCancellation = false
+        val submittedGeneration = generation
         try {
             worker.execute {
                 control.worker = Thread.currentThread()
+                ShellWorkClient.beginExportObservation { generation != submittedGeneration }
                 try {
+                    control.check()
+                    if (restored != null && !ShellWorkClient.hasRequest(app, "configuration", operationId))
+                        throw java.io.IOException("No retained configuration export request")
                     if (restored?.optString("phase") == ConfigurationExportPhase.CANCELLING.name) {
                         restoringCancellation = true
                         val cancellation = confirmShellCancellation(app, operationId)
@@ -165,17 +175,8 @@ object VehicleConfigurationExport {
                         }
                     }
                     synchronized(this) {
-                        if (active !== control) {
-                            result.volumes.forEach(LogShareZip::deleteArtifact)
-                            return@synchronized
-                        }
-                        if (control.isCancelled) {
-                            // Preserve the same-ID shell result; cancellation raced with completion.
-                            resumeAfterCancelRace = true
-                            state.value = state.value?.copy(phase = ConfigurationExportPhase.CANCELLING,
-                                detail = "Shell work completed before cancellation was confirmed")
-                            return@synchronized
-                        }
+                        if (active !== control || state.value?.operationId != operationId) return@synchronized
+                        if (control.isCancelled) state.value = state.value?.copy(autoOpenDestination = false)
                         archives = if (result.ok) result.volumes else emptyList()
                         ConfigurationExportArtifacts.checkAsync(app)
                         state.value = state.value!!.copy(
@@ -202,6 +203,7 @@ object VehicleConfigurationExport {
                         }
                     }
                 } catch (error: Exception) {
+                    if (synchronized(this) { active !== control } || HudPrefs.isUserShutdownActive(app)) return@execute
                     if (restoringCancellation) {
                         outcomeUnknown = true
                         synchronized(this) {
@@ -217,13 +219,8 @@ object VehicleConfigurationExport {
                             when (cancellation.optString("state")) {
                                 "CANCELLED" -> cancellationConfirmed = true
                                 "SUCCEEDED" -> {
-                                    resumeAfterCancelRace = true
-                                    synchronized(this) {
-                                        if (active === control) {
-                                            state.value = state.value?.copy(phase = ConfigurationExportPhase.CANCELLING,
-                                                detail = "Shell work completed before cancellation was confirmed")
-                                        }
-                                    }
+                                    // The worker already finished. Observe its result without starting another export.
+                                    outcomeUnknown = true
                                 }
                                 "FAILED", "INTERRUPTED" -> {
                                     val shellFailure = shellTerminalFailure(cancellation)
@@ -236,7 +233,7 @@ object VehicleConfigurationExport {
                                         }
                                     }
                                 }
-                                else -> Unit
+                                else -> outcomeUnknown = true
                             }
                         } catch (unknown: InstrumentProxyManager.ShellWorkOutcomeUnknownException) {
                             outcomeUnknown = true
@@ -266,11 +263,20 @@ object VehicleConfigurationExport {
                         }
                     }
                 } finally {
+                    ShellWorkClient.endExportObservation()
                     synchronized(this) {
                         var openDestinationId: String? = null
                         if (active === control) {
                             val ended = SystemClock.elapsedRealtime()
-                            if (control.isCancelled && cancellationConfirmed && state.value != null) {
+                            if (outcomeUnknown || (!cancellationConfirmed &&
+                                    state.value?.phase == ConfigurationExportPhase.CANCELLING)) {
+                                state.value = state.value?.let {
+                                    it.copy(phase = ConfigurationExportPhase.OUTCOME_UNKNOWN,
+                                        lastPhase = it.phase.name, endedAtElapsedMs = ended,
+                                        autoOpenDestination = false)
+                                }
+                                observeResult(app, operationId)
+                            } else if (control.isCancelled && cancellationConfirmed && state.value != null) {
                                 state.value = state.value!!.copy(phase = ConfigurationExportPhase.CANCELLED,
                                     archiveAvailable = false, currentFile = "", detail = "",
                                     endedAtElapsedMs = ended,
@@ -285,7 +291,7 @@ object VehicleConfigurationExport {
                             }
                             state.value?.let {
                                 logProgress(it)
-                                if (outcomeUnknown || it.phase == ConfigurationExportPhase.CANCELLING) {
+                                if (it.phase == ConfigurationExportPhase.OUTCOME_UNKNOWN) {
                                     logEvent("outcome_pending phase=${it.phase} detail=${safe(it.detail)}")
                                 } else {
                                     logEvent("finished phase=${it.phase} duration_s=${it.elapsedSeconds}")
@@ -300,7 +306,6 @@ object VehicleConfigurationExport {
                     }
                     control.close()
                     Thread.interrupted()
-                    if (resumeAfterCancelRace) worker.execute { start(app, operationId) }
                 }
             }
         } catch (error: RuntimeException) {
@@ -636,27 +641,96 @@ object VehicleConfigurationExport {
     @JvmStatic
     @Synchronized
     fun shutdown() {
+        generation++
+        ExportRecovery.stop(configuration = true)
         val current = state.value
         if (current?.phase == ConfigurationExportPhase.SAVING_DOCUMENT) {
             eventContext?.let { ArchiveDocumentSave.cancel(it, current.operationId) }
         }
-        eventContext?.let { ShellRuntimeSession.prefs(it).edit().remove("configuration_work").commit() }
+        eventContext?.let {
+            val prefs = ShellRuntimeSession.prefs(it)
+            val editor = prefs.edit().remove("configuration_work")
+            prefs.all.keys.filter { key -> key.startsWith(PENDING) }.forEach { key -> editor.remove(key) }
+            editor.commit()
+        }
         active?.cancel()
+        active = null
         state.value = null
         archives = emptyList()
         eventContext = null
     }
 
+    private fun observeResult(app: Context, id: String) {
+        val owner = generation
+        ExportRecovery.watch(app, "configuration", id) { job, status ->
+            val result = if (status.optString("state") == "SUCCEEDED")
+                ShellWorkExports.configurationResult(job, status.getJSONObject("result")) else null
+            synchronized(this) {
+                if (generation != owner || HudPrefs.isUserShutdownActive(app)) return@synchronized
+                val current = state.value
+                if (current?.operationId == id && current.phase == ConfigurationExportPhase.OUTCOME_UNKNOWN) {
+                    archives = result?.volumes.orEmpty()
+                    val expires = result?.let { it.completedAtMs + ConfigurationExportArtifacts.RETENTION_MS } ?: 0L
+                    val phase = when {
+                        status.optString("state") == "CANCELLED" -> ConfigurationExportPhase.CANCELLED
+                        result == null -> ConfigurationExportPhase.FAILED
+                        else -> restoredArchivePhase(archives, expires, System.currentTimeMillis())
+                    }
+                    state.value = current.copy(phase = phase, archiveAvailable = phase == ConfigurationExportPhase.READY,
+                        unavailableFiles = result?.unavailableFiles ?: 0, archiveBytes = archives.sumOf { it.length() },
+                        archiveName = archives.firstOrNull()?.name.orEmpty(), volumeSizes = archives.map { it.length() },
+                        completedAtEpochMs = result?.completedAtMs ?: 0L, expiresAtEpochMs = expires,
+                        endedAtElapsedMs = SystemClock.elapsedRealtime(), currentFile = "",
+                        detail = if (phase != ConfigurationExportPhase.FAILED) ""
+                            else if (result == null) diagnostic(shellTerminalFailure(status), "reconcile")
+                            else "Configuration archive volume missing")
+                    logEvent("reconciled phase=$phase")
+                }
+                ShellRuntimeSession.prefs(app).edit().remove(PENDING + id).apply()
+                ConfigurationExportArtifacts.checkAsync(app)
+            }
+        }
+    }
+
     @JvmStatic
+    fun restoredArchivePhase(files: List<File>, expires: Long, now: Long): ConfigurationExportPhase = when {
+        expires <= now -> ConfigurationExportPhase.EXPIRED
+        files.isEmpty() || files.any { !it.isFile || it.length() == 0L } -> ConfigurationExportPhase.FAILED
+        else -> ConfigurationExportPhase.READY
+    }
+
+    @JvmStatic
+    @Synchronized
     fun restore(context: Context) {
+        if (HudPrefs.isUserShutdownActive(context) || active != null || state.value != null) return
+        val prefs = ShellRuntimeSession.prefs(context)
+        val boot = ShellRuntimeSession.boot(context)
+        prefs.all.filterKeys { it.startsWith(PENDING) }.forEach { (key, recorded) ->
+            if (boot >= 0 && recorded == boot) observeResult(context, key.removePrefix(PENDING))
+            else if (boot >= 0 && recorded is Int && recorded >= 0) prefs.edit().remove(key).apply()
+        }
         val saved = ShellRuntimeSession.prefs(context).getString("configuration_work", "") ?: ""
         if (saved.isEmpty()) return
         try {
             val value = org.json.JSONObject(saved)
+            if (!ShellWorkClient.sameExportBoot(context, value, "configuration")) return
             val phase = ConfigurationExportPhase.valueOf(value.getString("phase"))
             if (phase in setOf(ConfigurationExportPhase.INVENTORY, ConfigurationExportPhase.DIAGNOSTICS,
                     ConfigurationExportPhase.COPYING, ConfigurationExportPhase.ARCHIVING, ConfigurationExportPhase.CANCELLING)) {
-                start(context, value.getString("id"))
+                val id = value.getString("id")
+                if (!start(context, id)) {
+                    // Another export owns the preparation slot. Recheck identity after release.
+                    val owner = generation
+                    worker.execute {
+                        while (true) {
+                            synchronized(this) {
+                                if (generation != owner || state.value != null || HudPrefs.isUserShutdownActive(context)
+                                    || prefs.getString("configuration_work", "") != saved || start(context, id)) return@execute
+                            }
+                            Thread.sleep(250)
+                        }
+                    }
+                }
             } else {
                 eventContext = context.applicationContext
                 archives = ShellWorkEntryPoint.strings(value.getJSONArray("archives")).map(::File)
@@ -665,7 +739,7 @@ object VehicleConfigurationExport {
                 } ?: ArchiveExportDestination.SHARE
                 state.value = ConfigurationExportSnapshot(value.getString("id"), phase,
                     value.getLong("started"), value.getLong("elapsed"), value.optLong("ended"),
-                    archiveAvailable = value.optBoolean("available") && archives.all { it.isFile },
+                    archiveAvailable = value.optBoolean("available") && archives.isNotEmpty() && archives.all { it.isFile && it.length() > 0L },
                     archiveName = archives.firstOrNull()?.name.orEmpty(),
                     archiveBytes = archives.sumOf { it.length() }, volumeSizes = archives.map { it.length() },
                     completedAtEpochMs = value.optLong("completed"), expiresAtEpochMs = value.optLong("expires"),
@@ -675,7 +749,17 @@ object VehicleConfigurationExport {
                     saveStartedAtElapsedMs = value.optLong("saveStartedAtElapsed"),
                     saveSucceeded = if (value.has("saveSucceeded")) value.optBoolean("saveSucceeded") else null,
                     saveCancelled = value.optBoolean("saveCancelled"),
-                    autoOpenDestination = value.optBoolean("autoOpenDestination", false))
+                    autoOpenDestination = value.optBoolean("autoOpenDestination", false), lastPhase = value.optString("lastPhase"))
+                val loaded = state.value!!
+                if (phase == ConfigurationExportPhase.OUTCOME_UNKNOWN) observeResult(context, loaded.operationId)
+                if ((phase == ConfigurationExportPhase.WAITING_FOR_SHARE && !MainActivity.hasPendingShare(loaded.operationId))
+                    || phase == ConfigurationExportPhase.READY) {
+                    val resolved = restoredArchivePhase(archives, loaded.expiresAtEpochMs, System.currentTimeMillis())
+                    state.value = loaded.copy(phase = resolved, autoOpenDestination = false,
+                        archiveAvailable = resolved == ConfigurationExportPhase.READY,
+                        detail = if (resolved == ConfigurationExportPhase.FAILED) "Configuration archive volume missing" else loaded.detail)
+                    if (loaded != state.value) persist()
+                }
                 var restored = state.value
                 if (restored?.phase == ConfigurationExportPhase.SAVING_DOCUMENT) {
                     if (ArchiveDocumentSave.wasSaved(restored.operationId)) {
@@ -694,17 +778,16 @@ object VehicleConfigurationExport {
                 restored = state.value
                 if (restored?.phase == ConfigurationExportPhase.WAITING_FOR_DESTINATION) {
                     saveAsReady(restored.operationId)
-                } else if (restored?.phase == ConfigurationExportPhase.READY && restored.autoOpenDestination) {
-                    openSelectedDestination(restored.operationId)
                 }
             }
-        } catch (error: Exception) { AppEventLogger.event(context, "configuration_restore_failed ${error.javaClass.simpleName}") }
+        } catch (error: Exception) { AppEventLogger.event(context, diagnostic(error, "restore")) }
     }
 
     private fun persist() {
         val app = eventContext ?: return
         val current = state.value ?: return
         val value = org.json.JSONObject().put("id", current.operationId).put("phase", current.phase.name)
+            .put("boot", ShellRuntimeSession.boot(app)).put("lastPhase", current.lastPhase)
             .put("started", current.startedAtEpochMs).put("elapsed", current.startedAtElapsedMs)
             .put("ended", current.endedAtElapsedMs).put("available", current.archiveAvailable)
             .put("completed", current.completedAtEpochMs).put("expires", current.expiresAtEpochMs)
@@ -714,7 +797,10 @@ object VehicleConfigurationExport {
             .put("saveSucceeded", current.saveSucceeded)
             .put("saveCancelled", current.saveCancelled).put("autoOpenDestination", current.autoOpenDestination)
             .put("archives", org.json.JSONArray(archives.map { it.path }))
-        ShellRuntimeSession.prefs(app).edit().putString("configuration_work", value.toString()).commit()
+        val editor = ShellRuntimeSession.prefs(app).edit().putString("configuration_work", value.toString())
+        if (current.phase == ConfigurationExportPhase.OUTCOME_UNKNOWN)
+            editor.putInt(PENDING + current.operationId, value.getInt("boot"))
+        editor.commit()
     }
 
     private fun failureDetail(error: Exception): String =

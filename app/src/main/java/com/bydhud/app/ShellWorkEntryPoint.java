@@ -161,8 +161,10 @@ public final class ShellWorkEntryPoint {
                 File archive = ShellWorkFiles.inside(ShellWorkFiles.controlRoot(), input.getString("archive"));
                 SentryLogUploader.Result result = SentryLogUploader.upload(context, archive,
                         strings(input.getJSONArray("days")), input.getString("operation"),
-                        new SentryLogReport(input.optString("comment", ""), input.getString("title")));
-                return new JSONObject().put("sent", result.ok).put("event", result.eventId).put("detail", result.detail);
+                        new SentryLogReport(input.optString("comment", ""), input.getString("title")),
+                        LogMailboxSnapshot.readFrom(input));
+                return new JSONObject().put("sent", result.ok).put("event", result.eventId)
+                        .put("detail", result.detail).put("deliveryUnconfirmed", result.unconfirmed);
             }
             case "shanghai": return ShellShanghaiRoute.run(context, system, input);
             default: throw new IOException("Unknown shell operation");
@@ -229,6 +231,8 @@ public final class ShellWorkEntryPoint {
 
     private static void writeState(File control, String state, JSONObject result, JSONObject progress)
             throws IOException, org.json.JSONException {
+        if (request != null && "shanghai".equals(request.optString("type")))
+            ShellShanghaiRoute.retainCoverage(control, result);
         InstrumentNavigationProxyService.writeWorkState(control, new JSONObject()
                 .put("id", request == null ? "" : request.optString("id"))
                 .put("state", state).put("progress", progress).put("result", result));

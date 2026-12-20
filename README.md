@@ -8,7 +8,7 @@ BYD HUD brings Google Maps and Waze guidance to the head-up display of compatibl
 
 Route search and selection remain in the navigator. The BYD HUD interface is available in English, Ukrainian and Russian.
 
-[Download](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/latest) · [Installation](#installation) · [Map setup](#map-display) · [Troubleshooting](#troubleshooting) · [Report a problem](#report-a-problem)
+[Download BYD HUD](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/latest) · [Navigators v4](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/tag/navigator-assets-v4) · [Installation](#installation) · [Map setup](#map-display) · [Troubleshooting](#troubleshooting) · [Report a problem](#report-a-problem)
 
 > **AI disclosure:** Generative AI tools are used for code and diagnostic-log analysis, implementation, testing, and documentation.
 
@@ -17,14 +17,17 @@ Route search and selection remain in the navigator. The BYD HUD interface is ava
 - [Compatibility](#compatibility)
 - [Installation](#installation)
 - [Everyday use](#everyday-use)
+  - [Mail with the developer](#mail-with-the-developer)
 - [Customize the HUD](#customize-the-hud)
   - [Maneuvers, lanes and text](#maneuvers-lanes-and-text)
+  - [Alerts](#alerts)
   - [Arrival time and remaining journey](#arrival-time-and-remaining-journey)
+  - [Traffic-light field](#traffic-light-field)
   - [Speed limit](#speed-limit)
   - [Map display](#map-display)
     - [Navigator image profiles](#navigator-image-profiles)
     - [Map and lane layout on the HUD](#map-and-lane-layout-on-the-hud)
-  - [Waze alerts and route screen](#waze-alerts-and-route-screen)
+  - [Waze route screen](#waze-route-screen)
 - [Dashboard projection](#dashboard-projection)
   - [Partial and Full window profiles](#partial-and-full-window-profiles)
   - [Floating widget](#floating-widget)
@@ -46,7 +49,7 @@ You need Android 10 or newer, a compatible DiLink system and permission to insta
 
 | Navigator | Available guidance |
 | --- | --- |
-| Compatible Google Maps ReVanced | Maneuvers, distance, street, lanes when supplied, arrival time and remaining trip time/distance |
+| Compatible Google Maps ReVanced | Maneuvers, distance, street, lanes and alerts when supplied, arrival time and remaining trip time/distance |
 | Compatible Waze | Maneuvers, distance, street, lanes, trip information, speed limits and alerts when supplied |
 
 **Google Maps does not currently supply speed-limit data to BYD HUD.** Map display requires a compatible patched build with map-image support; an older Direct-only patch is not enough. Use the packages offered in `Apps` or the [built-in patcher](#navigator-patcher).
@@ -62,9 +65,9 @@ Configure the app while parked.
 3. In BYD system settings, set `Disable background Apps → BYD HUD` to `Off` so the system allows background operation.
 4. Install a compatible navigator from `Apps`, or prepare one with the `Patch` tab. If Android requires replacing an existing navigator, read the data-loss warning before confirming.
 5. In the vehicle's HUD settings, enable `Navigation fusion` for native turn arrows.
-6. In `Apps`, enable `HUD` for your navigator, then start a route in that navigator.
+6. In `Apps`, enable `Show on HUD` for your navigator, then start a route in that navigator.
 
-You can enable HUD before or after starting a route. Simply opening a navigator without guidance does not produce navigation output.
+You can enable HUD before or after starting a route. Turn guidance requires an active route. With Waze 5.25 open, [camera warnings](#traffic-light-field) can also appear without a route.
 
 | Function | Is authorized ADB needed? |
 | --- | --- |
@@ -84,9 +87,14 @@ Accessibility and notification access do not replace a compatible navigator buil
 
 ## Everyday use
 
-In `Apps`, select the navigator's `HUD` switch and start navigation. BYD HUD can continue working while the navigator is visible or after you switch applications, provided background operation is allowed.
+In `Apps`, supported navigators have a `Show on HUD` switch. Other apps have a `Record logs` switch. Enable HUD output for your navigator and start navigation. BYD HUD can keep working after you switch apps if background operation is allowed.
 
 The navigator download area offers `Download`, then `Install`. `Installed` can also be used to reinstall an offered package. The app checks downloaded files before installation. If an operation fails, open `Error` for the reason and use `Retry`.
+
+**Upgrading to BYD HUD 3.8.0.** Update BYD HUD first. Then use `Apps` or download your navigator from [Navigators v4](https://github.com/sunlixWhyNotAvailable/byd-hud/releases/tag/navigator-assets-v4). The navigator version numbers stayed the same. If unsure which build you have, compare the APK's SHA-256 with the one on the package page.
+
+- **Waze 5.25.0.1** requires Android API 32 or later. Install the 15 December 2026 build over an older patched copy to get the startup fix and the countdown for the current maneuver.
+- **Google Maps ReVanced 26.30** users can keep the 2 December 2026 build. Update older builds for route alerts.
 
 `Send to dashboard` and `Send to main` move an already running application between displays. Other installed apps can be moved too, but only supported navigators provide HUD guidance.
 
@@ -100,9 +108,19 @@ The navigator download area offers `Download`, then `Install`. `Installed` can a
 | `ADB: OK` | Required settings and permissions are present; this is not a live connection indicator |
 | `Permissions: missing` | Open Options and restore the missing permissions or services |
 
+### Mail with the developer
+
+Open the envelope in the header and choose `Set up mail`. In `Mail settings`, enter a nickname and, optionally, a vehicle description, then confirm consent. Registration requires a readable DiLink ID. Use `Compose` to write to the developer.
+
+Use `Receive` in `Inbox` to check for mail manually. Automatic receiving works with an internet connection while the tablet screen is on and BYD HUD is visible or its background service is running. `Developer announcements` is on by default for new mailboxes. You can turn it off before registering or later in `Mail settings`. Personal messages will still arrive. The incoming mail pop-up has its own switch. Receiving a letter or tapping to dismiss the pop-up leaves the letter unread.
+
+Select letters to mark them read or unread in `Inbox`, or to move them from `Inbox` or `Sent` to `Trash`. In `Trash`, restore selected letters to their original folders or permanently delete the selected copies from your mailbox.
+
+Withdrawing consent in `Mail settings` stops exchange and keeps your saved letters. Renew consent to use the same mailbox and restore your announcements preference. Messages sent during the inactive period will not be delivered. See [Privacy](PRIVACY.md#optional-developer-mailbox) for how mail data is handled.
+
 ## Customize the HUD
 
-Open `Options` to choose the fields you want. The `?` buttons show illustrations without changing your saved settings or sending anything to the vehicle. Screenshots show the dark Preview interface; individual controls may differ from the installed release.
+Open `Options` to choose the fields you want. The `?` buttons show illustrations without changing your settings or sending data to the vehicle. Screenshots include the app and examples from Preview. The settings and sample data shown may differ from your own.
 
 ### Maneuvers, lanes and text
 
@@ -111,8 +129,18 @@ Open `Options` to choose the fields you want. The `?` buttons show illustrations
 - `Text direction output` supplies a cue such as “Continue straight” when no street name is available.
 - Use Ukrainian or Universal transliteration if the vehicle cannot display the original characters.
 - `Small distance clamp` replaces positive distances below 11 m with 11 m. On some HUDs, disabling distance output shows the vehicle's “now” label instead of an empty field.
+- `Maneuver compatibility profile` defaults to `AMap`. If the native arrow freezes or points the wrong way, try `Baidu`. Restart HUD output or start a new HUD test to apply the change.
+- `Use vehicle position and route geometry` is off by default. For HUDs that track vehicle movement, enable it and allow location access so BYD HUD can align position and heading with the route. Basic guidance works with it off.
 
 <p align="center"><img src="docs/screenshots/en/settings-basic-navigation.png" alt="Basic navigation settings" width="100%"></p>
+
+### Alerts
+
+Enable `Show alerts` for warnings from compatible Waze and Google Maps builds. A symbol on the map alone does not guarantee a HUD alert. The navigator must send the warning as you approach it.
+
+In `Alert output field`, choose `Maneuver` to replace the turn image when a warning is closer than the turn. Choose `Experimental` to keep the turn visible and show the warning separately to the left of the lanes. You can also change the warning distance color.
+
+<p align="center"><img src="docs/screenshots/en/settings-alerts.png" alt="Alert placement and distance color" width="100%"></p>
 
 ### Arrival time and remaining journey
 
@@ -120,12 +148,29 @@ Choose `Next stop` or `Entire route` in the ETA options, then enable arrival tim
 
 The street-field mode can prepend the values, for example `[18:45 | 25 min | 8.4 km] Main Street`, or replace the street text. The full-text wait option lets long text finish scrolling before an ETA-only update. Experimental output places the values in a separate HUD area with individual colors; support depends on the vehicle. Missing values remain hidden.
 
+On vehicles that share guidance between the HUD and the instrument cluster, changes to the street text, ETA and alerts may appear on both displays.
+
 <details>
 <summary>Screenshot: Route ETA</summary>
 
 <p align="center"><img src="docs/screenshots/en/settings-route-eta.png" alt="Route ETA" width="100%"></p>
 
 </details>
+
+### Traffic-light field
+
+This uses the HUD's traffic-light area for a countdown or a distance. The arrow and color describe the selected event. They do not indicate the state of an actual traffic light.
+
+| When | What the field shows |
+| --- | --- |
+| Following a route in Waze 5.25 or Google Maps ReVanced 26.30 | Direction and distance or time to the next maneuver |
+| Waze 5.25 open without a route, with HUD enabled | Distance or time to a camera while Waze is warning you. Time depends on Waze and still needs testing. Some vehicle software always shows a left arrow here. |
+
+Both modes start at `Off`. Choose `Distance` (meters) or `Time` (seconds) separately for each. The field shows values from 0 through 255 and disappears if the value is higher, missing, invalid or out of date.
+
+Choose one color for a constant display, two colors for one threshold, or three for two thresholds. You can reverse their order. With red, yellow and green and thresholds of 5 and 15 seconds, 0–4 is red, 5–14 is yellow and 15 or more is green. Turning a mode off preserves its colors and thresholds.
+
+<p align="center"><img src="docs/screenshots/en/settings-traffic-light.png" alt="Time to the next maneuver and distance to a Waze camera with separate color thresholds" width="100%"></p>
 
 ### Speed limit
 
@@ -205,9 +250,7 @@ The same decimal entry and 0.1 / 1 step buttons apply here. Editing a preset swi
 
 </details>
 
-### Waze alerts and route screen
-
-Waze alerts can replace the maneuver field when the warning is closer, or use a separate Experimental area. Availability depends on the compatible Waze build and the alerts it supplies.
+### Waze route screen
 
 `Start with custom surface` opens an optional, experimental Waze route screen after navigation starts. Set it before starting the route. Search and route selection still use the normal Waze screen; Back returns there for the rest of the route. If the custom screen cannot open, normal HUD guidance continues.
 
@@ -412,6 +455,10 @@ Enable `Save diagnostic screenshots and extended logs` only when needed. It can 
 
 `Share logs` offers Android sharing through `Another app`, `Save as…` through the system file picker, or an explicit upload through `Send to developer`, with an optional comment. Archives too large for developer upload can be shared through another app. Nothing is uploaded automatically.
 
+**Check who will receive the ZIP.** If your developer mailbox is active when you confirm the export, the navigation log ZIP includes your public mailbox ID and nickname so the developer can reply. This applies to `Save as…`, other apps and developer uploads. Disabling mail later does not change an export already confirmed.
+
+If the connection drops during preparation, `Outcome unknown` means BYD HUD cannot yet confirm the result. After reconnecting it checks the original job. Check its status before starting another export. If a save fails, check the destination for a partial file.
+
 **Selected days limit navigation logs, but the entire patcher-report history is always included.** Configuration exports also include that history and available vehicle software/configuration needed for diagnosis. Choose `Share` or `Save as…` before collection, or use either action from the completed export card. Only sharing splits large configuration archives into volumes up to 1 GB; `Save as…` writes one complete ZIP to the chosen location. USB storage is available when Android's file picker exposes it.
 
 Temporary configuration archives expire 15 minutes after creation. A save already copying may finish after that deadline; leaving the file picker open does not extend it. Files saved to your chosen location are not removed by automatic export cleanup.
@@ -442,6 +489,8 @@ For navigation or map problems, reproduce the issue with detailed logs enabled i
 ## Support the project
 
 Donations voluntarily support the development and improvement of BYD HUD and apps for BYD cars.
+
+Open `Project and support` in the app header to choose monobank or PayPal. For PayPal, copy `opriva1@gmail.com` as the recipient.
 
 **Jar card number — primary donation method:**
 

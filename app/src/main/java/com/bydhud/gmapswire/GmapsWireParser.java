@@ -126,13 +126,23 @@ public final class GmapsWireParser {
             return shape(result, "navigation_container_without_envelope");
         }
         List<Field> envelope = parse(navigationEnvelope);
+        byte[] liveBytes = firstBytes(envelope, 4);
+        if (liveBytes != null) {
+            List<Field> live = parse(liveBytes);
+            result.put("realTimeLaneStatePresent", true);
+            result.put("realTimeLaneRevision", firstVarint(live, 1, -1L));
+            byte[] liveLanes = firstBytes(live, 2);
+            result.put("realTimeLanes", liveLanes == null
+                    ? java.util.Collections.emptyList() : parseLaneGuidance(liveLanes));
+        }
         byte[] routeBytes = firstBytes(envelope, 3);
         if (routeBytes == null) {
-            return shape(result, firstBytes(envelope, 4) == null
-                    ? "navigation_envelope_unknown" : "navigation_terminal");
+            return shape(result, liveBytes == null
+                    ? "navigation_envelope_unknown" : "navigation_realtime");
         }
 
         List<Field> route = parse(routeBytes);
+        result.put("routeRevision", firstVarint(route, 1, -1L));
         List<byte[]> routeLegBytes = allBytes(route, 2);
         if (routeLegBytes.isEmpty()) return shape(result, "route_without_state");
         if (routeLegBytes.size() > MAX_ROUTE_LEGS) throw new IOException("too many route legs");
@@ -143,7 +153,6 @@ public final class GmapsWireParser {
         List<byte[]> steps = currentLeg.steps;
         int currentIndex = currentLeg.currentIndex;
         shape(result, "route_state");
-        result.put("routeRevision", firstVarint(route, 1, -1L));
         result.put("routeLegCount", routeLegs.size());
         result.put("stepCount", steps.size());
         result.put("currentStepIndex", currentIndex);

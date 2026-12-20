@@ -16,13 +16,14 @@ public final class BydHudApplication extends Application {
         super.onCreate();
         ConfigurationExportArtifacts.checkAsync(this);
         if (!getPackageName().equals(Application.getProcessName())) return;
+        ShellWorkClient.beginPinRestore();
         ArchiveDocumentSave.recoverAbandoned(this);
         RuntimeIncidentRecorder.initialize(this);
         UserSettingsDiagnostics.start(this);
-        BootCleanupGate.initialize(this);
         ShellRuntimeSession.restore(this);
         ShellRuntimeSession.afterPersistence(() -> DashboardProjectionPolicy.initialize(this));
         ShanghaiTestController.get(this).recoverOwned("process-start");
+        DeveloperMailbox.initialize(this);
         AppUpdateManager.initialize(this);
         UpdateHintManager.initialize(this);
         IntentFilter packages = new IntentFilter();
@@ -37,6 +38,7 @@ public final class BydHudApplication extends Application {
                 packages,
                 ContextCompat.RECEIVER_EXPORTED);
         navigatorAssetPackageReceiverRegistered = true;
+        StockNavigationLayout.initialize(this);
     }
 
     @Override public void onTerminate() {

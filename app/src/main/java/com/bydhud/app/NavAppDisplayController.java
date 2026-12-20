@@ -243,7 +243,9 @@ final class NavAppDisplayController {
 
     //persists dashboard ownership so sticky service restarts do not lose the target app.
     String persistedDashboardPackage() {
-        return normalizePackage(dashboardPrefs().getString(KEY_ACTIVE_PACKAGE, ""));
+        SharedPreferences prefs = dashboardPrefs();
+        return RuntimeStateEpoch.isCurrent(context, prefs, "projection_")
+                ? normalizePackage(prefs.getString(KEY_ACTIVE_PACKAGE, "")) : "";
     }
 
     boolean usesSurfaceTarget(String packageName) {
@@ -280,26 +282,13 @@ final class NavAppDisplayController {
 
     //persists the exact mode paired with the dashboard package for sticky recovery.
     int persistedDashboardMode() {
-        return HudPrefs.normalizeDashboardScreenMode(dashboardPrefs().getInt(
+        SharedPreferences prefs = dashboardPrefs();
+        if (!RuntimeStateEpoch.isCurrent(context, prefs, "projection_")) {
+            return HudPrefs.dashboardScreenMode(context);
+        }
+        return HudPrefs.normalizeDashboardScreenMode(prefs.getInt(
                 KEY_ACTIVE_MODE,
                 HudPrefs.dashboardScreenMode(context)));
-    }
-
-    //a real boot invalidates the old virtual display; update and process recovery do not.
-    boolean clearStaleProjectionIntentForBoot(String reason) {
-        String previous = persistedDashboardPackage();
-        boolean committed = dashboardPrefs().edit().clear().commit();
-        if (!committed) {
-            log(previous, "dashboard_boot_clear_failed reason=" + safe(reason));
-            return false;
-        }
-        synchronized (lock) {
-            activeDashboardPackage = "";
-        }
-        if (!previous.isEmpty()) {
-            log(previous, "dashboard_boot_clear reason=" + safe(reason));
-        }
-        return true;
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -710,7 +699,7 @@ final class NavAppDisplayController {
     }
 
     private String dispatchAutomaticTbt(int operation, BooleanSupplier stillCurrent) {
-        String failure = StockMapProtocol30011.dispatch(context, operation, stillCurrent);
+        String failure = StockNavigationLayout.dispatch(context, operation, stillCurrent);
         return failure.isEmpty()
                 ? ""
                 : "automatic TBT type " + operation + " failed: " + failure;
@@ -812,13 +801,15 @@ final class NavAppDisplayController {
     }
 
     private String sendWidgetProtocolOperation(long token, int operation, String label) {
-        String failure = StockMapProtocol30011.dispatch(
+        String failure = StockNavigationLayout.dispatch(
                 context, operation, () -> isWidgetOperationCurrent(token));
         return failure.isEmpty() ? "" : label + " failed: " + failure;
     }
 
     private int persistedWidgetAutoContainerValue() {
-        int value = dashboardPrefs().getInt(KEY_WIDGET_AUTOCONTAINER_VALUE, 0);
+        SharedPreferences prefs = dashboardPrefs();
+        if (!RuntimeStateEpoch.isCurrent(context, prefs, "widget_")) return 0;
+        int value = prefs.getInt(KEY_WIDGET_AUTOCONTAINER_VALUE, 0);
         return value == DashboardLayoutPolicy.AUTOCONTAINER_MINI
                 || value == DashboardLayoutPolicy.AUTOCONTAINER_FULL
                 ? value
@@ -826,7 +817,7 @@ final class NavAppDisplayController {
     }
 
     private void recordWidgetAutoContainerValue(int value) {
-        SharedPreferences.Editor editor = dashboardPrefs().edit();
+        SharedPreferences.Editor editor = RuntimeStateEpoch.stamp(context, dashboardPrefs().edit(), "widget_");
         if (value == DashboardLayoutPolicy.AUTOCONTAINER_MINI
                 || value == DashboardLayoutPolicy.AUTOCONTAINER_FULL) {
             editor.putInt(KEY_WIDGET_AUTOCONTAINER_VALUE, value);
@@ -1025,9 +1016,10 @@ final class NavAppDisplayController {
             BooleanSupplier requestCurrent,
             long shutdownToken,
             NavAppDisplayState admittedState) {
+        DenzaTransferDiagnostics.Request diagnostic = null;
+        try {
         final int layoutCommand = DashboardLayoutPolicy.layoutCommand(
                 dashboardMode, formatMethod);
-        DenzaTransferDiagnostics.Request diagnostic = null;
         if (!HudPrefs.isUserShutdownActive(context) && !isShutdownReturnReason(reason)) {
             try {
                 DenzaTransferDiagnostics.CaptureTarget target =
@@ -1050,7 +1042,6 @@ final class NavAppDisplayController {
                 log(packageName, FailureDiagnostics.format(error, "denza-diagnostic", "start"));
             }
         }
-        try {
             if (!isShutdownReturnCurrent(shutdownToken)) return;
             if (packageName.isEmpty()) {
                 remember(new NavAppDisplayState(
@@ -1351,7 +1342,7 @@ final class NavAppDisplayController {
                                     ? "independent dashboard projection confirmed; surface handoff failed"
                                     : "independent dashboard projection confirmed",
                             layoutFailure)));
-        } catch (SecurityException e) {
+        } catch (RuntimeException e) {
             remember(new NavAppDisplayState(
                     packageName,
                     -1,
@@ -1477,7 +1468,7 @@ final class NavAppDisplayController {
             return isCurrent(current) ? "" : "layout command cancelled: stale request";
         }
         if (!DashboardLayoutPolicy.isAutoContainerCommand(command)) {
-            String failure = StockMapProtocol30011.dispatch(
+            String failure = StockNavigationLayout.dispatch(
                     context, command, current);
             return failure.isEmpty() ? "" : "layout command failed: " + failure;
         }
@@ -1493,10 +1484,8 @@ final class NavAppDisplayController {
     }
 
     private int autoContainerOwnership() {
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         return DashboardLayoutPolicy.ownershipKind(
                 persistedWidgetAutoContainerValue(),
                 !leasePackage.isEmpty() && leaseGeneration > 0L);
@@ -1506,10 +1495,8 @@ final class NavAppDisplayController {
             BooleanSupplier stillCurrent, String reason) {
         if (autoContainerOwnership() == DashboardLayoutPolicy.OWNERSHIP_NONE) return "";
         if (!isCurrent(stillCurrent)) return "layout command cancelled: stale request";
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         String failure = sendAutoContainerIfRequested(
                 leasePackage,
                 DashboardLayoutPolicy.AUTOCONTAINER_RELEASE,
@@ -1543,7 +1530,7 @@ final class NavAppDisplayController {
                     + " reason=" + safe(reason));
             return;
         }
-        dashboardPrefs().edit()
+        RuntimeStateEpoch.stamp(context, dashboardPrefs().edit(), "lease_")
                 .putString(KEY_AUTOCONTAINER_LEASE_PACKAGE, normalized)
                 .putLong(KEY_AUTOCONTAINER_LEASE_GENERATION, generation)
                 .apply();
@@ -1560,10 +1547,8 @@ final class NavAppDisplayController {
     private String releaseAutoContainerLease(
             String packageName, long generation, String operation, String reason) {
         String normalized = normalizePackage(packageName);
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         if (!normalized.equals(leasePackage) || generation <= 0L || leaseGeneration != generation) {
             log(normalized, "dashboard_autocontainer_release_skipped leasePackage="
                     + leasePackage + " leaseGeneration=" + leaseGeneration
@@ -1589,10 +1574,8 @@ final class NavAppDisplayController {
             String successorPackage, String reason) {
         String previousPackage = normalizePackage(pendingAutoContainerLeaseTransferFrom);
         String successor = normalizePackage(successorPackage);
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         long pendingGeneration = pendingAutoContainerLeaseTransferGeneration;
         if (previousPackage.isEmpty() || successor.isEmpty()
                 || pendingGeneration <= 0L
@@ -1628,8 +1611,7 @@ final class NavAppDisplayController {
     }
 
     private void clearAutoContainerLease(String reason) {
-        String previous = normalizePackage(
-                dashboardPrefs().getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
+        String previous = persistedAutoContainerLeasePackage();
         dashboardPrefs().edit()
                 .remove(KEY_AUTOCONTAINER_LEASE_PACKAGE)
                 .remove(KEY_AUTOCONTAINER_LEASE_GENERATION)
@@ -1643,9 +1625,8 @@ final class NavAppDisplayController {
             String packageName, long generation, String reason) {
         String normalized = normalizePackage(packageName);
         SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         if (!normalized.equals(leasePackage)
                 || generation <= 0L
                 || leaseGeneration != generation) {
@@ -1666,8 +1647,15 @@ final class NavAppDisplayController {
     }
 
     private String persistedAutoContainerLeasePackage() {
-        return normalizePackage(
-                dashboardPrefs().getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
+        SharedPreferences prefs = dashboardPrefs();
+        return RuntimeStateEpoch.isCurrent(context, prefs, "lease_")
+                ? normalizePackage(prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, "")) : "";
+    }
+
+    private long persistedAutoContainerLeaseGeneration() {
+        SharedPreferences prefs = dashboardPrefs();
+        return RuntimeStateEpoch.isCurrent(context, prefs, "lease_")
+                ? prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L) : 0L;
     }
 
     //Returns the retired package, empty when none was returned, or null if return failed.
@@ -2257,8 +2245,7 @@ final class NavAppDisplayController {
         if (normalized.equals(persisted)) {
             return prefs.getLong(KEY_PROJECTION_GENERATION, 0L);
         }
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
+        String leasePackage = persistedAutoContainerLeasePackage();
         return normalized.equals(leasePackage)
                 ? prefs.getLong(KEY_PROJECTION_GENERATION,
                         prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L))
@@ -2267,16 +2254,15 @@ final class NavAppDisplayController {
 
     private void transferAutoContainerLeaseIfReplaced(String packageName, long generation) {
         SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         if (leasePackage.isEmpty() || leaseGeneration <= 0L
                 || !leasePackage.equals(pendingAutoContainerLeaseTransferFrom)
                 || leaseGeneration != pendingAutoContainerLeaseTransferGeneration
                 || !isDirectNavigatorReplacement(leasePackage, packageName)) {
             return;
         }
-        prefs.edit()
+        RuntimeStateEpoch.stamp(context, prefs.edit(), "lease_")
                 .putString(KEY_AUTOCONTAINER_LEASE_PACKAGE, packageName)
                 .putLong(KEY_AUTOCONTAINER_LEASE_GENERATION, generation)
                 .apply();
@@ -2291,10 +2277,8 @@ final class NavAppDisplayController {
             String previousPackage,
             String nextPackage,
             int nextLayoutCommand) {
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = normalizePackage(
-                prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, ""));
-        long leaseGeneration = prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L);
+        String leasePackage = persistedAutoContainerLeasePackage();
+        long leaseGeneration = persistedAutoContainerLeaseGeneration();
         if (DashboardLayoutPolicy.shouldRetainLeaseForReplacement(
                         nextLayoutCommand, autoContainerOwnership())
                 && shouldPrepareAutoContainerLeaseTransfer(
@@ -2461,8 +2445,7 @@ final class NavAppDisplayController {
         if (normalized.isEmpty()) {
             return;
         }
-        dashboardPrefs()
-                .edit()
+        RuntimeStateEpoch.stamp(context, dashboardPrefs().edit(), "projection_")
                 .putString(KEY_ACTIVE_PACKAGE, normalized)
                 .putInt(KEY_ACTIVE_MODE, HudPrefs.normalizeDashboardScreenMode(dashboardMode))
                 .putString(KEY_TARGET_KIND, targetKind(normalized))

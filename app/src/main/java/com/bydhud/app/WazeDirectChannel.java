@@ -156,6 +156,9 @@ public final class WazeDirectChannel {
     private boolean unavailableBindFailureReported;
     private String bindDeferredReason = "";
     private int routingSequence;
+    private int loggedTemplateGeneration = -1, loggedRoutingGeneration = -1, loggedRoutingState = -1;
+    private int loggedNextRaw = Integer.MIN_VALUE, loggedNextLanes, preservedRaw = Integer.MIN_VALUE;
+    private CarText loggedNextRoad, loggedNextCue;
     private Connection connection;
     private ICarApp carApp;
     private IAppManager appManager;
@@ -190,6 +193,11 @@ public final class WazeDirectChannel {
         channelThread.start();
         channelHandler = new Handler(channelThread.getLooper());
     }
+
+    private boolean maneuverLightSupported;
+    private volatile long lightTripInputs, lightTimeInputs, lightTemplateInputs;
+    private long lightDiagnosticAt;
+    private String lastLightAvailability = "";
 
     public void start(String reason) {
         start(reason, Mode.CLUSTER);
@@ -319,6 +327,13 @@ public final class WazeDirectChannel {
         suspended = false;
         generation++;
         sessionGeneration++;
+        try {
+            maneuverLightSupported = "5.25.0.1".equals(
+                    context.getPackageManager().getPackageInfo(OWNER_PACKAGE, 0).versionName);
+        } catch (android.content.pm.PackageManager.NameNotFoundException | RuntimeException error) {
+            maneuverLightSupported = false;
+            log("maneuver light Waze version unavailable: " + error);
+        }
         attemptedBind = false;
         prepareRouteStart(reason);
         log("start generation=" + generation + " reason=" + startReason);
@@ -766,8 +781,15 @@ public final class WazeDirectChannel {
             return;
         }
         Step current = routing.getCurrentStep();
-        log("routing sequence=" + sequence + " current=" + (current != null)
-                + " next=" + (routing.getNextStep() != null));
+        int routingState = (current == null ? 0 : 1) | (routing.getNextStep() == null ? 0 : 2);
+        boolean changed = loggedRoutingGeneration != sessionGeneration || routingState != loggedRoutingState;
+        if (AppEventLogger.routine(context, "waze_routing") || changed) {
+            log("routing sequence=" + sequence + " current=" + (current != null)
+                    + " next=" + (routing.getNextStep() != null));
+        }
+        if (changed) loggedNextRaw = Integer.MIN_VALUE;
+        loggedRoutingGeneration = sessionGeneration;
+        loggedRoutingState = routingState;
         if (current == null) {
             invalidateGuidance(ingress, "routing_current_step_missing");
         } else {
@@ -782,9 +804,10 @@ public final class WazeDirectChannel {
                     new WazeTripStateQueue.Update<>(ingress.sequence,
                             ingress.elapsedTimeMs, true, step, true,
                             meters(distance), true,
-                            step.rawType, step.lanes.hasGuidance, false, null));
+                            step.rawType, step.lanes.hasGuidance, false, null,
+                            lightUpdate(step, meters(distance), ingress.elapsedTimeMs)));
         }
-        logNextStep(routing.getNextStep(), "routing_next:" + sequence);
+        logNextStep(routing.getNextStep(), sequence);
     }
 
     private void onBindingLost(int expectedGeneration, Connection source, String reason) {
@@ -885,6 +908,7 @@ public final class WazeDirectChannel {
     }
 
     private void clearSessionState() {
+        lastLightAvailability = "";
         resetTripState();
         templateRefreshGate.reset();
         if (carHost != null) carHost.appHost.clearSurfaceSession("session-cleared");
@@ -983,6 +1007,7 @@ public final class WazeDirectChannel {
     }
 
     private void endNavigation(String reason, boolean notifyListener) {
+        lastLightAvailability = "";
         if (carHost != null) carHost.appHost.finishRecenter(
                 carHost.appHost.panState.pendingRecenter(), "navigation_end:" + safeText(reason));
         resetTripState();
@@ -1023,6 +1048,8 @@ public final class WazeDirectChannel {
             return;
         }
 
+        loggedRoutingState = -1;
+        preservedRaw = Integer.MIN_VALUE;
         boolean notifyListener = !guidanceUnavailable || guidanceUnavailableReason.isEmpty();
         String safeReason = safeText(reason);
         if (!guidanceUnavailable || guidanceUnavailableReason.isEmpty()) {
@@ -1044,6 +1071,9 @@ public final class WazeDirectChannel {
         lastKnownRawManeuverType = -1;
         navigationDistanceKnown = false;
         maneuverIcons.clear();
+        if (!"trip_current_distance_missing".equals(reason)) {
+            emitManeuverReading(ingress.sequence, null);
+        }
         if (notifyListener) {
             int callbackGeneration = sessionGeneration;
             callback(() -> listener.onGuidanceUnavailable(
@@ -1063,6 +1093,9 @@ public final class WazeDirectChannel {
             return;
         }
         if (!navigationActive) beginNavigation("frame_received:" + reason);
+        if (snapshot.lightUpdated) {
+            emitManeuverReading(snapshot.sequence, snapshot.lightReading);
+        }
         DirectTbtFrame.TripMetrics selectedMetrics = snapshot.metrics == null
                 ? navigationFrame.getTripMetrics() : snapshot.metrics;
         DirectTbtFrame next = frameFromStep(snapshot.step, snapshot.distanceMeters,
@@ -1085,10 +1118,14 @@ public final class WazeDirectChannel {
         repeatedGuidanceUnavailableCount = 0;
         int nextRaw = snapshot.step.rawType;
         if (nextRaw >= 0) lastKnownRawManeuverType = nextRaw;
-        if (snapshot.laneDisposition == WazeTripStateQueue.LANES_PRESERVE
-                && !next.hasLaneGuidance() && navigationFrame.hasLaneGuidance()) {
+        boolean preserving = snapshot.laneDisposition == WazeTripStateQueue.LANES_PRESERVE
+                && !next.hasLaneGuidance() && navigationFrame.hasLaneGuidance();
+        if (!preserving) preservedRaw = Integer.MIN_VALUE;
+        if (preserving) {
             next = next.withLanesFrom(navigationFrame);
-            log("lanes preserved source=trip raw=" + next.getRawManeuverType());
+            if (AppEventLogger.routine(context, "waze_lanes_preserved") || preservedRaw != next.getRawManeuverType())
+                log("lanes preserved source=trip raw=" + next.getRawManeuverType());
+            preservedRaw = next.getRawManeuverType();
         } else if (snapshot.laneDisposition == WazeTripStateQueue.LANES_CLEAR
                 && navigationFrame.hasLaneGuidance()) {
             log("lanes cleared source=waze_ingress");
@@ -1212,7 +1249,7 @@ public final class WazeDirectChannel {
 
     private void clearAlert(boolean emit, String reason) {
         if (!alert.isActive()) return;
-        int oldId = alert.getId();
+        long oldId = alert.getId();
         cancelAlertWatchdog();
         alertRevision++;
         alert = DirectTbtFrame.AlertOverlay.inactive();
@@ -1350,16 +1387,19 @@ public final class WazeDirectChannel {
         return out;
     }
 
-    private void logNextStep(Step step, String source) {
-        if (step == null) {
-            log(source + " absent");
-            return;
-        }
-        Maneuver maneuver = step.getManeuver();
-        log(source + " rawType=" + (maneuver == null ? -1 : maneuver.getType())
-                + " road=" + text(step.getRoad())
-                + " cue=" + text(step.getCue())
-                + " lanes=" + (step.getLanes() == null ? 0 : step.getLanes().size()));
+    private void logNextStep(Step step, int sequence) {
+        int raw = step == null ? -2 : step.getManeuver() == null ? -1 : step.getManeuver().getType();
+        int lanes = step == null || step.getLanes() == null ? 0 : step.getLanes().size();
+        CarText road = step == null ? null : step.getRoad();
+        CarText cue = step == null ? null : step.getCue();
+        if (!AppEventLogger.routine(context, "waze_next") && raw == loggedNextRaw && lanes == loggedNextLanes
+                && java.util.Objects.equals(road, loggedNextRoad) && java.util.Objects.equals(cue, loggedNextCue)) return;
+        loggedNextRaw = raw;
+        loggedNextLanes = lanes;
+        loggedNextRoad = road;
+        loggedNextCue = cue;
+        log("routing_next:" + sequence + (step == null ? " absent" : " rawType=" + raw
+                + " road=" + text(road) + " cue=" + text(cue) + " lanes=" + lanes));
     }
 
     private byte[] renderIcon(CarIcon icon, String kind) {
@@ -1487,7 +1527,8 @@ public final class WazeDirectChannel {
     }
 
     private void queueTripGuidanceUnavailable(int expectedGeneration,
-            WazeStartAdmission.Permit expectedPermit, IngressStamp ingress, String reason) {
+            WazeStartAdmission.Permit expectedPermit, IngressStamp ingress, String reason,
+            ManeuverTrafficLight.WazeUpdate light) {
         synchronized (tripStateLock) {
             if (!hasCurrentIngressIdentity(expectedGeneration, expectedPermit)
                     || suspended || ingress.sessionGeneration != sessionGeneration) return;
@@ -1501,6 +1542,14 @@ public final class WazeDirectChannel {
                             && !suspended
                             && ingress.sessionGeneration == sessionGeneration) {
                         invalidateGuidance(ingress, reason);
+                        if ("trip_current_distance_missing".equals(reason)
+                                && ingress.sequence >= latestGuidanceControlSequence
+                                && ingress.sequence >= latestGuidanceIngressSequence) {
+                            synchronized (tripStateLock) {
+                                pendingTripState.restoreControlLight(ingress.sequence, light);
+                            }
+                            emitManeuverReading(ingress.sequence, light == null ? null : light.reading);
+                        }
                     }
                 } finally {
                     completeTripControl(ingress.sequence);
@@ -1520,6 +1569,7 @@ public final class WazeDirectChannel {
             WazeTripStateQueue.Update<WazeStepData, DirectTbtFrame.TripMetrics> update) {
         synchronized (tripStateLock) {
             if (!hasCurrentIngressIdentity(expectedGeneration, expectedPermit)) return;
+            if (update.light != null) lightTemplateInputs++;
             boolean accepted = pendingTripState.merge(update);
             WazeRouteTiming.Ingress trace = ingressDiagnostics.get(update.sequence);
             if (trace != null) trace.merged = accepted;
@@ -1591,6 +1641,7 @@ public final class WazeDirectChannel {
                                 : "waze_lanes:" + snapshot.sequence,
                         drainStartElapsedMs);
             } else if (snapshot.metricsUpdated) {
+                if (snapshot.lightUpdated) emitManeuverReading(snapshot.sequence, snapshot.lightReading);
                 navigationFrame = navigationFrame.withTripMetrics(snapshot.metrics);
                 long renderFinishedElapsedMs = SystemClock.elapsedRealtime();
                 WazeRouteTiming.Frame timing = beginTripFrameTiming(
@@ -1602,6 +1653,8 @@ public final class WazeDirectChannel {
                 } else if (snapshot.coalescedCount > 0 && timing != null) {
                     log(timing.directLine("coalesced_without_route"));
                 }
+            } else if (snapshot.lightUpdated) {
+                emitManeuverReading(snapshot.sequence, snapshot.lightReading);
             }
         } catch (Throwable t) {
             log("trip drain failed sequence=" + snapshot.sequence + ": " + t);
@@ -1957,6 +2010,9 @@ public final class WazeDirectChannel {
 
         void onGuidanceUnavailable(String ownerPackage, int sessionGeneration,
                 long sequence, String reason);
+
+        default void onManeuverReading(String ownerPackage, int sessionGeneration,
+                long sequence, ManeuverTrafficLight.Reading reading) {}
 
         void onAlertCleared(String ownerPackage, int sessionGeneration,
                 DirectTbtFrame frame, long guidanceSequence, String reason);
@@ -2603,12 +2659,47 @@ public final class WazeDirectChannel {
                 type, angle);
     }
 
+    private void emitManeuverReading(long sequence, ManeuverTrafficLight.Reading reading) {
+        if (!maneuverLightSupported || terminalRouteLatched || (reading != null && !navigationActive)) return;
+        long now = SystemClock.elapsedRealtime();
+        String availability = reading == null ? "cleared"
+                : reading.value(ManeuverTrafficLight.TIME, now) >= 0 ? "time_available" : "time_unavailable";
+        if (!availability.equals(lastLightAvailability) || now - lightDiagnosticAt >= 10_000L) {
+            lastLightAvailability = availability;
+            lightDiagnosticAt = now;
+            log("light metrics sequence=" + sequence + " state=" + availability
+                    + " trips=" + lightTripInputs + " native_times=" + lightTimeInputs
+                    + " templates=" + lightTemplateInputs
+                    + " time=" + (reading == null ? -1 : reading.seconds)
+                    + " time_at=" + (reading == null ? -1 : reading.timeAtMs));
+        }
+        int session = sessionGeneration;
+        callback(() -> listener.onManeuverReading(OWNER_PACKAGE, session, sequence, reading));
+    }
+
+    private ManeuverTrafficLight.WazeUpdate lightUpdate(WazeStepData step, int meters, long at) {
+        NavigatorRouteStore.CurrentSnapshot route = NavigatorRouteReceiver.snapshot(OWNER_PACKAGE);
+        String routeKey = route == null || route.header == null ? ""
+                : route.header.producerEpoch + ":" + route.header.routeRevision;
+        String indices = ManeuverTrafficLight.wazeStepIdentity(sessionGeneration,
+                route == null ? null : route.header, route == null ? null : route.step, at);
+        ManeuverTrafficLight.Reading reading = step.lightReading(meters, at);
+        if (route != null && ManeuverTrafficLight.unboundWazeStep(route.header, route.step, at)) {
+            // An explicit unavailable step invalidates cached seconds, even for older Waze.
+            reading = new ManeuverTrafficLight.Reading(reading.direction, meters, at, -1, at);
+        }
+        return new ManeuverTrafficLight.WazeUpdate(ManeuverTrafficLight.wazeManeuverIdentity(
+                step.rawType, step.roundaboutExit, step.road, step.cue), routeKey, indices,
+                reading);
+    }
+
     private void ingestTrip(int expectedGeneration,
             WazeStartAdmission.Permit expectedPermit, Bundleable bundle) {
         IngressStamp ingress = beginTripIngress(expectedGeneration, expectedPermit);
         if (ingress == null) return;
         WazeTripStateQueue.Update<WazeStepData, DirectTbtFrame.TripMetrics> update = null;
         String unavailableReason = null;
+        ManeuverTrafficLight.WazeUpdate unavailableReading = null;
         ingress.diagnostic.normalizing(SystemClock.elapsedRealtime());
         try {
             Object value = bundle == null ? null : bundle.get();
@@ -2617,6 +2708,7 @@ public final class WazeDirectChannel {
                 return;
             }
             Trip trip = (Trip) value;
+            synchronized (tripStateLock) { lightTripInputs++; }
             if (trip.isLoading()) {
                 unavailableReason = "trip_loading";
             } else {
@@ -2625,24 +2717,37 @@ public final class WazeDirectChannel {
                 DirectTbtFrame.TripMetrics tripMetrics = destinationMetrics(
                         destinationEstimates, ingress.wallTimeMs);
                 List<Step> steps = trip.getSteps();
-                WazeStepData step = steps == null || steps.isEmpty()
-                        ? null : WazeStepData.from(steps.get(0));
-                Distance distance = null;
-                if (step != null) {
-                    List<TravelEstimate> estimates = trip.getStepTravelEstimates();
-                    if (estimates != null && !estimates.isEmpty()) {
-                        distance = estimates.get(0) == null
-                                ? null : estimates.get(0).getRemainingDistance();
-                    }
+                List<TravelEstimate> estimates = trip.getStepTravelEstimates();
+                TravelEstimate estimate = estimates == null || estimates.isEmpty()
+                        ? null : estimates.get(0);
+                if (estimate != null && estimate.getRemainingTimeSeconds() >= 0) {
+                    synchronized (tripStateLock) { lightTimeInputs++; }
                 }
+                WazeStepData step = steps == null || steps.isEmpty() ? null
+                        : WazeStepData.from(steps.get(0),
+                                estimate == null ? -1L : estimate.getRemainingTimeSeconds(),
+                                estimate == null || estimate.getRemainingTimeSeconds() < 0
+                                        ? -1L : ingress.elapsedTimeMs);
+                Distance distance = step == null || estimate == null
+                        ? null : estimate.getRemainingDistance();
                 if (step != null && distance == null) {
                     unavailableReason = "trip_current_distance_missing";
+                    unavailableReading = lightUpdate(step, -1, ingress.elapsedTimeMs);
                 } else {
                     update = new WazeTripStateQueue.Update<>(ingress.sequence,
                             ingress.elapsedTimeMs, step != null, step, distance != null,
                             meters(distance), step != null && step.lanes.hasLaneData,
                             step == null ? -1 : step.rawType,
-                            step != null && step.lanes.hasGuidance, true, tripMetrics);
+                            step != null && step.lanes.hasGuidance, true, tripMetrics,
+                            step == null ? null : lightUpdate(step, meters(distance), ingress.elapsedTimeMs));
+                    if (step == null) {
+                        channelHandler.post(() -> {
+                            if (hasCurrentIngressIdentity(expectedGeneration, expectedPermit)
+                                    && !suspended && ingress.sessionGeneration == sessionGeneration) {
+                                emitManeuverReading(ingress.sequence, null);
+                            }
+                        });
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -2651,7 +2756,7 @@ public final class WazeDirectChannel {
             ingress.diagnostic.normalized(SystemClock.elapsedRealtime());
             if (unavailableReason != null) {
                 queueTripGuidanceUnavailable(expectedGeneration, expectedPermit,
-                        ingress, unavailableReason);
+                        ingress, unavailableReason, unavailableReading);
             }
             finishTripIngress(expectedGeneration, expectedPermit, ingress, update);
         }
@@ -2736,7 +2841,13 @@ public final class WazeDirectChannel {
                     if (completion != null) completion.run();
                     return;
                 }
-                log("callback success=" + name);
+                if (!"getTemplate".equals(name)) {
+                    log("callback success=" + name);
+                } else {
+                    if (AppEventLogger.routine(context, "waze_template") || loggedTemplateGeneration != sessionGeneration)
+                        log("callback success=getTemplate");
+                    loggedTemplateGeneration = sessionGeneration;
+                }
                 try {
                     if (ingressSuccess != null) ingressSuccess.run(response, ingress);
                     else if (success != null) success.run(response);
@@ -2770,6 +2881,7 @@ public final class WazeDirectChannel {
                     return;
                 }
                 try {
+                    if ("getTemplate".equals(name)) loggedTemplateGeneration = -1;
                     if (success == null && ingressSuccess == null) {
                         log("callback failure=" + name + " detail=" + finalPayload);
                     } else {
@@ -2867,10 +2979,13 @@ public final class WazeDirectChannel {
         final String cue;
         final CarIcon maneuverIcon;
         final WazeLaneData lanes;
+        final long timeSeconds;
+        final long timeAtMs;
 
         private WazeStepData(int rawType, int amap, int byd, int amapBroadcast,
                 int roundaboutExit, RoundaboutExit roundaboutExitDirection,
-                String road, String cue, CarIcon maneuverIcon, WazeLaneData lanes) {
+                String road, String cue, CarIcon maneuverIcon, WazeLaneData lanes,
+                long timeSeconds, long timeAtMs) {
             this.rawType = rawType;
             this.amap = amap;
             this.byd = byd;
@@ -2881,9 +2996,25 @@ public final class WazeDirectChannel {
             this.cue = cue;
             this.maneuverIcon = maneuverIcon;
             this.lanes = lanes;
+            this.timeSeconds = timeSeconds;
+            this.timeAtMs = timeAtMs;
+        }
+
+        ManeuverTrafficLight.Reading lightReading(int meters, long distanceAtMs) {
+            int direction = rawType == Maneuver.TYPE_DESTINATION_LEFT
+                    ? HudCheckTrafficLight.DIRECTION_LEFT
+                    : rawType == Maneuver.TYPE_DESTINATION_RIGHT
+                            ? HudCheckTrafficLight.DIRECTION_RIGHT
+                            : ManeuverTrafficLight.direction(amap, roundaboutExitDirection);
+            return new ManeuverTrafficLight.Reading(direction, meters, distanceAtMs,
+                    timeSeconds, timeAtMs);
         }
 
         static WazeStepData from(Step step) {
+            return from(step, -1L, -1L);
+        }
+
+        static WazeStepData from(Step step, long timeSeconds, long timeAtMs) {
             if (step == null) return null;
             Maneuver maneuver = step.getManeuver();
             int rawType = maneuver == null ? -1 : maneuver.getType();
@@ -2895,7 +3026,7 @@ public final class WazeDirectChannel {
                     roundaboutExitNumber(maneuver), exit,
                     text(step.getRoad()),
                     text(step.getCue()), maneuver == null ? null : maneuver.getIcon(),
-                    WazeLaneData.from(step));
+                    WazeLaneData.from(step), timeSeconds, timeAtMs);
         }
     }
 

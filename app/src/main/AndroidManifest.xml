@@ -11,6 +11,7 @@
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
@@ -29,6 +30,7 @@
         <package android:name="com.huawei.maps.car.app" />
         <package android:name="com.byd.appstartmanagement" />
         <package android:name="com.byd.launchermap" />
+        <package android:name="com.byd.naviauto" />
         <package android:name="com.waze" />
         <package android:name="com.google.android.apps.maps" />
         <package android:name="app.revanced.android.apps.maps" />
@@ -199,6 +201,14 @@
             android:name=".NavigatorPackageResultReceiver"
             android:enabled="true"
             android:exported="false" />
+
+        <receiver
+            android:name=".WazeCameraDiagnosticsReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.bydhud.app.action.WAZE_CAMERA_DIAGNOSTICS_V1" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

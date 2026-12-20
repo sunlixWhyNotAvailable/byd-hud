@@ -3,6 +3,7 @@ package com.bydhud.app;
 //converts parser snapshots into HUD commands so live route evidence reaches the cluster consistently.
 
 import android.content.Context;
+import android.app.ActivityManager;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.os.Handler;
@@ -54,6 +55,27 @@ final class NavHudLiveSender {
             instance = new NavHudLiveSender(context.getApplicationContext());
         }
         return instance;
+    }
+
+    static void onWazeCamera(Context context, CruiseTrafficLight.Event event) {
+        NavHudLiveSender current = instance;
+        if (current == null && HudPrefs.cruiseLightUiSettings(context).mode != ManeuverTrafficLight.OFF
+                && UserRuntimeSession.PROCESS.allowsRuntime(
+                        HudPrefs.isBootEnabled(context), HudPrefs.isUserShutdownActive(context))) {
+            current = get(context);
+        }
+        if (current == null) return;
+        NavHudLiveSender target = current;
+        target.handler.post(() -> {
+            if (!target.isRuntimeEnabled()) return;
+            if (!target.cruiseLights.accept(event)) {
+                target.lightDiagnostic("cruise_rejected:stale_or_capacity");
+                return;
+            }
+            if (!target.maneuverLightTickPending || "active".equals(event.routeState) || "end".equals(event.kind)) {
+                target.refreshManeuverLight();
+            }
+        });
     }
 
     static boolean usesWazeSurfaceTransfer(Context context) {
@@ -236,6 +258,13 @@ final class NavHudLiveSender {
         });
     }
 
+    static void onStatusChecksAllowed(boolean allowed) {
+        NavHudLiveSender current = instance;
+        if (current != null) {
+            current.handler.post(() -> current.tbtPublisher.onStatusChecksAllowed(allowed));
+        }
+    }
+
     void resumeAfterShanghai() {
         handler.post(() -> {
             if (!isRuntimeEnabled()) return;
@@ -325,10 +354,17 @@ final class NavHudLiveSender {
                 } else if (state.optBoolean("mapLive")) {
                     startMapLive(context);
                 } else if (state.has("check")) {
-                    HudCheckState restored = HudCheckState.restore(state.getJSONObject("check"));
+                    JSONObject savedCheck = state.getJSONObject("check");
+                    HudCheckState restored = HudCheckState.restore(savedCheck);
+                    String savedMode = savedCheck.optString("mode", HudCheckState.Mode.BASIC.name());
+                    if (!restored.mode.name().equals(savedMode)) {
+                        log("runtime output restore unknown check mode=" + savedMode + "; stopped Basic selected");
+                    }
                     updateHudCheck(previous -> restored, "shell-session-recovery");
                 }
-            } catch (Exception error) { log("runtime output restore failed " + error.getClass().getSimpleName()); }
+            } catch (Exception error) {
+                log(FailureDiagnostics.format(error, "output-session", "restore"));
+            }
         });
     }
 
@@ -567,6 +603,8 @@ final class NavHudLiveSender {
                     latestWazeSurfaceFrame = surfaceFrame.withAlertOverlay(
                             DirectTbtFrame.AlertOverlay.inactive());
                 }
+                // Surface can retain a cluster alert without owning an alert callback.
+                tbtPublisher.clearWazeAlert(wazeDirectChannel.sessionGeneration());
             }
         });
         wazeDirectChannel.onWazeAlertsPreferenceChanged(enabled);
@@ -638,6 +676,7 @@ final class NavHudLiveSender {
                 hudCheckState = next;
                 checkpointOutput();
                 hudCheckWriterTransitionPending = true;
+                surrenderManeuverLight();
                 tbtPublisher.setHudCheckTransitionPending(true);
                 advanceTbtLifecycleToken();
                 long transition = ++hudCheckWriterTransitionGeneration;
@@ -1514,6 +1553,26 @@ final class NavHudLiveSender {
     private boolean tbtWazeObserver;
     private boolean tbtGMapsObserver;
     private boolean manualTbtActive;
+    private String maneuverLightOwner = "";
+    private long maneuverLightSession = -1L;
+    private long maneuverLightSequence = -1L;
+    private boolean maneuverLightFromSurface;
+    private ManeuverTrafficLight.Reading maneuverLightReading;
+    private boolean maneuverLightMayBeOwned;
+    private boolean maneuverLightNeedsClear;
+    private boolean maneuverLightClearInFlight;
+    private int maneuverLightClearAttempts;
+    private final Runnable maneuverLightClearRetry = this::clearOwnedManeuverLight;
+    private boolean maneuverLightTickPending;
+    private long maneuverLightLastSendMs = -1L;
+    private final CruiseTrafficLight cruiseLights = new CruiseTrafficLight();
+    private int liveLightMode;
+    private String liveLightDiagnostic = "";
+    private String liveLightMetricState = "";
+    private String liveLightCompletionState = "";
+    private boolean cruiseSourceObserved;
+    private String cruiseSourceVisibilityError = "";
+    private final Runnable maneuverLightTick = this::refreshManeuverLight;
     private volatile HudCheckState hudCheckState = IDLE_HUD_CHECK;
     private volatile String hudCheckStartError = "";
     private final Runnable hudCheckTick = this::tickHudCheck;
@@ -1902,6 +1961,14 @@ final class NavHudLiveSender {
                 () -> restartDenzaOemReplay("instrument-proxy-ready")));
         this.hudOutput.setDenzaOemRecoveryListener(() -> handler.post(
                 () -> restartDenzaOemReplay("someip-recovered")));
+        InstrumentProxyManager.get(context).addReadyListener(() -> handler.post(() -> {
+            if (maneuverLightNeedsClear) {
+                maneuverLightClearAttempts = 0;
+                clearOwnedManeuverLight();
+            } else if (maneuverLightReading != null || cruiseLights.hasActive()) {
+                refreshManeuverLight();
+            }
+        }));
         this.wazeDirectChannel = new WazeDirectChannel(context,
                 new WazeDirectChannel.Listener() {
                     @Override
@@ -1961,6 +2028,13 @@ final class NavHudLiveSender {
                     }
 
                     @Override
+                    public void onManeuverReading(String ownerPackage, int sessionGeneration,
+                            long sequence, ManeuverTrafficLight.Reading reading) {
+                        handler.post(() -> acceptManeuverLightReading(ownerPackage, sessionGeneration,
+                                sequence, false, reading));
+                    }
+
+                    @Override
                     public void onAlertCleared(String ownerPackage, int sessionGeneration,
                             DirectTbtFrame frame, long guidanceSequence, String reason) {
                         long controlSequence = invalidatePendingWazeDirectFramesForAlertClear();
@@ -1982,6 +2056,7 @@ final class NavHudLiveSender {
                                         SystemClock.elapsedRealtime());
                                 outputFrame = effectiveDirectFrame(outputFrame);
                                 if (isHudOutputOwner(ownerPackage)) {
+                                    tbtPublisher.clearWazeAlert(sessionGeneration);
                                     hudOutput.clearDirectAlertAndRepublish(
                                             ownerPackage, sessionGeneration, outputFrame, reason,
                                             SystemClock.elapsedRealtime(),
@@ -2056,8 +2131,13 @@ final class NavHudLiveSender {
 
                     @Override
                     public void onLog(String message) {
-                        String line = "waze_direct " + normalizeString(message);
-                        eventWazeDirectSession("channel", message);
+                        DirectSessionLog session = wazeDirectSession;
+                        String detail = normalizeString(message);
+                        boolean recorded = session != null && session.event("channel", detail);
+                        if (recorded && (detail.startsWith("routing sequence=") || detail.startsWith("routing_next:")
+                                || detail.startsWith("lanes preserved ") || detail.equals("callback success=getTemplate"))
+                                && !HudPrefs.isDetailedDebugArtifactsEnabled(context)) return;
+                        String line = "waze_direct " + detail;
                         Log.i(TAG, line);
                         WazeCaptureDebugWriter.get().appEvent(
                                 context, "nav_live " + line);
@@ -2129,6 +2209,13 @@ final class NavHudLiveSender {
                             clearDirectGuidance(ownerPackage, sessionGeneration,
                                     sequence, reason);
                         });
+                    }
+
+                    @Override
+                    public void onManeuverReading(String ownerPackage, long sessionGeneration,
+                            long sequence, ManeuverTrafficLight.Reading reading) {
+                        handler.post(() -> acceptManeuverLightReading(ownerPackage, sessionGeneration,
+                                sequence, false, reading));
                     }
 
                     @Override
@@ -2240,6 +2327,21 @@ final class NavHudLiveSender {
             }
 
             @Override
+            public void onManeuverReading(String ownerPackage, int sessionGeneration,
+                    long sequence, ManeuverTrafficLight.Reading reading) {
+                long delivery = wazeSurfaceFrameDeliveryGeneration;
+                long instance = WazeSurfaceActivity.activeInstanceId();
+                long epoch = WazeSurfaceActivity.activeSurfaceEpoch();
+                handler.post(() -> {
+                    if (isCurrentWazeSurfaceDelivery(delivery)
+                            && isCurrentWazeSurfaceWindow(instance, epoch)) {
+                        acceptManeuverLightReading(ownerPackage, sessionGeneration,
+                                sequence, true, reading);
+                    }
+                });
+            }
+
+            @Override
             public void onAlertCleared(String ownerPackage, int sessionGeneration,
                     DirectTbtFrame frame, long guidanceSequence, String reason) {
                 long callbackDeliveryGeneration = wazeSurfaceFrameDeliveryGeneration;
@@ -2283,6 +2385,7 @@ final class NavHudLiveSender {
                             outputFrame = applySpeedLimitOverlay(
                                     ownerPackage, outputFrame, SystemClock.elapsedRealtime());
                             outputFrame = effectiveDirectFrame(outputFrame);
+                            tbtPublisher.clearWazeAlert(wazeDirectChannel.sessionGeneration());
                             hudOutput.clearDirectAlertAndRepublish(
                                     ownerPackage, wazeDirectChannel.sessionGeneration(), outputFrame,
                                     "surface:" + safeReason(reason),
@@ -2977,6 +3080,7 @@ final class NavHudLiveSender {
 
     private void setWazeSurfaceSourceSelected(boolean selected, String reason) {
         if (wazeSurfaceSourceSelected == selected) return;
+        invalidateManeuverLight(WAZE_PACKAGE);
         boolean previous = wazeSurfaceSourceSelected;
         invalidatePendingWazeDirectOutputFrames();
         wazeSurfaceSourceSelected = selected;
@@ -3831,13 +3935,13 @@ final class NavHudLiveSender {
     private void logWazeDirectTiming(WazeRouteTiming.Frame timing,
             long tbtDispatchElapsedMs, long hudDispatchElapsedMs,
             boolean tbtDispatched, boolean hudDispatched) {
-        if (timing == null || !timing.shouldLog(
-                HudPrefs.isDetailedDebugArtifactsEnabled(context),
-                tbtDispatchElapsedMs, hudDispatchElapsedMs)) {
-            return;
+        if (timing == null) return;
+        if (HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+            log(timing.line(tbtDispatchElapsedMs, hudDispatchElapsedMs, tbtDispatched, hudDispatched));
+        } else {
+            String summary = timing.summary(tbtDispatchElapsedMs, hudDispatchElapsedMs);
+            if (summary != null) log(summary);
         }
-        log(timing.line(tbtDispatchElapsedMs, hudDispatchElapsedMs,
-                tbtDispatched, hudDispatched));
     }
 
     private long lastWazeFrameHealthMs, lastMapsFrameHealthMs;
@@ -3985,6 +4089,14 @@ final class NavHudLiveSender {
                 && gmapsDirectStateProducerEpoch == producerEpoch
                 && gmapsDirectStateRouteGeneration == routeGeneration;
         boolean sameSession = gmapsDirectStateSessionGeneration == sessionGeneration;
+        if (!unchangedInactive) {
+            if (inactiveHeartbeatCount > 0L) {
+                log("gmaps route inactive_heartbeat_summary count=" + inactiveHeartbeatCount
+                        + " session=" + gmapsDirectStateSessionGeneration + " reason=state-change");
+            }
+            inactiveHeartbeatCount = 0L;
+            lastInactiveHeartbeatLogMs = SystemClock.elapsedRealtime();
+        }
         gmapsDirectStateSessionGeneration = sessionGeneration;
         gmapsDirectStateProducerEpoch = producerEpoch;
         gmapsDirectStateRouteGeneration = routeGeneration;
@@ -4658,6 +4770,8 @@ final class NavHudLiveSender {
         if (!acceptsGMapsTeardownForTest(
                 isCurrentGMapsDirectCallback(ownerPackage, callbackGeneration),
                 routeGeneration, callbackGeneration)) return;
+        tbtPublisher.releaseHudPriority(ownerPackage, routeGeneration, false, "navigation-ended");
+        invalidateManeuverLight(ownerPackage);
         NavigatorRouteReceiver.sourceEnded(ownerPackage, "gmaps-ended:" + reason);
         if (manualTbtActive) {
             tbtPublisher.recordDeferredLifecycle(
@@ -4829,6 +4943,8 @@ final class NavHudLiveSender {
             log("waze direct terminal ignored; already applied reason=" + safeReason(reason));
             return;
         }
+        tbtPublisher.releaseHudPriority(ownerPackage, routeGeneration, false, "navigation-ended");
+        invalidateManeuverLight(ownerPackage);
         NavigatorRouteReceiver.sourceEnded(ownerPackage, "waze-ended:" + reason);
         WazeStartAdmission.PROCESS.invalidate();
         wazeDirectRouteTerminalFence = true;
@@ -4905,6 +5021,7 @@ final class NavHudLiveSender {
 
     private void closeWazeForSupersedingInactiveLifecycle(
             long detectedAtMs, String reason) {
+        invalidateManeuverLight(WAZE_PACKAGE);
         NavigatorRouteReceiver.sourceEnded(WAZE_PACKAGE, reason);
         invalidatePendingWazeDirectFrames();
         int sessionGeneration = wazeDirectChannel.sessionGeneration();
@@ -5143,6 +5260,12 @@ final class NavHudLiveSender {
     }
 
     private void onOutputPreferenceChangedOnMain(String key, int speedLimitMode) {
+        if (HudPrefs.KEY_MANEUVER_TRAFFIC_LIGHT.equals(key)
+                || HudPrefs.KEY_CRUISE_TRAFFIC_LIGHT_UI.equals(key)) {
+            lightDiagnostic("preference_changed:" + key);
+            refreshManeuverLight();
+            return;
+        }
         if ("speed_limit_mode".equals(key)) {
             hudOutput.onSpeedLimitModeChanged(speedLimitMode);
             if (isRuntimeEnabled() && !mapLiveState.running
@@ -5155,6 +5278,9 @@ final class NavHudLiveSender {
         }
         if (NativeEtaTransportPolicy.isEtaPreferenceKey(key)) {
             tbtPublisher.refreshNativeEta();
+        } else if (HudPrefs.affectsHudGuidance(key) && isRuntimeEnabled()
+                && !manualTbtActive && isHudOutputOwner(tbtPublisher.ownerPackage())) {
+            tbtPublisher.refreshHudGuidance("preference:" + key);
         }
         logChangedOutputPreferences(key);
         if (mapLiveState.running) {
@@ -5335,6 +5461,228 @@ final class NavHudLiveSender {
                 && !isTbtObserver(normalized);
     }
 
+    private void acceptManeuverLightReading(String owner, long session, long sequence,
+            boolean fromSurface, ManeuverTrafficLight.Reading reading) {
+        if (!isManeuverLightSourceCurrent(owner, session, fromSurface)) {
+            lightDiagnostic("navigation_rejected:source_or_generation");
+            return;
+        }
+        boolean sameSource = owner.equals(maneuverLightOwner)
+                && session == maneuverLightSession && fromSurface == maneuverLightFromSurface;
+        if (sameSource && sequence <= maneuverLightSequence) return;
+        if (!sameSource) surrenderManeuverLight();
+        maneuverLightOwner = owner;
+        maneuverLightSession = session;
+        maneuverLightSequence = sequence;
+        maneuverLightFromSurface = fromSurface;
+        maneuverLightReading = reading;
+        if (reading == null || !maneuverLightTickPending) refreshManeuverLight();
+    }
+
+    private boolean isManeuverLightSourceCurrent(String owner, long session, boolean fromSurface) {
+        if (!isRuntimeEnabled() || !isHudOutputOwner(owner)) return false;
+        if (WAZE_PACKAGE.equals(owner)) {
+            if (fromSurface != wazeSurfaceSourceSelected || !wazeDirectNavigating
+                    || wazeDirectRouteEnded || wazeDirectRouteTerminalFence) return false;
+            return fromSurface ? isCurrentWazeSurfaceCallback(owner, (int) session)
+                    : isCurrentWazeDirectCallback(owner, (int) session);
+        }
+        return GMapsDirectChannel.OWNER_PACKAGE.equals(owner) && !gmapsDirectRouteEnded
+                && isCurrentGMapsDirectCallback(owner, session);
+    }
+
+    private void refreshManeuverLight() {
+        handler.removeCallbacks(maneuverLightTick);
+        maneuverLightTickPending = false;
+        boolean navigation = maneuverLightReading != null && isManeuverLightSourceCurrent(
+                maneuverLightOwner, maneuverLightSession, maneuverLightFromSurface);
+        if (!navigation) {
+            maneuverLightReading = null;
+        }
+        boolean routeActive = hasLightNavigation();
+        boolean cruise = !routeActive && !navigation && cruiseLights.hasActive();
+        ManeuverTrafficLight.Settings settings = cruise ? HudPrefs.cruiseLightUiSettings(context)
+                : HudPrefs.maneuverLightSettings(context);
+        if (!isRuntimeEnabled() || (!navigation && !cruise)
+                || settings.mode == ManeuverTrafficLight.OFF || ShanghaiOutputGate.isSuspended()
+                || manualTbtActive || mapLiveState.running || !tbtPublisher.permitsLiveManeuverLight()) {
+            lightDiagnostic(!isRuntimeEnabled() ? "blocked:runtime_off"
+                    : (!navigation && !cruise) ? "blocked:no_active_reading"
+                    : settings.mode == ManeuverTrafficLight.OFF ? "blocked:mode_off"
+                    : "blocked:test_or_suspension");
+            surrenderManeuverLight();
+            return;
+        }
+        if (cruise && !cruiseSourceAvailable()) {
+            cruiseLights.discardThrough(SystemClock.elapsedRealtime());
+            lightDiagnostic("blocked:camera_process_lost");
+            surrenderManeuverLight();
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        long value = navigation ? maneuverLightReading.value(settings.mode, now) : -1;
+        CruiseTrafficLight.Frame frame = cruise ? cruiseLights.frame(settings, now) : null;
+        if ((navigation && !ManeuverTrafficLight.displayable(value))
+                || (cruise && frame.ids.isEmpty())) {
+            lightDiagnostic("hidden:metric_unavailable_or_out_of_range unit=" + settings.mode
+                    + (navigation ? " value=" + value : " cruise"));
+            surrenderManeuverLight();
+            return;
+        }
+        int nextMode = cruise ? 2 : 1;
+        if (maneuverLightMayBeOwned && liveLightMode != nextMode) {
+            surrenderManeuverLight();
+        }
+        if (maneuverLightNeedsClear) {
+            clearOwnedManeuverLight();
+            return;
+        }
+        InstrumentProxyManager proxy = InstrumentProxyManager.get(context);
+        if (!proxy.liveLightAvailable(cruise)) {
+            lightDiagnostic("blocked:helper_capability mode=" + nextMode);
+            return; // A ready callback or the next source observation retries without a new binding.
+        }
+        long delay = maneuverLightLastSendMs < 0L ? 0L
+                : Math.max(0L, 1_000L - (now - maneuverLightLastSendMs));
+        if (delay == 0L) {
+            int digits = navigation ? ManeuverTrafficLight.digits(value) : 0;
+            int color = ManeuverTrafficLight.nativeColor(settings.color(value, settings.mode));
+            int direction = navigation ? maneuverLightReading.direction : 0;
+            String metricState = cruise ? "cruise unit=" + settings.mode + " ids=" + frame.ids
+                    + " values=" + Arrays.toString(frame.values)
+                    : "navigation unit=" + settings.mode + " known=" + (value >= 0)
+                            + " value=" + value + " direction=" + direction;
+            if (!metricState.equals(liveLightMetricState)) {
+                liveLightMetricState = metricState;
+                log("traffic_light metrics " + metricState + (navigation
+                        ? " distanceAgeMs=" + (maneuverLightReading.distanceAtMs < 0 ? -1
+                                : now - maneuverLightReading.distanceAtMs)
+                                + " timeAgeMs=" + (maneuverLightReading.timeAtMs < 0 ? -1
+                                        : now - maneuverLightReading.timeAtMs) : ""));
+            }
+            InstrumentProxyManager.ResultCallback completion = result -> handler.post(() -> {
+                StringBuilder outcome = new StringBuilder("mode=").append(nextMode);
+                if (result == null) outcome.append(" result=null");
+                else {
+                    outcome.append(" available=").append(result.available)
+                            .append(" skipped=").append(result.intentionallySkipped)
+                            .append(" reason=").append(result.skipReason).append(" error=").append(result.error);
+                    for (InstrumentProxyContract.Operation operation : result.operations) {
+                        outcome.append(" ").append(operation.name).append("=").append(operation.result)
+                                .append(" error=").append(operation.error);
+                    }
+                }
+                String state = outcome.toString();
+                if (!state.equals(liveLightCompletionState) || HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+                    liveLightCompletionState = state;
+                    log("traffic_light completion " + state);
+                }
+            });
+            boolean accepted = cruise ? proxy.sendLiveCruiseLights(frame.values, completion)
+                    : proxy.sendLiveManeuverLight(color, direction, digits, completion);
+            if (accepted) {
+                maneuverLightMayBeOwned = true;
+                maneuverLightLastSendMs = now;
+                liveLightMode = nextMode;
+            }
+            lightDiagnostic((accepted ? "queued" : "queue_rejected") + " mode=" + nextMode);
+            if (accepted && navigation && HudPrefs.isDetailedDebugArtifactsEnabled(context)) {
+                log("maneuver traffic light owner=" + maneuverLightOwner
+                        + " sequence=" + maneuverLightSequence + " unit=" + settings.mode
+                        + " value=" + value + " digits=" + digits + " direction=" + direction
+                        + " color=" + color + " freshness_basis="
+                        + (WAZE_PACKAGE.equals(maneuverLightOwner) ? "trip_receipt" : "producer_frame"));
+            }
+            delay = 1_000L;
+        }
+        maneuverLightTickPending = handler.postDelayed(maneuverLightTick, delay);
+    }
+
+    private boolean hasLightNavigation() {
+        return tbtPublisher.isRouteActive() || wazeDirectNavigating
+                || WazeRouteLifecycleStore.snapshot(context).active;
+    }
+
+    private void lightDiagnostic(String state) {
+        if (state.equals(liveLightDiagnostic)) return;
+        liveLightDiagnostic = state;
+        log("traffic_light state=" + state);
+    }
+
+    private boolean cruiseSourceAvailable() {
+        try {
+            ActivityManager manager = (ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+            List<ActivityManager.RunningAppProcessInfo> processes = manager == null
+                    ? null : manager.getRunningAppProcesses();
+            cruiseSourceVisibilityError = "";
+            if (processes == null) return true;
+            boolean seesOtherUid = false;
+            for (ActivityManager.RunningAppProcessInfo process : processes) {
+                if (process.pkgList != null && Arrays.asList(process.pkgList).contains(WAZE_PACKAGE)) {
+                    cruiseSourceObserved = true;
+                    return true;
+                }
+                seesOtherUid |= process.uid != android.os.Process.myUid();
+            }
+            // A UID-filtered or unavailable process list is not proof that Waze has stopped.
+            return !cruiseSourceObserved || !seesOtherUid;
+        } catch (RuntimeException error) {
+            String detail = FailureDiagnostics.format(error, "traffic-light", "camera-process");
+            if (!detail.equals(cruiseSourceVisibilityError)) {
+                cruiseSourceVisibilityError = detail;
+                log("traffic_light source_visibility_unknown " + detail);
+            }
+            return true;
+        }
+    }
+
+    private void surrenderManeuverLight() {
+        handler.removeCallbacks(maneuverLightTick);
+        maneuverLightTickPending = false;
+        if (maneuverLightMayBeOwned) {
+            maneuverLightMayBeOwned = false;
+            maneuverLightNeedsClear = true;
+            maneuverLightClearAttempts = 0;
+        }
+        clearOwnedManeuverLight();
+    }
+
+    private void invalidateManeuverLight(String owner) {
+        if (!owner.equals(maneuverLightOwner)) return;
+        maneuverLightReading = null;
+        surrenderManeuverLight();
+    }
+
+    private void clearOwnedManeuverLight() {
+        if (!maneuverLightNeedsClear || maneuverLightClearInFlight || maneuverLightClearAttempts >= 3) return;
+        maneuverLightClearInFlight = true;
+        maneuverLightClearAttempts++;
+        InstrumentProxyManager.get(context).clearLiveManeuverLight(result -> handler.post(() -> {
+            maneuverLightClearInFlight = false;
+            if (result.available && result.error.isEmpty() && !result.intentionallySkipped) {
+                maneuverLightNeedsClear = false;
+                maneuverLightClearAttempts = 0;
+                handler.removeCallbacks(maneuverLightClearRetry);
+                if (maneuverLightReading != null || cruiseLights.hasActive()) refreshManeuverLight();
+                return;
+            }
+            if ("retired_live_light_generation".equals(result.skipReason)) {
+                log("maneuver traffic light clear unresolved: " + result.error);
+                // A replacement helper does not own the old field. Only a current reading may reclaim it.
+                maneuverLightNeedsClear = false;
+                maneuverLightClearAttempts = 0;
+                if (maneuverLightReading != null || cruiseLights.hasActive()) refreshManeuverLight();
+                return;
+            }
+            log("maneuver traffic light clear attempt=" + maneuverLightClearAttempts
+                    + " error=" + result.error + " skip=" + result.skipReason);
+            if (maneuverLightClearAttempts < 3) {
+                handler.removeCallbacks(maneuverLightClearRetry);
+                handler.postDelayed(maneuverLightClearRetry, 1_000L);
+            }
+        }));
+    }
+
     private void refreshTbtObserversOnMain() {
         WazeStartCoordinator.refreshRuntime(context);
         refreshTbtObserver(WAZE_PACKAGE);
@@ -5419,15 +5767,14 @@ final class NavHudLiveSender {
         if (WAZE_PACKAGE.equals(packageName) && wazeDirectChannel.isActive()) {
             tbtPublisher.updateOwnerHudPriority(
                     packageName, wazeDirectChannel.sessionGeneration(),
-                    NavCapturePrefs.isHudEnabled(context, packageName)
-                            && !tbtWazeObserver,
+                    isHudOutputOwner(packageName) && !wazeDirectRouteEnded
+                            && !wazeDirectRouteTerminalFence,
                     HudPrefs.isSwitchToTbtOnHudStartEnabled(context));
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)
                 && gmapsDirectChannel.isRunning()) {
             tbtPublisher.updateOwnerHudPriority(
                     packageName, gmapsDirectChannel.sessionGeneration(),
-                    NavCapturePrefs.isHudEnabled(context, packageName)
-                            && !tbtGMapsObserver,
+                    isHudOutputOwner(packageName) && !gmapsDirectRouteEnded,
                     HudPrefs.isSwitchToTbtOnHudStartEnabled(context));
         }
     }
@@ -5517,12 +5864,14 @@ final class NavHudLiveSender {
         }
         cancelPendingTbtTeardownRetry();
         Thread worker = new Thread(() -> {
+            try {
             NavAppTaskScanner.TeardownEvidence first =
                     NavAppTaskScanner.confirmTeardown(context, normalized);
             SystemClock.sleep(500L);
             NavAppTaskScanner.TeardownEvidence second =
                     NavAppTaskScanner.confirmTeardown(context, normalized);
             handler.post(() -> {
+                try {
                 log("tbt teardown evidence package=" + normalized
                         + " first=" + first.reason
                         + " second=" + second.reason);
@@ -5534,14 +5883,29 @@ final class NavHudLiveSender {
                 } else if (shouldRetryTeardownForTest(
                         lifecycleToken, tbtLifecycleToken,
                         tbtPublisher.isRouteActive(),
-                        first.adbAvailable, second.adbAvailable,
-                        first.positive(), second.positive())) {
+                        first, second)) {
                     scheduleTbtTeardownRetry(normalized, lifecycleToken);
                 }
+                } catch (RuntimeException error) {
+                    reportTbtTeardownFailure(normalized, lifecycleToken, error);
+                }
             });
+            } catch (RuntimeException error) {
+                reportTbtTeardownFailure(normalized, lifecycleToken, error);
+            }
         }, "BydHudTbtTeardown");
         worker.setDaemon(true);
-        worker.start();
+        try { worker.start(); }
+        catch (RuntimeException error) { reportTbtTeardownFailure(normalized, lifecycleToken, error); }
+    }
+
+    private void reportTbtTeardownFailure(String packageName, long lifecycleToken, RuntimeException error) {
+        log(FailureDiagnostics.format(error, packageName, "tbt-teardown"));
+        handler.post(() -> {
+            if (lifecycleToken == tbtLifecycleToken && !tbtPublisher.isRouteActive()) {
+                scheduleTbtTeardownRetry(packageName, lifecycleToken);
+            }
+        });
     }
 
     private long advanceTbtLifecycleToken() {
@@ -5582,12 +5946,11 @@ final class NavHudLiveSender {
 
     static boolean shouldRetryTeardownForTest(
             long observedToken, long currentToken, boolean routeActive,
-            boolean firstAdbAvailable, boolean secondAdbAvailable,
-            boolean firstPositive, boolean secondPositive) {
+            NavAppTaskScanner.TeardownEvidence first, NavAppTaskScanner.TeardownEvidence second) {
         return observedToken == currentToken
                 && !routeActive
-                && firstAdbAvailable && secondAdbAvailable
-                && !(firstPositive && secondPositive);
+                && (first.deferred || second.deferred
+                || (first.adbAvailable && second.adbAvailable && !(first.positive() && second.positive())));
     }
 
     private void advanceTbtLifecycleForFirstFrame() {
@@ -5757,16 +6120,13 @@ final class NavHudLiveSender {
         activePackage = packageName;
         NavCaptureIngressPolicy.refreshPreferences(context);
         reconcileTbtOwnershipForHud(packageName);
-        updateTbtOwnerPriority(packageName);
         log("start package=" + packageName + " reason=" + reason);
+        if (resumeExistingDirectRouteForHud(packageName, reason)) return;
+        updateTbtOwnerPriority(packageName);
         if (WAZE_PACKAGE.equals(packageName)) {
-            if (!resumeExistingDirectRouteForHud(packageName, reason)) {
-                startWazeWhenAdmitted(reason, false);
-            }
+            startWazeWhenAdmitted(reason, false);
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)) {
-            if (!resumeExistingDirectRouteForHud(packageName, reason)) {
-                startGMapsDirectProbe(reason);
-            }
+            startGMapsDirectProbe(reason);
         } else {
             log("unsupported HUD package remains log-only package=" + packageName);
         }
@@ -5779,6 +6139,9 @@ final class NavHudLiveSender {
         long tbtGeneration = tbtOwnerGeneration(previous, channelGeneration);
         boolean retainRoute = shouldRetainRouteForTbt(previous);
         sourceSwitchInProgress = true;
+        tbtPublisher.releaseHudPriority(previous, tbtGeneration, retainRoute, "source-switch");
+        maneuverLightReading = null;
+        surrenderManeuverLight();
         long switchToken = ++sourceSwitchToken;
         pendingSourceSwitchPackage = next;
         pendingSourceSwitchReason = reason;
@@ -5792,7 +6155,6 @@ final class NavHudLiveSender {
             tbtGMapsObserver = retainRoute;
             cancelGMapsDirectTimeout();
         }
-        tbtPublisher.updateOwnerHudPriority(previous, tbtGeneration, false);
         log("source switch begin previous=" + previous + " next=" + next
                 + " retainTbt=" + retainRoute + " reason=" + safeReason(reason));
         hudOutput.endNavigationOutput(
@@ -5816,6 +6178,7 @@ final class NavHudLiveSender {
                     "source-switch:" + nextPackage, !forceTeardown);
             stopDirectNavigator(previousPackage, "source-switch:" + nextPackage);
         } else {
+            tbtPublisher.restoreRetainedGuidance(previousPackage, tbtGeneration);
             log("source switch retained TBT route package=" + previousPackage);
         }
         active = false;
@@ -5893,16 +6256,21 @@ final class NavHudLiveSender {
 
     private void promoteExistingDirectRouteForHud(String ownerPackage,
             long sessionGeneration, String reason, Runnable publishCachedFrame) {
+        VehicleTbtPublisher.HudPromotion promotion =
+                tbtPublisher.awaitHudClaim(ownerPackage, sessionGeneration);
         hudOutput.claimDirectOwnerForPromotion(
                 ownerPackage, sessionGeneration,
                 "hud-promoted:" + safeReason(reason),
                 claimed -> handler.post(() -> {
-                    if (!acceptsDirectPromotionForTest(
-                            claimed, active,
-                            sourceSwitchInProgress || stopInProgress || runtimeReinitInProgress,
-                            activePackage,
-                            directSessionGeneration(ownerPackage),
-                            ownerPackage, sessionGeneration)) {
+                    // A rejected claim must not let a subsequent TBT frame promote this session.
+                    if (!isHudOutputOwner(ownerPackage)
+                            || !acceptsDirectPromotionForTest(
+                                    claimed, active,
+                                    sourceSwitchInProgress || stopInProgress || runtimeReinitInProgress,
+                                    activePackage,
+                                    directSessionGeneration(ownerPackage),
+                                    ownerPackage, sessionGeneration)
+                            || !tbtPublisher.confirmHudClaim(promotion)) {
                         log("direct route promotion rejected or stale package="
                                 + ownerPackage + " session=" + sessionGeneration
                                 + " claimed=" + claimed);
@@ -6001,6 +6369,11 @@ final class NavHudLiveSender {
         boolean retainTbtRoute = !forceTeardown
                 && isDirectNavigator(packageName)
                 && shouldRetainRouteForTbt(packageName);
+        if (isDirectNavigator(packageName)) {
+            tbtPublisher.releaseHudPriority(packageName,
+                    WAZE_PACKAGE.equals(packageName) ? wazeTbtGeneration : gmapsTbtGeneration,
+                    retainTbtRoute, "hud-off");
+        }
         if (WAZE_PACKAGE.equals(packageName) && retainTbtRoute) {
             tbtWazeObserver = true;
         } else if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)
@@ -6019,12 +6392,10 @@ final class NavHudLiveSender {
         }
         active = false;
         stopInProgress = isDirectNavigator(packageName);
+        maneuverLightReading = null;
+        surrenderManeuverLight();
         if (WAZE_PACKAGE.equals(packageName)) {
             long teardownToken = advanceTbtLifecycleToken();
-            if (retainTbtRoute) {
-                tbtPublisher.updateOwnerHudPriority(
-                        WAZE_PACKAGE, wazeTbtGeneration, false);
-            }
             hudOutput.endNavigationOutput(
                     WAZE_PACKAGE, wazeGeneration,
                     "waze-stop:" + safeReason(reason),
@@ -6038,6 +6409,7 @@ final class NavHudLiveSender {
                             return;
                         }
                         if (retainTbtRoute && shouldRetainRouteForTbt(WAZE_PACKAGE)) {
+                            tbtPublisher.restoreRetainedGuidance(WAZE_PACKAGE, wazeTbtGeneration);
                             log("waze route retained for TBT after HUD stop");
                             completeNavigationStop();
                             return;
@@ -6054,10 +6426,6 @@ final class NavHudLiveSender {
         }
         if (GMapsDirectChannel.PACKAGE_NAME.equals(packageName)) {
             long teardownToken = advanceTbtLifecycleToken();
-            if (retainTbtRoute) {
-                tbtPublisher.updateOwnerHudPriority(
-                        GMapsDirectChannel.PACKAGE_NAME, gmapsTbtGeneration, false);
-            }
             hudOutput.endNavigationOutput(
                     GMapsDirectChannel.PACKAGE_NAME, gmapsGeneration,
                     "gmaps-stop:" + safeReason(reason),
@@ -6073,6 +6441,8 @@ final class NavHudLiveSender {
                         if (retainTbtRoute
                                 && shouldRetainRouteForTbt(
                                 GMapsDirectChannel.PACKAGE_NAME)) {
+                            tbtPublisher.restoreRetainedGuidance(
+                                    GMapsDirectChannel.PACKAGE_NAME, gmapsTbtGeneration);
                             log("gmaps route retained for TBT after HUD stop");
                             completeNavigationStop();
                             return;
@@ -6161,6 +6531,9 @@ final class NavHudLiveSender {
                 ? tbtPublisher.ownerPackage() : "";
         long tbtGeneration = tbtPublisher.ownerGeneration();
         long teardownToken = advanceTbtLifecycleToken();
+        if (isDirectNavigator(hudOwner)) {
+            tbtPublisher.releaseHudPriority(hudOwner, tbtGeneration, false, "package-replaced");
+        }
         active = false;
         if (isDirectNavigator(hudOwner)) {
             hudOutput.endNavigationOutput(

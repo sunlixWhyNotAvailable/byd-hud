@@ -1,6 +1,6 @@
 package com.bydhud.app;
 
-/** Pure first-pass gate for ETA changes embedded in the RoadInfo street field. */
+/** First-pass gate for ETA embedded in a street field. Each writer owns its timing. */
 final class EtaStreetTextGate {
     private String contextKey;
     private String sourceRoad;
@@ -76,6 +76,10 @@ final class EtaStreetTextGate {
         if (hold > 0) {
             event = "START initial_pass width=" + estimatedWidth(actual) + " holdMs=" + hold;
         }
+    }
+
+    long pendingUntilMs() {
+        return pendingText == null ? 0L : holdUntilMs;
     }
 
     void reset() {

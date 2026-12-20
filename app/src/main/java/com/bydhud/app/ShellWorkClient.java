@@ -10,6 +10,7 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /** Reattach by operation ID. Shared storage contains artifacts only, never job authority. */
@@ -22,25 +23,109 @@ final class ShellWorkClient {
 
     private ShellWorkClient() { }
 
+    // The executor thread owns this observer only for the lifetime of its export.
+    // Session disarm runs independently and remains the sole shutdown canceller.
+    private static final ThreadLocal<BooleanSupplier> exportDetached = new ThreadLocal<>();
+    private static final Object EXPORT_CANCEL_LOCK = new Object();
+
+    static void beginExportObservation(BooleanSupplier detached) { exportDetached.set(detached); }
+    static void endExportObservation() { exportDetached.remove(); }
+
+    static boolean exportDetached(Context context) {
+        BooleanSupplier detached = exportDetached.get();
+        return detached != null && (detached.getAsBoolean() || HudPrefs.isUserShutdownActive(context));
+    }
+
+    private static void requireAttached(Context context, String id, Throwable cause)
+            throws InstrumentProxyManager.ShellWorkOutcomeUnknownException {
+        if (!exportDetached(context)) return;
+        Thread.currentThread().interrupt();
+        throw new InstrumentProxyManager.ShellWorkOutcomeUnknownException(
+                "shutdown", id, "export observer detached", false, cause);
+    }
+
     static java.util.Set<String> retainedArchives(Context context) throws Exception {
         java.util.Set<String> retained = new java.util.HashSet<>();
         for (java.util.Map.Entry<String, ?> entry : ShellRuntimeSession.prefs(context).getAll().entrySet()) {
             if (!entry.getKey().startsWith("share_work_")) continue;
             try {
                 JSONObject saved = new JSONObject(String.valueOf(entry.getValue()));
-                if (pendingShare(saved) && !saved.optString("file").isEmpty())
+                if (pendingShare(context, saved) && !saved.optString("file").isEmpty())
                     retained.add(new File(saved.getString("file")).getAbsolutePath());
             } catch (org.json.JSONException unreadableShare) { retained.add("*"); }
         }
         return retained;
     }
 
-    private static boolean pendingShare(JSONObject saved) {
+    // Older UI checkpoints have no per-operation boot. Resolve only from a matching
+    // app-private request, never from the runtime's mutable global boot number.
+    static int exportBoot(Context context, JSONObject saved, String type) {
+        int boot = saved.optInt("boot", -1);
+        if (boot >= 0) return boot;
+        String id = saved.optString("id");
+        try {
+            File job = new File(ShellWorkFiles.root(context), type + "-" + id);
+            return expected(context, job).optInt("boot", -1);
+        } catch (IOException error) {
+            AppEventLogger.event(context, FailureDiagnostics.format(error, safeId(id), "export-boot"));
+            return -1;
+        }
+    }
+
+    static boolean sameExportBoot(Context context, JSONObject saved, String type) {
+        int current = ShellRuntimeSession.boot(context);
+        return current >= 0 && current == exportBoot(context, saved, type);
+    }
+
+    static void migrateExportBoot(Context context) {
+        android.content.SharedPreferences prefs = ShellRuntimeSession.prefs(context);
+        for (java.util.Map.Entry<String, ?> entry : prefs.getAll().entrySet()) {
+            String key = entry.getKey();
+            boolean configuration = "configuration_work".equals(key);
+            if (!configuration && !key.startsWith("share_work_")) continue;
+            try {
+                String raw = String.valueOf(entry.getValue());
+                JSONObject saved = new JSONObject(raw);
+                if (saved.optInt("boot", -1) >= 0) continue;
+                int boot = exportBoot(context, saved, configuration ? "configuration" : "log");
+                Object owner = configuration ? VehicleConfigurationExport.INSTANCE : StorageLogShareWorkflow.INSTANCE;
+                synchronized (owner) {
+                    if (boot >= 0 && raw.equals(prefs.getString(key, "")))
+                        prefs.edit().putString(key, saved.put("boot", boot).toString()).apply();
+                }
+            } catch (Exception error) {
+                AppEventLogger.event(context, FailureDiagnostics.format(error, "export-boot", "legacy-checkpoint"));
+            }
+        }
+    }
+
+    static void retireUploadReport(Context context, String operationId) {
+        String id = ShellWorkExports.uploadWorkId(operationId);
+        try {
+            File file = expectationFile(context, "upload", id);
+            if (!file.isFile()) return;
+            JSONObject request = expected(context, new File(ShellWorkFiles.root(context), "upload-" + id));
+            if (!terminal(request.optString("stage")) || !request.has("input")) return;
+            // Retain the identity and terminal fence; no future registration can reuse this ID.
+            request.remove("input");
+            request.remove("acceptedResult");
+            writeExpectation(context, request);
+        } catch (IOException error) {
+            AppEventLogger.event(context, FailureDiagnostics.format(error, safeId(id), "retire-upload"));
+        }
+    }
+
+    private static boolean pendingShare(Context context, JSONObject saved) {
         String phase = saved.optString("phase");
         if ("WAITING_FOR_DESTINATION".equals(phase) || "SAVING_DOCUMENT".equals(phase))
             return ArchiveDocumentSave.isPendingLogSave(saved.optString("id"));
+        int current = ShellRuntimeSession.boot(context);
+        int recorded = exportBoot(context, saved, "log");
+        // Removing the UI protection only permits a shell ownership/worker/lock check.
+        if (current >= 0 && recorded >= 0 && recorded != current) return false;
         if ("SAVE_RESULT".equals(phase)) return false;
         return !phase.isEmpty() && !"READY".equals(phase) && !"SENT".equals(phase)
+                && !"DELIVERY_UNCONFIRMED".equals(phase)
                 && !"FAILED".equals(phase) && !"CANCELLED".equals(phase);
     }
 
@@ -61,7 +146,7 @@ final class ShellWorkClient {
                 if (!entry.getKey().startsWith("share_work_")) continue;
                 try {
                     JSONObject saved = new JSONObject(String.valueOf(entry.getValue()));
-                    if (pendingShare(saved))
+                    if (pendingShare(context, saved))
                         pending.add(entry.getKey().substring("share_work_".length()));
                 } catch (org.json.JSONException unreadableShare) { /* retainedArchives protects unknown archives. */ }
             }
@@ -116,6 +201,16 @@ final class ShellWorkClient {
                         String id = name.substring(4);
                         logPins.remove(id);
                         try {
+                        android.content.SharedPreferences prefs = ShellRuntimeSession.prefs(context);
+                        String key = "share_work_" + id;
+                        String raw = prefs.getString(key, "");
+                        if (raw != null && !raw.isEmpty()) {
+                            JSONObject saved = new JSONObject(raw);
+                            int boot = exportBoot(context, saved, "log");
+                            int current = ShellRuntimeSession.boot(context);
+                            if (boot >= 0 && current >= 0 && boot != current && raw.equals(prefs.getString(key, "")))
+                                prefs.edit().remove(key).apply();
+                        }
                             JSONObject expected = expected(context, new File(root, name));
                             // Current observers own their result record; never overwrite it here.
                             if (!terminal(expected.optString("stage"))
@@ -124,7 +219,7 @@ final class ShellWorkClient {
                                 expected.put("stage", result.optString("state", "INTERRUPTED"));
                                 writeExpectation(context, expected);
                             }
-                        } catch (IOException oldFormat) { /* No app record is needed to retire legacy artifacts. */ }
+                        } catch (IOException | org.json.JSONException oldFormat) { /* No app record is needed to retire legacy artifacts. */ }
                     }
                     if (reported < 16 && (result.optInt("files") > 0 || (!"settled".equals(reason)
                             && CLEANUP_REPORTED.size() < 256 && CLEANUP_REPORTED.add(name + ":" + reason)))) {
@@ -141,7 +236,11 @@ final class ShellWorkClient {
         }
     }
 
+    private static volatile boolean loadingPins;
+    static void beginPinRestore() { loadingPins = true; }
+
     static boolean pinsDay(String day) {
+        if (loadingPins) return true;
         for (List<String> days : logPins.values()) if (days.contains(day)) return true;
         return false;
     }
@@ -155,21 +254,20 @@ final class ShellWorkClient {
             if (!ShellRuntimeSession.mayRestore(context)) return;
             List<PinRestore> pending = new ArrayList<>();
             for (File record : records) {
-                JSONObject expected = ShellWorkFiles.readManifest(record);
-                if (expected.optInt("boot", -1) != boot) continue;
-                String artifact = expected.optString("artifact");
-                if (artifact.isEmpty()) continue;
-                JSONObject input = expected.optJSONObject("input");
-                String id = expected.optString("id");
-                List<String> days = strings(input == null ? null : input.optJSONArray("days"));
-                if (terminal(expected.optString("stage"))) {
-                    logPins.remove(id);
-                    continue;
+                try {
+                    JSONObject expected = ShellWorkFiles.read(record);
+                    if (expected.optInt("boot", -1) != boot) continue;
+                    String id = expected.getString("id");
+                    if (!record.getName().equals("log-" + id + ".json") || !"log".equals(expected.getString("type")))
+                        throw new IOException("Log identity mismatch");
+                    if (terminal(expected.optString("stage"))) continue;
+                    File artifact = new File(expected.getString("artifact"));
+                    List<String> days = strings(expected.getJSONObject("input").getJSONArray("days"));
+                    logPins.putIfAbsent(id, days);
+                    pending.add(new PinRestore(id, artifact));
+                } catch (Exception error) {
+                    AppEventLogger.event(context, FailureDiagnostics.format(error, record.getName(), "restore-pin"));
                 }
-                // Keep retention state available during Application.onCreate; Binder startup is
-                // reconciled asynchronously below and never blocks the main thread.
-                logPins.put(id, days);
-                pending.add(new PinRestore(id, new File(artifact), days));
             }
             if (!pending.isEmpty()) {
                 Context app = context.getApplicationContext();
@@ -180,9 +278,7 @@ final class ShellWorkClient {
                             continue;
                         }
                         try {
-                            JSONObject trusted = state(app, pin.artifact);
-                            if (terminal(trusted.optString("state"))) logPins.remove(pin.id);
-                            else logPins.put(pin.id, pin.days);
+                            state(app, pin.artifact); // Terminal observations also release the pin.
                         } catch (IOException unavailable) {
                             // Keep the durable private expectation's pin until trusted status is
                             // available; removing it here could prune evidence for live work.
@@ -195,19 +291,16 @@ final class ShellWorkClient {
                 restore.start();
             }
         } catch (Exception error) {
-            AppEventLogger.event(context, "shell_pins_restore_failed " + safeError(error));
-        }
+            AppEventLogger.event(context, FailureDiagnostics.format(error, "shell-pins", "restore"));
+        } finally { loadingPins = false; }
     }
 
     private static final class PinRestore {
         final String id;
         final File artifact;
-        final List<String> days;
-
-        PinRestore(String id, File artifact, List<String> days) {
+        PinRestore(String id, File artifact) {
             this.id = id;
             this.artifact = artifact;
-            this.days = days;
         }
     }
 
@@ -218,10 +311,11 @@ final class ShellWorkClient {
             if (records == null) return;
             for (File record : records) {
                 JSONObject expected = ShellWorkFiles.readManifest(record);
+                if (terminal(expected.optString("stage"))) continue;
                 File job = new File(expected.optString("artifact", ""));
                 if (expected.optString("artifact", "").isEmpty()) continue;
                 try {
-                    if (!terminal(state(context, job).optString("state"))) cancel(context, job);
+                    cancel(context, job); // reads the worker state inside cancellation admission
                 } catch (IOException unavailable) {
                     AppEventLogger.event(context, "shell_work_cancel_failed id="
                             + safeId(expected.optString("id")) + " reason=" + safeError(unavailable));
@@ -244,6 +338,7 @@ final class ShellWorkClient {
     }
 
     static File prepare(Context context, String type, String id, JSONObject input) throws Exception {
+        requireAttached(context, id, null);
         File artifact = job(context, type, id);
         File expectationFile = expectationFile(context, type, id);
         int boot = Settings.Global.getInt(context.getContentResolver(), Settings.Global.BOOT_COUNT, -1);
@@ -275,6 +370,7 @@ final class ShellWorkClient {
             InstrumentProxyManager proxy = InstrumentProxyManager.get(context);
             Bundle registered;
             try (ParcelFileDescriptor request = ParcelFileDescriptor.open(expectationFile, ParcelFileDescriptor.MODE_READ_ONLY)) {
+                requireAttached(context, id, null);
                 registered = proxy.registerWork(id, type, artifact, original, request,
                         0, new ParcelFileDescriptor[0], false, boot);
             }
@@ -287,6 +383,7 @@ final class ShellWorkClient {
                 try {
                     for (int i = 0; i < count; i++) descriptors[i] = ParcelFileDescriptor.open(
                             canonicalSnapshot(files.getString(next + i)), ParcelFileDescriptor.MODE_READ_ONLY);
+                    requireAttached(context, id, null);
                     registered = proxy.registerWork(id, type, artifact, original, null, next,
                             descriptors, next + count == files.length(), boot);
                 } finally {
@@ -305,6 +402,7 @@ final class ShellWorkClient {
             AppEventLogger.event(context, "shell_work_registered id=" + safeId(id)
                     + " type=" + type + " files=" + files.length());
         } catch (Exception error) {
+            requireAttached(context, id, error);
             boolean unknown = error instanceof InstrumentProxyManager.ShellWorkOutcomeUnknownException;
             boolean notDispatched = error instanceof InstrumentProxyManager.ShellWorkNotDispatchedException;
             boolean interrupted = !unknown && !notDispatched
@@ -318,18 +416,17 @@ final class ShellWorkClient {
                 error.addSuppressed(recordFailure);
             }
             // A lost Binder reply can follow a durable batch; keep its cursor for recovery.
+            try { writeExpectation(context, expectation); }
+            catch (IOException recordFailure) { error.addSuppressed(recordFailure); }
             if (interrupted) {
                 try {
+                    // An acknowledgement alone is not a terminal worker result.
                     cancel(context, artifact);
-                    expectation.put("stage", "CANCELLED");
-                    logPins.remove(id);
                 } catch (IOException unavailable) {
                     error.addSuppressed(unavailable);
                 }
+                Thread.currentThread().interrupt();
             }
-            try { writeExpectation(context, expectation); }
-            catch (IOException recordFailure) { error.addSuppressed(recordFailure); }
-            if (interrupted) Thread.currentThread().interrupt();
             throw error;
         }
         return artifact;
@@ -366,12 +463,15 @@ final class ShellWorkClient {
                     .put("result", jsonObject(result, "result_json"))
                     .put("signRequest", jsonObject(result, "sign_request_json"));
             String phase = value.getJSONObject("progress").optString("phase");
-            if (!phase.isEmpty()) expected.put("stage", phase);
+            if (!phase.isEmpty()) expected.put("progressPhase", phase);
             if (terminal(value.optString("state"))) {
                 expected.put("stage", value.optString("state"));
                 if ("SUCCEEDED".equals(value.optString("state")))
                     expected.put("acceptedResult", value.getJSONObject("result"));
-                logPins.remove(expected.optString("id"));
+                String id = expected.optString("id");
+                logPins.remove(id);
+                if ("log".equals(expected.optString("type")))
+                    LogShareZip.releaseResolvedPin(id, strings(expected.getJSONObject("input").optJSONArray("days")));
             }
             if (!before.equals(expected.toString())) writeExpectation(context, expected);
             return value;
@@ -392,6 +492,17 @@ final class ShellWorkClient {
         boolean cleanupOnly = "shanghai".equals(expected.optString("type"))
                 && input != null && "cleanup".equals(input.optString("action"));
         String previousStage = expected.optString("stage");
+        if (terminal(previousStage) || "RUNNING".equals(previousStage)) return;
+        if (!"REGISTERED".equals(previousStage) && !previousStage.startsWith("LAUNCH_")
+                && !previousStage.startsWith("CANCEL_")) {
+            // Older versions overwrote dispatch state with progress; it cannot authorize a launch.
+            JSONObject observed = state(context, artifactJob);
+            if (!terminal(observed.optString("state")) && !"RUNNING".equals(observed.optString("state"))) {
+                recordLaunchFailure(context, expected,
+                        new IOException("Legacy dispatch stage is ambiguous: " + previousStage), "LAUNCH_UNKNOWN");
+            }
+            return;
+        }
         if ("LAUNCH_FAILED".equals(previousStage)) {
             JSONObject observed = state(context, artifactJob);
             String status = observed.optString("state");
@@ -453,20 +564,26 @@ final class ShellWorkClient {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
             throw new IOException("Shell job cannot wait on UI thread");
         JSONObject expected = expected(context, artifact);
-        if (!expected.optBoolean("registrationComplete", true)
+        Reconciliation reconciliation = new Reconciliation(context, expected.optString("id"),
+                ShellExportCleanup.exportType(expected.optString("type")));
+        requireAttached(context, reconciliation.id, null);
+        if (!expected.optString("stage").startsWith("CANCEL_")
+                && (!expected.optBoolean("registrationComplete", true)
                 || "REGISTERING".equals(expected.optString("stage"))
                 || "REGISTER_UNKNOWN".equals(expected.optString("stage"))
-                || "REGISTER_FAILED".equals(expected.optString("stage"))) {
+                || "REGISTER_FAILED".equals(expected.optString("stage")))) {
             while (true) {
                 if (Thread.currentThread().isInterrupted())
                     throw new java.io.InterruptedIOException("Shell registration remains pending; artifacts retained");
                 try {
+                    reconciliation.beforeCall();
                     prepare(context, expected.getString("type"), expected.getString("id"),
                             expected.getJSONObject("input"));
+                    reconciliation.healthy();
                     break;
                 } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
                     if (!"register-work".equals(unknown.operation)) throw unknown;
-                    try { Thread.sleep(100); }
+                    try { reconciliation.retry(unknown); }
                     catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         unknown.addSuppressed(interrupted);
@@ -476,7 +593,7 @@ final class ShellWorkClient {
                                 unknown.retainedCall, unknown);
                     }
                 } catch (InstrumentProxyManager.ShellWorkNotDispatchedException busy) {
-                    try { Thread.sleep(100); }
+                    try { reconciliation.retry(busy); }
                     catch (InterruptedException interrupted) {
                         Thread.currentThread().interrupt();
                         java.io.InterruptedIOException failure = new java.io.InterruptedIOException(
@@ -494,38 +611,44 @@ final class ShellWorkClient {
         try {
             while (true) {
                 try {
+                    reconciliation.beforeCall();
                     launch(context, artifact);
+                    reconciliation.healthy();
                     break;
                 } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
                     if ("launch-work".equals(unknown.operation)) break;
                     if (!"work-state".equals(unknown.operation)
                             || Thread.currentThread().isInterrupted()) throw unknown;
-                    Thread.sleep(100);
+                    reconciliation.retry(unknown);
                 } catch (InstrumentProxyManager.ShellWorkNotDispatchedException busy) {
-                    Thread.sleep(100);
+                    reconciliation.retry(busy);
                 }
             }
             while (true) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                 JSONObject current;
-                try { current = state(context, artifact); }
+                try {
+                    reconciliation.beforeCall();
+                    current = state(context, artifact);
+                }
                 catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
                     if (!"work-state".equals(unknown.operation)
                             || Thread.currentThread().isInterrupted()) throw unknown;
-                    Thread.sleep(100);
+                    reconciliation.retry(unknown);
                     continue;
                 } catch (InstrumentProxyManager.ShellWorkNotDispatchedException busy) {
-                    Thread.sleep(100);
+                    reconciliation.retry(busy);
                     continue;
                 }
                 if ("UNCERTAIN".equals(current.optString("state"))) {
                     JSONObject result = current.optJSONObject("result");
                     String detail = result == null ? "unknown"
                             : result.optString("diagnostic", result.optString("error", "unknown"));
-                    throw new InstrumentProxyManager.ShellWorkOutcomeUnknownException(
+                    reconciliation.retry(new InstrumentProxyManager.ShellWorkOutcomeUnknownException(
                             "worker-result", expected.optString("id"),
                             "helper persisted UNCERTAIN state: " + detail, false,
-                            new IOException(detail));
+                            new IOException(detail)));
+                    continue;
                 }
                 JSONObject sign = current.optJSONObject("signRequest");
                 if (sign != null && !sign.optString("id").isEmpty()) serviceSigning(context, artifact, sign);
@@ -534,12 +657,13 @@ final class ShellWorkClient {
                 if (progress != null && !serialized.equals(lastProgress)) progress.accept(phase);
                 lastProgress = serialized;
                 String status = current.optString("state");
+                if (!"REGISTERED".equals(status)) reconciliation.healthy();
                 if ("SUCCEEDED".equals(status)) return current.getJSONObject("result");
                 if ("FAILED".equals(status) || "CANCELLED".equals(status)
                         || "INTERRUPTED".equals(status)) {
                     JSONObject result = current.optJSONObject("result");
-                    IOException failure = new IOException(result == null ? "Shell work " + status.toLowerCase()
-                            : result.optString("error", "Shell work " + status.toLowerCase()));
+                    IOException failure = new IOException(result == null ? "Shell work " + status.toLowerCase(java.util.Locale.ROOT)
+                            : result.optString("error", "Shell work " + status.toLowerCase(java.util.Locale.ROOT)));
                     if (result != null && !result.optString("diagnostic").isEmpty())
                         failure.addSuppressed(new IOException(result.optString("diagnostic")));
                     throw failure;
@@ -547,12 +671,26 @@ final class ShellWorkClient {
                 if (!registeredRetrySent && android.os.SystemClock.elapsedRealtime() - start > 15_000
                         && "REGISTERED".equals(status)) {
                     // A registered operation can be relaunched once. Started work is never replayed.
-                    launch(context, artifact, true);
-                    registeredRetrySent = true;
+                    try {
+                        reconciliation.beforeCall();
+                        launch(context, artifact, true);
+                        registeredRetrySent = true;
+                    } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
+                        // Reconcile the persisted launch stage; never resend an uncertain mutation.
+                        registeredRetrySent = "launch-work".equals(unknown.operation);
+                        reconciliation.retry(unknown);
+                    } catch (InstrumentProxyManager.ShellWorkNotDispatchedException busy) {
+                        reconciliation.retry(busy);
+                    }
+                } else if (registeredRetrySent && "REGISTERED".equals(status)) {
+                    reconciliation.retry(new InstrumentProxyManager.ShellWorkOutcomeUnknownException(
+                            "worker-start", expected.optString("id"),
+                            "registered worker has not reported starting; original launch retained", false, null));
                 }
                 Thread.sleep(100);
             }
         } catch (InterruptedException cancelled) {
+            requireAttached(context, reconciliation.id, cancelled);
             java.io.InterruptedIOException interrupted = new java.io.InterruptedIOException(
                     "Shell work cancellation requested; artifacts retained until worker completion is confirmed");
             interrupted.initCause(cancelled);
@@ -565,6 +703,7 @@ final class ShellWorkClient {
             Throwable lastStateFailure = null;
             boolean terminalObserved = false;
             while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                requireAttached(context, reconciliation.id, interrupted);
                 try {
                     JSONObject current = state(context, artifact);
                     String state = current.optString("state");
@@ -596,12 +735,60 @@ final class ShellWorkClient {
         }
     }
 
+    private static final class Reconciliation {
+        private static final long ACTIVE_WAIT_MS = 45_000L;
+        final Context context;
+        final String id;
+        final InstrumentProxyManager manager;
+        long unavailableSince = -1L;
+        long revision;
+        final boolean export;
+        Reconciliation(Context context, String id, boolean export) {
+            this.export = export;
+            this.context = context;
+            this.id = id;
+            manager = InstrumentProxyManager.get(context);
+        }
+        void beforeCall() throws InstrumentProxyManager.ShellWorkOutcomeUnknownException {
+            requireAttached(context, id, null);
+            revision = manager.shellRecoveryRevision();
+        }
+        void healthy() { unavailableSince = -1L; }
+        void retry(Exception failure) throws InterruptedException, InstrumentProxyManager.ShellWorkOutcomeUnknownException {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (unavailableSince < 0L) unavailableSince = now;
+            if (now - unavailableSince < ACTIVE_WAIT_MS) {
+                Thread.sleep(100L);
+                return;
+            }
+            if (export) throw new InstrumentProxyManager.ShellWorkOutcomeUnknownException(
+                    "observe-export", id, "worker status unavailable for 45s", false, failure);
+            AppEventLogger.event(context, "shell reconciliation suspended id=" + id + " "
+                    + FailureDiagnostics.format(failure, id, "await-reconnect"));
+            manager.awaitShellRecovery(revision);
+            unavailableSince = -1L;
+            AppEventLogger.event(context, "shell reconciliation resumed id=" + id + " replay=false");
+        }
+    }
+
     static boolean cancel(Context context, File artifact) throws IOException {
         return cancel(context, artifact, false);
     }
 
     static boolean cancel(Context context, File artifact, boolean resetAnyMockGps) throws IOException {
+        // Disarm must wait for the observer to either submit or roll back CANCEL_PENDING.
+        if (ShellExportCleanup.exportType(artifact.getName().split("-", 2)[0])) {
+            synchronized (EXPORT_CANCEL_LOCK) {
+                return cancelObserved(context, artifact, resetAnyMockGps);
+            }
+        }
+        return cancelObserved(context, artifact, resetAnyMockGps);
+    }
+
+    private static boolean cancelObserved(Context context, File artifact, boolean resetAnyMockGps) throws IOException {
         JSONObject expected = expected(context, artifact);
+        requireAttached(context, expected.optString("id"), null);
         JSONObject observed = state(context, artifact);
         String status = observed.optString("state");
         if (terminal(status)) return true;
@@ -624,6 +811,7 @@ final class ShellWorkClient {
                         "the previous cancellation request is unresolved; no replay was sent", false,
                         new IOException(expected.optString("diagnostic", "Cancellation outcome unknown")));
         }
+        String checkpoint = exportDetached.get() == null ? null : expected.toString();
         try {
             expected.put("stage", "CANCEL_PENDING").put("cancelResetAny", resetAnyMockGps);
             writeExpectation(context, expected);
@@ -648,6 +836,17 @@ final class ShellWorkClient {
             recordCancelFailure(context, expected, error, "CANCEL_UNKNOWN");
             throw error;
         } catch (InstrumentProxyManager.ShellWorkNotDispatchedException error) {
+            if (checkpoint != null && exportDetached(context)) {
+                // No Binder task was queued. Restore the exact pre-admission checkpoint
+                // before disarm reads it, even though this observer has now detached.
+                try {
+                    ShellWorkFiles.write(expectationFile(context, expected.getString("type"),
+                            expected.getString("id")), new JSONObject(checkpoint));
+                } catch (Exception rollbackFailure) {
+                    error.addSuppressed(rollbackFailure);
+                }
+                throw error;
+            }
             if (previousStage.startsWith("CANCEL_")) {
                 try { expected.put("cancelResetAny", previousResetAny); }
                 catch (org.json.JSONException recordFailure) { error.addSuppressed(recordFailure); }
@@ -824,6 +1023,7 @@ final class ShellWorkClient {
     private static void writeExpectation(Context context, JSONObject expected) throws IOException {
         String type = expected.optString("type");
         String id = expected.optString("id");
+        requireAttached(context, id, null);
         ShellWorkFiles.write(expectationFile(context, type, id), expected);
     }
 
