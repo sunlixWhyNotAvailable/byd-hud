@@ -115,7 +115,7 @@ final class NavigationLogStorage {
     }
     private static final long BYTES_PER_GB = 1024L * 1024L * 1024L;
     private static final long RETENTION_MIN_INTERVAL_MS = 30000L;
-    private static final long FULL_RECONCILIATION_NANOS = 600_000_000_000L;
+    private static long lastDayReviewNanos; // guarded by USAGE_REFRESH_LOCK
     private static final long RETENTION_BATCH_FILE_LIMIT = 64L;
     private static final long RETENTION_BATCH_TIME_MS = 150L;
     private static final long RETENTION_BATCH_PAUSE_MS = 20L;
@@ -464,14 +464,20 @@ final class NavigationLogStorage {
                 markStorageFileChanged(LogcatRecorder.retentionActiveFile(context));
                 markStorageFileChanged(ShanghaiTestController.retentionActiveDirectory(context));
                 NavigationStorageInventory.Snapshot previous = USAGE.currentSnapshot();
-                boolean due = !HudRuntimeService.isPeriodicMaintenancePaused()
-                        && (previous == null || System.nanoTime() - previous.lastFullCompletedNanos
-                        >= FULL_RECONCILIATION_NANOS);
-                result = USAGE.refresh(roots, force || due);
+                boolean review = !force && previous != null
+                        && ("general".equals(reason) || "storage".equals(reason))
+                        && !HudRuntimeService.isPeriodicMaintenancePaused()
+                        && System.nanoTime() - lastDayReviewNanos >= previous.reviewIntervalNanos();
+                File dir = context.getNoBackupFilesDir();
+                File index = dir == null ? null : new File(dir, "navigation-day-index.bin");
+                result = USAGE.refresh(roots, force, index, activeNavCaptureDay(), review,
+                        failure -> logRetention(context, "storage_index_failed reason=" + reason
+                                + " cause=" + Log.getStackTraceString(failure)));
+                if (result.fullScan || result.restored || review) lastDayReviewNanos = System.nanoTime();
             }
-            if (result.fullScan) {
+            if (result.fullScan || result.restored || result.reviewed) {
                 logRetention(context, "storage_inventory reason=" + reason
-                        + " mode=full bytes=" + result.totalBytes
+                        + " mode=" + result.mode() + " bytes=" + result.totalBytes
                         + " visitedFiles=" + result.visitedFiles
                         + " elapsedMs=" + (SystemClock.elapsedRealtime() - started)
                         + " cpuMs=" + (SystemClock.currentThreadTimeMillis() - cpuStarted));
@@ -905,7 +911,7 @@ final class NavigationLogStorage {
         NavigationStorageInventory.Snapshot after = beforeBytes > request.maxBytes
                 ? refreshUsage(request.context, roots, false, "post-delete") : usage;
         logRetention(request.context, "retention_end reason=" + request.reason
-                + " mode=" + (fullInventory ? "full" : "dirty")
+                + " mode=" + (fullInventory ? "full" : usage.mode())
                 + " visitedFiles=" + visited + " filesDeleted=" + stats.deletedFiles
                 + " bytesDeleted=" + stats.deletedBytes + " beforeBytes=" + beforeBytes
                 + " afterBytes=" + after.totalBytes + " maxBytes=" + request.maxBytes
@@ -1491,34 +1497,55 @@ final class NavigationLogStorage {
 
     private static boolean isSafeTombstone(File file) {
         return file != null
-                && file.exists()
+                && file.getName().startsWith(".delete-")
                 && file.getName().matches("\\.delete-\\d{8}-\\d+-\\d+(?:-\\d+)?")
+                && file.exists()
                 && file.getParentFile() != null
                 && isCanonicalDescendant(file.getParentFile(), file, true);
     }
 
     static List<File> findRetiredTombstones(File root) {
         List<File> tombstones = new ArrayList<>();
-        collectRetiredTombstones(root, root, tombstones);
+        File[] entries = root == null ? null : root.listFiles();
+        if (entries == null) return tombstones;
+        for (File child : entries) {
+            if (isSafeTombstone(child)) {
+                tombstones.add(child);
+            } else if (isDayFolder(child) && child.isDirectory() && isCanonicalDescendant(root, child, true)) {
+                // Retiring a day or session renames it in its parent. Never descend into
+                // live Direct sessions to look for their retired siblings.
+                collectRetiredSessions(child, WAZE_DIRECT_DIR, tombstones);
+                collectRetiredSessions(child, GMAPS_DIRECT_DIR, tombstones);
+                collectRetiredSessions(child, WAZE_CROP_DIR, tombstones);
+            }
+        }
         return tombstones;
     }
 
-    private static void collectRetiredTombstones(
-            File root, File directory, List<File> tombstones) {
-        if (root == null || directory == null || !directory.isDirectory()
-                || !isCanonicalDescendant(root, directory, false)) {
-            return;
-        }
-        File[] children = directory.listFiles();
-        if (children == null) {
-            return;
-        }
-        for (File child : children) {
-            if (isSafeTombstone(child)) {
-                tombstones.add(child);
-            } else if (child.isDirectory()) {
-                collectRetiredTombstones(root, child, tombstones);
+    private static void collectRetiredSessions(File day, String kind, List<File> tombstones) {
+        File parent = new File(day, kind);
+        if (!parent.isDirectory() || !isCanonicalDescendant(day, parent, true)) return;
+        File[] sessions = parent.listFiles();
+        if (sessions == null) return;
+        for (File session : sessions) {
+            if (isSafeTombstone(session)) {
+                tombstones.add(session);
+            } else if (WAZE_CROP_DIR.equals(kind) && session.isDirectory()
+                    && isCanonicalDescendant(parent, session, true)) {
+                // Legacy crop retention also retired single frames and their two artifact buckets.
+                collectRetiredFrames(session, session, tombstones);
+                collectRetiredFrames(session, new File(session, "missing-lanes"), tombstones);
+                collectRetiredFrames(session, new File(session, "missing-maneuvers"), tombstones);
             }
+        }
+    }
+
+    private static void collectRetiredFrames(File session, File directory, List<File> tombstones) {
+        if (!isCanonicalDescendant(session, directory, false)) return;
+        File[] entries = directory.listFiles((parent, name) -> name.startsWith(".delete-"));
+        if (entries == null) return;
+        for (File file : entries) {
+            if (isSafeTombstone(file)) tombstones.add(file);
         }
     }
 

@@ -11,8 +11,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import org.junit.Rule;
 import org.junit.Test;
@@ -183,6 +185,128 @@ public final class NavigationStorageInventoryTest {
             assertTrue(expected.getMessage().contains("not a directory"));
         }
         assertNull(inventory.currentSnapshot());
+    }
+
+    @Test public void restartReusesHistoryButMeasuresCurrentAndKnownChanges() throws Exception {
+        File index = new File(temporary.getRoot(), "usage.bin");
+        File root = temporary.newFolder("public");
+        File other = temporary.newFolder("private");
+        List<File> roots = Arrays.asList(root, other);
+        List<IOException> errors = new ArrayList<>();
+        File old = temporary.newFolder("public", "20261214", "logs");
+        File past = new File(old, "session");
+        File marked = new File(temporary.newFolder("private", "20261214"), "a");
+        File today = new File(temporary.newFolder("public", "20261216", "logs"), "today");
+        write(past, "123", false);
+        for (int i = 0; i < 100; i++) write(new File(old, "log-" + i), "a", false);
+        write(marked, "ab", false);
+        write(today, "z", false);
+        NavigationStorageInventory first = new NavigationStorageInventory();
+        assertEquals(103L, first.refresh(roots, false, index, "20261216", false, errors::add).visitedFiles);
+        write(today, "z", true);
+        write(marked, "c", true);
+        NavigationStorageInventory next = new NavigationStorageInventory();
+        next.markChanged(marked);
+        NavigationStorageInventory.Snapshot restored =
+                next.refresh(roots, false, index, "20261216", false, errors::add);
+        assertEquals("restored", restored.mode());
+        assertEquals(2L, restored.visitedFiles);
+        assertEquals(108L, restored.totalBytes);
+        assertEquals(103L, restored.bytes(old.getParentFile()));
+        write(past, "!", true);
+        next.markChanged(past);
+        assertEquals(109L, next.refresh(roots, false, index, "20261216", false, errors::add).totalBytes);
+        write(past, "!", true);
+        next.markChanged(past);
+        NavigationStorageInventory.Snapshot changed =
+                next.refresh(roots, false, index, "20261216", false, errors::add);
+        assertEquals(1L, changed.visitedFiles);
+        assertEquals(110L, changed.totalBytes);
+        assertTrue(errors.toString(), errors.isEmpty());
+    }
+
+    @Test public void oneDayPerReviewFindsSilentChangesAndResumesAcrossRestarts() throws Exception {
+        File index = new File(temporary.getRoot(), "usage.bin");
+        List<File> roots = Collections.singletonList(temporary.newFolder("logs"));
+        List<IOException> errors = new ArrayList<>();
+        File a = new File(temporary.newFolder("logs", "20261213", "logs"), "a");
+        File b = new File(temporary.newFolder("logs", "20261214", "logs"), "b");
+        write(a, "aa", false);
+        write(b, "bbb", false);
+        NavigationStorageInventory inventory = new NavigationStorageInventory();
+        inventory.refresh(roots, false, index, "20261216", false, errors::add);
+        write(a, "!", true);
+        write(b, "!!", true);
+        NavigationStorageInventory.Snapshot first =
+                inventory.refresh(roots, false, index, "20261216", true, errors::add);
+        assertEquals("review", first.mode());
+        assertEquals(1L, first.visitedFiles);
+        assertEquals(6L, first.totalBytes);
+        inventory = new NavigationStorageInventory();
+        assertEquals(0L, inventory.refresh(roots, false, index, "20261216", false, errors::add).visitedFiles);
+        assertEquals(8L, inventory.refresh(roots, false, index, "20261216", true, errors::add).totalBytes);
+        File c = new File(temporary.newFolder("logs", "20261215"), "c");
+        write(c, "123", false);
+        assertEquals(11L, inventory.refresh(roots, false, index, "20261216", true, errors::add).totalBytes);
+        assertTrue(a.delete());
+        assertTrue(a.getParentFile().delete());
+        assertTrue(a.getParentFile().getParentFile().delete());
+        assertEquals(8L, inventory.refresh(roots, false, index, "20261216", true, errors::add).totalBytes);
+        assertTrue(errors.toString(), errors.isEmpty());
+    }
+
+    @Test public void corruptCacheAndForcedQuotaCheckRemeasureActualFiles() throws Exception {
+        File index = new File(temporary.getRoot(), "usage.bin");
+        List<File> roots = Collections.singletonList(temporary.newFolder("logs"));
+        List<IOException> errors = new ArrayList<>();
+        File file = new File(temporary.newFolder("logs", "20261213", "logs"), "a");
+        write(file, "123456", false);
+        NavigationStorageInventory inventory = new NavigationStorageInventory();
+        inventory.refresh(roots, false, index, "20261216", false, errors::add);
+        write(file, "x", false);
+        inventory = new NavigationStorageInventory();
+        assertEquals(6L, inventory.refresh(roots, false, index, "20261216", false, errors::add).totalBytes);
+        NavigationStorageInventory.Snapshot verified =
+                inventory.refresh(roots, true, index, "20261216", false, errors::add);
+        assertTrue(verified.fullScan);
+        assertEquals(1L, verified.totalBytes);
+        assertEquals(1L, verified.bytes(file));
+        assertTrue(errors.toString(), errors.isEmpty());
+        byte[] damaged = Files.readAllBytes(index.toPath());
+        damaged[damaged.length - 1] ^= 1;
+        Files.write(index.toPath(), damaged);
+        write(file, "yz", true);
+        inventory = new NavigationStorageInventory();
+        NavigationStorageInventory.Snapshot repaired =
+                inventory.refresh(roots, false, index, "20261216", false, errors::add);
+        assertTrue(repaired.fullScan);
+        assertEquals(3L, repaired.totalBytes);
+        assertEquals(1, errors.size());
+        assertTrue(errors.get(0).getCause().getMessage().contains("checksum"));
+        assertTrue(new NavigationStorageInventory().refresh(
+                roots, false, index, "20261216", false, errors::add).restored);
+        assertEquals(1, errors.size());
+    }
+
+    @Test public void startupOnlyFindsRetiredDaysSessionsAndLegacyCropFrames() throws Exception {
+        File root = temporary.newFolder("storage");
+        String day = "20261213";
+        String retired = ".delete-" + day + "-123-0";
+        File oldDay = temporary.newFolder("storage", retired);
+        File direct = temporary.newFolder("storage", day, "waze-direct", retired);
+        File maps = temporary.newFolder("storage", day, "gmaps-direct", retired + "-1");
+        File crop = temporary.newFolder("storage", day, "waze-crop", retired);
+        File live = temporary.newFolder("storage", day, "waze-crop", "session");
+        File frame = new File(live, retired);
+        write(frame, "a", false);
+        File copy = new File(temporary.newFolder("storage", day, "waze-crop", "session", "missing-lanes"), retired);
+        write(copy, "b", false);
+        temporary.newFolder("storage", day, "waze-direct", "live", "frames", retired);
+        temporary.newFolder("storage", day, "logs", retired);
+        temporary.newFolder("storage", ".delete-invalid");
+        List<File> found = NavigationLogStorage.findRetiredTombstones(root);
+        assertEquals(6, found.size());
+        assertTrue(found.containsAll(Arrays.asList(oldDay, direct, maps, crop, frame, copy)));
     }
 
     private static void write(File file, String value, boolean append) throws Exception {

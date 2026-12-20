@@ -18,9 +18,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
-/** Process-local, changed-path accounting for dated navigation storage. */
+/** Changed-path accounting with optional private day totals across process restarts. */
 final class NavigationStorageInventory {
     private static final Pattern DAY = Pattern.compile("\\d{8}");
     private static final Pattern TOMBSTONE = Pattern.compile(
@@ -37,7 +40,7 @@ final class NavigationStorageInventory {
     private long notificationSequence;
     private long invalidationSequence;
     private long fullRequestSequence;
-    private boolean fullRequired = true;
+    private boolean fullRequired;
 
     /** Queues a path cheaply; filesystem checks happen during refresh. */
     void markChanged(File path) {
@@ -71,6 +74,11 @@ final class NavigationStorageInventory {
     }
 
     Snapshot refresh(List<File> roots, boolean force) throws IOException, InterruptedException {
+        return refresh(roots, force, null, "", false, null);
+    }
+
+    Snapshot refresh(List<File> roots, boolean force, File indexFile, String today,
+            boolean reconcile, Consumer<IOException> report) throws IOException, InterruptedException {
         Objects.requireNonNull(roots, "roots");
         synchronized (refreshLock) {
             long startedNanos = System.nanoTime();
@@ -95,13 +103,26 @@ final class NavigationStorageInventory {
                 }
 
                 List<Root> currentRoots = resolveRoots(roots);
-                boolean full = force || requireFull || previous == null
-                        || !previous.rootIdentities.equals(rootIdentities(currentRoots))
-                        || previous.totalBytes == Long.MAX_VALUE
-                        || changesRoot(changed, currentRoots);
+                boolean full = force || requireFull || changesRoot(changed, currentRoots)
+                        || (previous != null && (!previous.rootIdentities.equals(rootIdentities(currentRoots))
+                        || previous.totalBytes == Long.MAX_VALUE));
+                NavigationDayIndex saved = null;
+                if (!full && previous == null && indexFile != null) {
+                    try {
+                        saved = NavigationDayIndex.load(indexFile, rootIdentities(currentRoots));
+                    } catch (IOException | SecurityException failure) {
+                        report.accept(new IOException("Read day index, rebuilding", failure));
+                    }
+                }
+                String review = "";
+                if (!full && previous != null && reconcile) {
+                    review = nextDay(currentRoots, previous);
+                    if (!review.isEmpty()) changed.put(review, sequenceAtStart);
+                }
                 Scan scan;
-                if (full) {
-                    scan = scanAll(currentRoots);
+                if (full || previous == null) {
+                    full = saved == null;
+                    scan = scanAll(currentRoots, saved, today, changed);
                 } else if (changed.isEmpty()) {
                     long elapsed = elapsedMs(startedNanos);
                     Snapshot idle = new Snapshot(previous, 0L, elapsed, false);
@@ -110,7 +131,7 @@ final class NavigationStorageInventory {
                     publish(idle, sequenceAtStart, invalidationAtStart, fullRequestAtStart, false);
                     return idle;
                 } else {
-                    scan = scanChanged(previous, currentRoots, changed);
+                    scan = scanChanged(previous, currentRoots, changed, review, today);
                 }
 
                 List<Root> verifiedRoots = resolveRoots(roots);
@@ -124,10 +145,20 @@ final class NavigationStorageInventory {
                         scan,
                         elapsed,
                         full,
-                        full ? scan.visitedFiles : previous.lastFullScanVisitedFiles,
-                        full ? elapsed : previous.lastFullScanElapsedMs,
-                        full ? completedNanos : previous.lastFullCompletedNanos);
+                        full ? scan.visitedFiles : previous == null ? 0 : previous.lastFullScanVisitedFiles,
+                        full ? elapsed : previous == null ? 0 : previous.lastFullScanElapsedMs,
+                        full ? completedNanos : previous == null ? 0 : previous.lastFullCompletedNanos,
+                        saved != null, !review.isEmpty());
                 publish(next, sequenceAtStart, invalidationAtStart, fullRequestAtStart, full);
+                if (indexFile != null) {
+                    try {
+                        NavigationDayIndex.save(indexFile, next.rootIdentities, next.cursor,
+                                next.dayStamps, next.directoryBytes);
+                    } catch (IOException | SecurityException failure) {
+                        // This is a cache. A verified in-memory measurement remains usable.
+                        report.accept(new IOException("Write day index", failure));
+                    }
+                }
                 return next;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -238,8 +269,32 @@ final class NavigationStorageInventory {
         return false;
     }
 
-    private static Scan scanAll(List<Root> roots) throws IOException, InterruptedException {
+    // Union includes deleted days and previously unseen days. Only observed root children
+    // become scan targets, never a path from the on-disk index.
+    private static String nextDay(List<Root> roots, Snapshot previous) throws IOException {
+        TreeSet<String> days = new TreeSet<>(previous.dayStamps.keySet());
+        for (Root root : roots) {
+            if (root.physical == null) continue;
+            try (DirectoryStream<Path> entries = Files.newDirectoryStream(root.physical)) {
+                for (Path child : entries) {
+                    String name = child.getFileName().toString();
+                    if (isTrackedRootChild(name) && Files.isDirectory(child, LinkOption.NOFOLLOW_LINKS)) {
+                        days.add(key(root.logical.resolve(name)));
+                    }
+                }
+            } catch (DirectoryIteratorException e) {
+                throw io("list days", root.physical, e.getCause());
+            }
+        }
+        if (days.isEmpty()) return "";
+        String next = days.higher(previous.cursor);
+        return next == null ? days.first() : next;
+    }
+
+    private static Scan scanAll(List<Root> roots, NavigationDayIndex saved, String today,
+            Map<String, Long> changed) throws IOException, InterruptedException {
         Scan scan = new Scan();
+        if (saved != null) scan.cursor = saved.cursor;
         ScanPacer pacer = new ScanPacer();
         for (Root root : roots) {
             scan.rootIdentities.put(root.logicalKey, root.identity);
@@ -251,9 +306,20 @@ final class NavigationStorageInventory {
                     BasicFileAttributes attributes = attributes(child);
                     if (attributes != null && attributes.isDirectory()
                             && isTrackedRootChild(child.getFileName().toString())) {
-                        Path logicalChild = root.logical.resolve(child.getFileName().toString());
-                        total = add(total, scanDirectory(
-                                child, logicalChild, scan, pacer));
+                        String name = child.getFileName().toString();
+                        Path logicalChild = root.logical.resolve(name);
+                        String path = key(logicalChild);
+                        long stamp = attributes.lastModifiedTime().toMillis();
+                        scan.dayStamps.put(path, stamp);
+                        Long cached = saved == null || name.equals(today) || !DAY.matcher(name).matches()
+                                ? null : saved.lookup(path, stamp);
+                        if (cached != null && !changedUnder(changed, logicalChild, child)) {
+                            putDirectory(scan, logicalChild, child, cached);
+                            scan.summarized.add(path);
+                            total = add(total, cached);
+                        } else {
+                            total = add(total, scanDirectory(child, logicalChild, scan, pacer, false));
+                        }
                     }
                     pacer.afterEntry(false);
                 }
@@ -267,18 +333,29 @@ final class NavigationStorageInventory {
         return scan;
     }
 
+    private static boolean changedUnder(Map<String, Long> changed, Path logical, Path physical) {
+        for (String name : changed.keySet()) {
+            Path path = new File(name).toPath();
+            if (path.startsWith(logical) || path.startsWith(physical)) return true;
+        }
+        return false;
+    }
+
     private static long scanDirectory(
             Path physical,
             Path logical,
             Scan scan,
-            ScanPacer pacer) throws IOException, InterruptedException {
+            ScanPacer pacer,
+            boolean totalOnly) throws IOException, InterruptedException {
         checkInterrupted();
-        putDirectory(scan, logical, physical, 0L);
+        if (!totalOnly) putDirectory(scan, logical, physical, 0L);
         long total = 0L;
         final DirectoryStream<Path> children;
         try {
             children = Files.newDirectoryStream(physical);
         } catch (NoSuchFileException e) {
+            if (totalOnly) return 0L;
+            scan.dayStamps.remove(key(logical));
             removeSubtree(scan.files, key(logical));
             removeSubtree(scan.files, key(physical));
             removeSubtree(scan.directories, key(logical));
@@ -294,10 +371,10 @@ final class NavigationStorageInventory {
                     String childName = child.getFileName().toString();
                     Path logicalChild = logical.resolve(childName);
                     if (attributes.isDirectory()) {
-                        total = add(total, scanDirectory(child, logicalChild, scan, pacer));
+                        total = add(total, scanDirectory(child, logicalChild, scan, pacer, totalOnly));
                     } else if (attributes.isRegularFile()) {
                         long size = Math.max(0L, attributes.size());
-                        putFile(scan, logicalChild, child, size);
+                        if (!totalOnly) putFile(scan, logicalChild, child, size);
                         scan.visitedFiles++;
                         total = add(total, size);
                     }
@@ -309,15 +386,18 @@ final class NavigationStorageInventory {
         } catch (IOException e) {
             throw io("list directory", physical, e);
         }
-        putDirectory(scan, logical, physical, total);
+        if (!totalOnly) putDirectory(scan, logical, physical, total);
         return total;
     }
 
     private static Scan scanChanged(
             Snapshot previous,
             List<Root> roots,
-            Map<String, Long> changed) throws IOException, InterruptedException {
+            Map<String, Long> changed,
+            String review,
+            String today) throws IOException, InterruptedException {
         Scan scan = new Scan(previous);
+        if (!review.isEmpty()) scan.cursor = review;
         ScanPacer pacer = new ScanPacer();
         List<Path> paths = new ArrayList<>();
         for (Map.Entry<String, Long> entry : changed.entrySet()) {
@@ -327,6 +407,16 @@ final class NavigationStorageInventory {
             if (root == null) continue;
             if (!path.startsWith(root.logical) && root.physical != null) {
                 path = root.logical.resolve(root.physical.relativize(path)).normalize();
+            }
+            // A day restored from totals has no old file lengths. Materialize the whole
+            // day once before applying individual changes, or an append counts twice.
+            Path relative = root.logical.relativize(path);
+            String name = relative.getName(0).toString();
+            if (isTrackedRootChild(name)) {
+                Path day = root.logical.resolve(name);
+                if (scan.summarized.contains(key(day)) || !scan.dayStamps.containsKey(key(day))) {
+                    path = day;
+                }
             }
             paths.add(path);
         }
@@ -352,7 +442,15 @@ final class NavigationStorageInventory {
             covered.add(pathKey);
             Root root = containingRoot(path, roots);
             if (root != null && !path.equals(root.logical)) {
+                if (root.logical.equals(path.getParent())) {
+                    scan.dayStamps.remove(pathKey);
+                    scan.summarized.remove(pathKey);
+                    if (pathKey.equals(review) && !path.getFileName().toString().equals(today)) {
+                        scan.summarized.add(pathKey);
+                    }
+                }
                 applyChangedPath(root, path, scan, pacer);
+                if (!scan.dayStamps.containsKey(pathKey)) scan.summarized.remove(pathKey);
             }
         }
         for (Root root : roots) scan.rootIdentities.put(root.logicalKey, root.identity);
@@ -413,6 +511,9 @@ final class NavigationStorageInventory {
 
         Path target = physical.resolve(relative.getFileName().toString());
         BasicFileAttributes targetAttributes = attributes(target);
+        if (relative.getNameCount() == 1 && targetAttributes != null && !targetAttributes.isDirectory()) {
+            targetAttributes = null;
+        }
         replaceSubtree(root, path, targetAttributes, scan, pacer, target);
     }
 
@@ -464,7 +565,12 @@ final class NavigationStorageInventory {
         long after = 0L;
         if (attributes != null && physical != null) {
             if (attributes.isDirectory()) {
-                after = scanDirectory(physical, path, scan, pacer);
+                if (root.logical.equals(path.getParent())) {
+                    scan.dayStamps.put(pathKey, attributes.lastModifiedTime().toMillis());
+                }
+                boolean totalOnly = scan.summarized.contains(pathKey);
+                after = scanDirectory(physical, path, scan, pacer, totalOnly);
+                if (totalOnly) putDirectory(scan, path, physical, after);
             } else if (attributes.isRegularFile()) {
                 after = Math.max(0L, attributes.size());
                 putFile(scan, path, physical, after);
@@ -566,6 +672,9 @@ final class NavigationStorageInventory {
         final Map<String, Long> files = new HashMap<>();
         final Map<String, Long> directories = new HashMap<>();
         final Map<String, String> rootIdentities = new LinkedHashMap<>();
+        final Map<String, Long> dayStamps = new TreeMap<>();
+        final Set<String> summarized = new HashSet<>();
+        String cursor = "";
         long visitedFiles;
 
         Scan() { }
@@ -574,6 +683,9 @@ final class NavigationStorageInventory {
             files.putAll(previous.fileBytes);
             directories.putAll(previous.directoryBytes);
             rootIdentities.putAll(previous.rootIdentities);
+            dayStamps.putAll(previous.dayStamps);
+            summarized.addAll(previous.summarized);
+            cursor = previous.cursor;
             visitedFiles = 0L;
         }
 
@@ -611,6 +723,11 @@ final class NavigationStorageInventory {
         final long visitedFiles;
         final long elapsedMs;
         final boolean fullScan;
+        final boolean restored;
+        final boolean reviewed;
+        private final String cursor;
+        private final Map<String, Long> dayStamps;
+        private final Set<String> summarized;
         final long lastFullScanVisitedFiles;
         final long lastFullScanElapsedMs;
         final long lastFullCompletedNanos;
@@ -624,11 +741,18 @@ final class NavigationStorageInventory {
                 boolean fullScan,
                 long lastFullScanVisitedFiles,
                 long lastFullScanElapsedMs,
-                long lastFullCompletedNanos) {
+                long lastFullCompletedNanos,
+                boolean restored,
+                boolean reviewed) {
             this.totalBytes = scan.totalBytes();
             this.visitedFiles = scan.visitedFiles;
             this.elapsedMs = elapsedMs;
             this.fullScan = fullScan;
+            this.restored = restored;
+            this.reviewed = reviewed;
+            this.dayStamps = Collections.unmodifiableMap(scan.dayStamps);
+            this.summarized = Collections.unmodifiableSet(scan.summarized);
+            this.cursor = scan.cursor;
             this.lastFullScanVisitedFiles = lastFullScanVisitedFiles;
             this.lastFullScanElapsedMs = lastFullScanElapsedMs;
             this.lastFullCompletedNanos = lastFullCompletedNanos;
@@ -646,9 +770,22 @@ final class NavigationStorageInventory {
             this.lastFullScanVisitedFiles = previous.lastFullScanVisitedFiles;
             this.lastFullScanElapsedMs = previous.lastFullScanElapsedMs;
             this.lastFullCompletedNanos = previous.lastFullCompletedNanos;
+            this.restored = false;
+            this.reviewed = false;
+            this.dayStamps = previous.dayStamps;
+            this.summarized = previous.summarized;
+            this.cursor = previous.cursor;
             this.fileBytes = previous.fileBytes;
             this.directoryBytes = previous.directoryBytes;
             this.rootIdentities = previous.rootIdentities;
+        }
+
+        long reviewIntervalNanos() {
+            return Math.max(30_000_000_000L, 600_000_000_000L / Math.max(1, dayStamps.size()));
+        }
+
+        String mode() {
+            return fullScan ? "full" : restored ? "restored" : reviewed ? "review" : "dirty";
         }
 
         long bytes(File directoryOrFile) {
