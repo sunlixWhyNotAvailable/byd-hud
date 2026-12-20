@@ -226,7 +226,7 @@ public final class NavigatorMapPatcher {
             if (NavigatorHudProfile.supports(profile, version)) {
                 boolean current = NavigatorHudProfile.load(profile, version).inspect(apks, "map").current;
                 return new Inspection(current ? PATCHED : PATCHABLE,
-                        current ? "Accepted v3 HUD module verified" : "Compatible HUD module upgrade available",
+                        current ? "HUD map module verified" : "Compatible HUD module upgrade available",
                         current ? NavigatorHudProfile.REVISION : "");
             }
             return new NavigatorMapPatcher(profile, version).inspectInternal(apks, profile, version);
