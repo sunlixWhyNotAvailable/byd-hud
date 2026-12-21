@@ -931,6 +931,7 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     var logcatBusy by remember { mutableStateOf(false) }
     var liveHudStatus by remember { mutableStateOf(snapshot.hudStatus) }
     var showSetupDialog by rememberSaveable { mutableStateOf(activity.composeShouldShowBackgroundReminder()) }
+    var showAdbReminder by remember { mutableStateOf(activity.composeShowAdbReminder()) }
     var autoUpdateCheckEnabled by rememberSaveable { mutableStateOf(AppUpdateManager.isAutoCheckEnabled(activity)) }
     var betaChannelEnabled by rememberSaveable { mutableStateOf(AppUpdateManager.isBetaChannelEnabled(activity)) }
     var updateHintEnabled by rememberSaveable { mutableStateOf(UpdateHintManager.isEnabled(activity)) }
@@ -976,6 +977,7 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     val blockingUiFlow = when {
         showSupportDialog -> "support"
         showSetupDialog -> "setup"
+        showAdbReminder -> "adb-reauthorization"
         storageShareSummaryVisible || sentryCommentVisible -> "storage-share-consent"
         showUpdateHintSettings -> "update-hint-settings"
         showUpdateDialog -> "update"
@@ -999,6 +1001,7 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     //keeps this HUD step isolated so cluster payload behavior stays predictable.
     fun refresh() {
         val refreshed = activity.composeSnapshot()
+        showAdbReminder = activity.composeShowAdbReminder()
         if (snapshot != refreshed) snapshot = refreshed
         if (liveHudStatus != refreshed.hudStatus) liveHudStatus = refreshed.hudStatus
     }
@@ -1838,6 +1841,11 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
             )
         }
 
+        if (showAdbReminder && blockingUiFlow == "adb-reauthorization") {
+            AdbReminderOverlay(language, palette) {
+                runAction { activity.composeConfirmAdbReminder() }
+            }
+        }
         if (showUpdateDialog) {
             UpdateCheckOverlay(
                 copy = copy,
@@ -4679,6 +4687,44 @@ private fun WidgetCloseIcon(size: Dp, tint: Color) {
         val inset = 2.dp.toPx()
         drawLine(tint, Offset(inset, inset), Offset(this.size.width - inset, this.size.height - inset), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
         drawLine(tint, Offset(this.size.width - inset, inset), Offset(inset, this.size.height - inset), strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round)
+    }
+}
+
+@Composable
+private fun AdbReminderOverlay(language: Language, palette: Palette, onConfirm: () -> Unit) {
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = if (palette.dark) 0.48f else 0.32f)),
+        contentAlignment = Alignment.Center
+    ) {
+        ModalInputBlocker()
+        Column(
+            Modifier.width(560.dp).clip(RoundedCornerShape(8.dp)).background(palette.surface)
+                .border(1.dp, palette.borderStrong, RoundedCornerShape(8.dp)).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(language.choose(
+                "Необхідна повторна авторизація ADB",
+                "ADB authorization required again",
+                "Необходима повторная авторизация ADB"
+            ), color = palette.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(buildAnnotatedString {
+                append(language.choose(
+                    "Доступ ADB втрачено.\nУ наступному системному вікні встановіть прапорець ",
+                    "ADB access was lost.\nIn the next system dialog, select ",
+                    "Доступ ADB потерян.\nВ следующем системном окне установите флажок "
+                ))
+                withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    append(language.choose("«Завжди\u00a0дозволяти»", "“Always\u00a0allow”", "«Всегда\u00a0разрешать»"))
+                }
+                append(language.choose(
+                    " та підтвердьте авторизацію.",
+                    " and confirm authorization.",
+                    " и подтвердите авторизацию."
+                ))
+            }, color = palette.text, fontSize = 16.sp, lineHeight = 23.sp)
+            HudButton(language.choose("ОК", "OK", "ОК"), palette, primary = true,
+                width = 0.dp, modifier = Modifier.fillMaxWidth(), onClick = onConfirm)
+        }
     }
 }
 

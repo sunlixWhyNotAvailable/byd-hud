@@ -12,6 +12,29 @@ final class AdbAuthorizationUiPolicy {
     private AdbAuthorizationUiPolicy() {
     }
 
+    // MainActivity is singleTask. Focus changes and returning from Android's RSA
+    // window belong to the same opening, even if Android stopped the Activity.
+    static final class Reminder {
+        private boolean handled;
+
+        boolean due(boolean rejected) {
+            return rejected && !handled;
+        }
+
+        boolean canShow(boolean rejected, boolean ready, boolean resumed,
+                boolean focused, String blockingFlow) {
+            return due(rejected) && ready && resumed && focused && blockingFlow.isEmpty();
+        }
+
+        void acknowledge() {
+            handled = true;
+        }
+
+        void onStop(boolean changingConfigurations, boolean systemRequest) {
+            if (!changingConfigurations && !systemRequest) handled = false;
+        }
+    }
+
     static boolean canStart(
             AutoState state,
             boolean mainUiReady,

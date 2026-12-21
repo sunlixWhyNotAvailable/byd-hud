@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Pattern;
 import java.util.function.LongConsumer;
 
@@ -63,7 +64,7 @@ final class LocalAdbBridge {
     private static final int AUTH_PROMPT_TIMEOUT_MS = 60000;
     private static final Object AUTHORIZATION_SOCKET_LOCK = new Object();
     private static final Object PERMISSION_GRANT_LOCK = new Object();
-    private static final Object RUNTIME_CONNECTION_LOCK = new Object();
+    private static final ReentrantLock RUNTIME_CONNECTION_LOCK = new ReentrantLock();
     private static final Object KEY_PAIR_LOCK = new Object();
     //Backstop only: connect, two handshake reads and the RSA consent wait, plus a margin.
     private static final long FOREGROUND_CONSENT_HOLD_MS =
@@ -87,6 +88,7 @@ final class LocalAdbBridge {
     private static volatile boolean gMapsPackageQueryUnsupported;
     private static final String PREFS_NAME = "byd_hud_adb_bridge_prefs";
     private static final String KEY_AUTHORIZED_FINGERPRINT = "authorized_fingerprint";
+    private static final String KEY_REJECTED_FINGERPRINT = "rejected_fingerprint";
     private static final String EXIT_MARKER = "__BYDHUD_EXIT__:";
     private static final ScheduledExecutorService ADB_DEADLINES =
             Executors.newSingleThreadScheduledExecutor(r -> {
@@ -161,19 +163,30 @@ final class LocalAdbBridge {
         final boolean keyAvailable;
         final boolean authorized;
         final boolean verifiedThisProcess;
+        final boolean reauthorizationRequired;
 
         private AuthorizationSnapshot(String fingerprint, boolean keyAvailable,
-                boolean authorized, boolean verifiedThisProcess) {
+                boolean authorized, boolean verifiedThisProcess, boolean reauthorizationRequired) {
             this.fingerprint = fingerprint;
             this.keyAvailable = keyAvailable;
             this.authorized = authorized;
             this.verifiedThisProcess = verifiedThisProcess;
+            this.reauthorizationRequired = reauthorizationRequired;
+        }
+
+        static AuthorizationSnapshot forKey(String fingerprint, String accepted,
+                String verifiedInProcess, String rejected) {
+            boolean authorized = fingerprint.equals(accepted);
+            return new AuthorizationSnapshot(fingerprint, true, authorized,
+                    authorized && fingerprint.equals(verifiedInProcess),
+                    !authorized && fingerprint.equals(rejected));
         }
     }
 
     //keeps this predicate explicit so safety checks can be audited without tracing callers.
-    static boolean shouldSendPublicKeyForMode(AuthorizationPromptMode mode) {
-        return mode != AuthorizationPromptMode.NEVER;
+    static boolean shouldSendPublicKeyForMode(AuthorizationPromptMode mode, boolean rejected) {
+        return mode == AuthorizationPromptMode.FORCE
+                || (mode == AuthorizationPromptMode.AUTO_ONCE && !rejected);
     }
 
     //guards adb repair so auto and manual flows can authorize a fresh app key after reinstall.
@@ -210,14 +223,13 @@ final class LocalAdbBridge {
                 fingerprint = fingerprint(keyPair);
                 cachedKeyFingerprint = fingerprint;
             }
-            boolean authorized = fingerprint.equals(
-                    prefs(appContext).getString(KEY_AUTHORIZED_FINGERPRINT, ""));
-            boolean verified = authorized && fingerprint.equals(verifiedFingerprintThisProcess);
-            return new AuthorizationSnapshot(fingerprint, true, authorized, verified);
+            SharedPreferences saved = prefs(appContext);
+            return AuthorizationSnapshot.forKey(fingerprint, saved.getString(KEY_AUTHORIZED_FINGERPRINT, ""),
+                    verifiedFingerprintThisProcess, saved.getString(KEY_REJECTED_FINGERPRINT, ""));
         } catch (Exception error) {
             AppEventLogger.event(context, FailureDiagnostics.format(
                     error, "adb_authorization", "read_or_create_key"));
-            return new AuthorizationSnapshot("unavailable", false, false, false);
+            return new AuthorizationSnapshot("unavailable", false, false, false, false);
         }
     }
 
@@ -1863,169 +1875,236 @@ final class LocalAdbBridge {
                 + instrumentProxyStartupDiagnosticPath(expected.uid, expected.generation) + ".pid");
     }
 
-    static ShellResult stopInstrumentProxy(
-            Context context, InstrumentProxyStore.Identity expected) throws IOException {
-        if (expected == null || !expected.isValid()) return new ShellResult("", 0, "");
-        String output;
-        ShellResult lookup;
-        if (expected.pid > 0) {
-            output = Integer.toString(expected.pid);
-            lookup = new ShellResult(output, 0, "");
-        } else {
-            lookup = runTrustedRuntimeShellCommand(
-                    context, "pidof " + expected.processName);
-            if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
-            if (!lookup.success()) return lookup;
-            if (lookup.truncated) throw new IOException("Truncated Instrument proxy PID lookup");
-            output = lookup.output.trim();
+    // One monotonic budget includes contention, the handshake and blocking reads. The watchdog
+    // may only interrupt the socket while this stop owns the shared transport lock.
+    private static final class StopBudget implements AutoCloseable {
+        private final java.util.Timer timer = new java.util.Timer("bydhud-stop-deadline", true);
+        private long deadlineMs;
+        private Socket active;
+        private java.util.TimerTask timeout;
+
+        StopBudget(long deadlineMs) {
+            this.deadlineMs = Math.min(deadlineMs, android.os.SystemClock.elapsedRealtime() + READ_TIMEOUT_MS);
         }
-        StringBuilder command = new StringBuilder("kill -9");
-        for (String value : output.split("\\s+")) {
-            if (!value.matches("[0-9]{1,10}")) {
-                throw new IOException("Unexpected Instrument proxy pid: " + value);
-            }
-            ShellResult status = runTrustedRuntimeShellCommand(
-                    context, "cat /proc/" + value + "/status");
-            if (!status.success()) {
-                if (status.deferred() || status.exitCode == 126) return status;
-                ShellResult recheck = runTrustedRuntimeShellCommand(
-                        context, "pidof " + expected.processName);
-                if (confirmsPidAbsent(recheck, value)) continue;
-                if (!recheck.success()) return recheck;
-            }
-            ShellResult cmdline = runTrustedRuntimeShellCommand(
-                    context, "cat /proc/" + value + "/cmdline");
-            if (!cmdline.success()) {
-                if (cmdline.deferred() || cmdline.exitCode == 126) return cmdline;
-                ShellResult recheck = runTrustedRuntimeShellCommand(
-                        context, "pidof " + expected.processName);
-                if (confirmsPidAbsent(recheck, value)) continue;
-                if (!recheck.success()) return recheck;
-            }
-            ShellResult stat = runTrustedRuntimeShellCommand(
-                    context, "cat /proc/" + value + "/stat");
-            if (!stat.success()) {
-                if (stat.deferred() || stat.exitCode == 126) return stat;
-                ShellResult recheck = runTrustedRuntimeShellCommand(
-                        context, "pidof " + expected.processName);
-                if (confirmsPidAbsent(recheck, value)) continue;
-                if (!recheck.success()) return recheck;
-            }
-            int pid = Integer.parseInt(value);
-            InstrumentProcessIdentity identity = InstrumentProcessIdentity.parse(
-                    status.output, cmdline.output, stat.output);
-            if (!status.success() || !cmdline.success() || !stat.success()
-                    || !identity.isVerifiable()) {
-                throw new IOException("Unable to verify Instrument proxy identity pid="
-                        + value + " name=" + identity.name
-                        + " uid=" + identity.uidSummary
-                        + " startTicks=" + identity.startTimeTicks
-                        + " cmdline=" + identity.sanitizedCmdline());
-            }
-            if (!identity.matches(expected, pid)) {
-                AppEventLogger.event(context,
-                        "instrument_proxy cleanup_identity_not_owned pid=" + pid
-                                + " name=" + identity.name
-                                + " uid=" + identity.uidSummary.replaceAll("\\s+", ",")
-                                + " startTicks=" + identity.startTimeTicks
-                                + " generation=" + expected.generation);
-                continue;
-            }
-            AppEventLogger.event(context, "instrument_proxy cleanup_identity pid=" + pid
-                    + " name=" + identity.name
-                    + " uid=" + identity.uidSummary.replaceAll("\\s+", ",")
-                    + " startTicks=" + identity.startTimeTicks
-                    + " generation=" + expected.generation);
-            command.append(' ').append(value);
+
+        void beginReadback() throws SocketTimeoutException {
+            long now = android.os.SystemClock.elapsedRealtime();
+            deadlineMs = now + InstrumentProxyStop.readbackBudget(deadlineMs - now);
         }
-        return stopVerifiedProxies(context, expected.processName, command, lookup);
+
+        long remaining() throws IOException {
+            if (Thread.currentThread().isInterrupted())
+                throw new java.io.InterruptedIOException("Instrument stop interrupted");
+            long ms = deadlineMs - android.os.SystemClock.elapsedRealtime();
+            if (ms <= 0L) throw new SocketTimeoutException("Instrument stop deadline elapsed");
+            return ms;
+        }
+
+        void acquire() throws IOException {
+            try {
+                if (!RUNTIME_CONNECTION_LOCK.tryLock(remaining(), TimeUnit.MILLISECONDS))
+                    throw new SocketTimeoutException("Instrument stop waiting for ADB transport");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for Instrument transport", e);
+            }
+        }
+
+        synchronized void watch(Socket socket) throws IOException {
+            long ms = remaining();
+            active = socket;
+            if (timeout != null) return;
+            timeout = new java.util.TimerTask() {
+                @Override public void run() {
+                    synchronized (StopBudget.this) {
+                        if (timeout == this && active != null) closeQuietly(active);
+                    }
+                }
+            };
+            timer.schedule(timeout, ms);
+        }
+
+        synchronized void releaseSocket() {
+            if (timeout != null) timeout.cancel();
+            timeout = null;
+            if (active != null && active.isClosed() && runtimeConnection != null
+                    && runtimeConnection.socket == active) {
+                runtimeConnection = null;
+                runtimeLastUsedMs = 0L;
+            }
+            active = null;
+        }
+
+        ShellResult read(Context context, String command) throws IOException {
+            ShellResult result = runTrustedRuntimeShellCommand(context, command, 0, true, false, this);
+            remaining();
+            return result;
+        }
+
+        @Override public void close() {
+            timer.cancel();
+        }
     }
 
-    static ShellResult stopLegacyInstrumentProxy(Context context, int appUid)
-            throws IOException {
-        String processName = InstrumentProxyContract.legacyProcessName(appUid);
-        ShellResult lookup = runTrustedRuntimeShellCommand(context, "pidof " + processName);
-        if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
-        if (!lookup.success()) return lookup;
-        if (lookup.truncated) throw new IOException("Truncated legacy Instrument proxy PID lookup");
-        StringBuilder command = new StringBuilder("kill -9");
-        for (String value : lookup.output.trim().split("\\s+")) {
-            if (!value.matches("[0-9]{1,10}")) {
-                throw new IOException("Unexpected legacy Instrument proxy pid: " + value);
-            }
-            ShellResult status = runTrustedRuntimeShellCommand(
-                    context, "cat /proc/" + value + "/status");
-            if (status.deferred() || status.exitCode == 126) return status;
-            ShellResult cmdline = runTrustedRuntimeShellCommand(
-                    context, "cat /proc/" + value + "/cmdline");
-            if (cmdline.deferred() || cmdline.exitCode == 126) return cmdline;
-            InstrumentProcessIdentity identity = InstrumentProcessIdentity.parse(
-                    status.output, cmdline.output, "");
-            if (status.success() && cmdline.success()
-                    && !identity.uidSummary.isEmpty() && !identity.cmdline.isEmpty()) {
-                if (identity.matchesLegacy(processName)) {
-                    command.append(' ').append(value);
-                    continue;
-                }
-                throw new IOException("Refusing unexpected legacy Instrument proxy identity pid="
-                        + value + " name=" + identity.name
-                        + " uid=" + identity.uidSummary
-                        + " cmdline=" + identity.sanitizedCmdline()
-                        + " status=" + status.shortDetail()
-                        + " cmdlineRead=" + cmdline.shortDetail());
-            }
-            ShellResult recheck = runTrustedRuntimeShellCommand(
-                    context, "pidof " + processName);
-            if (recheck.deferred() || recheck.exitCode == 126) return recheck;
-            if (confirmsPidAbsent(recheck, value)) {
-                AppEventLogger.event(context, "instrument_proxy legacy_cleanup_pid_gone pid="
-                        + value + " status=" + status.shortDetail()
-                        + " cmdline=" + cmdline.shortDetail());
-                continue;
-            }
-            throw new IOException("Unable to verify legacy Instrument proxy identity pid="
-                    + value + " name=" + identity.name
-                    + " uid=" + identity.uidSummary
-                    + " cmdline=" + identity.sanitizedCmdline()
-                    + " status=" + status.shortDetail()
-                    + " cmdlineRead=" + cmdline.shortDetail()
-                    + " pidofRecheck=" + recheck.shortDetail());
-        }
-        return stopVerifiedProxies(context, processName, command, lookup);
+    static ShellResult stopInstrumentProxy(Context context, InstrumentProxyStore.Identity expected,
+            InstrumentProxyStop stop, long deadlineMs) throws IOException {
+        if (expected == null || !expected.isValid()) return new ShellResult("", 0, "");
+        return stopVerifiedProxies(context, expected.processName, expected, stop, deadlineMs);
+    }
+
+    static ShellResult stopLegacyInstrumentProxy(Context context, int appUid,
+            InstrumentProxyStop stop, long deadlineMs) throws IOException {
+        return stopVerifiedProxies(context, InstrumentProxyContract.legacyProcessName(appUid),
+                null, stop, deadlineMs);
     }
 
     private static ShellResult stopVerifiedProxies(Context context, String processName,
-            StringBuilder command, ShellResult lookup) throws IOException {
-        if ("kill -9".contentEquals(command)) return new ShellResult("", 0, lookup.raw);
-        ShellResult killed = runTrustedRuntimeShellCommand(context, command.toString());
-        if (killed.deferred() || killed.exitCode == 126) return killed;
-        ShellResult recheck = runTrustedRuntimeShellCommand(context, "pidof " + processName);
-        if (confirmsPidAbsent(recheck, null)) {
-            return new ShellResult("", 0, killed.raw + recheck.raw);
+            InstrumentProxyStore.Identity expected, InstrumentProxyStop stop, long deadlineMs)
+            throws IOException {
+        boolean legacy = expected == null;
+        try (StopBudget budget = new StopBudget(deadlineMs)) {
+            if (!stop.resume(processName)) {
+                ShellResult lookup = !legacy && expected.pid > 0
+                        ? new ShellResult(Integer.toString(expected.pid), 0, "")
+                        : budget.read(context, "pidof " + processName);
+                if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
+                if (!lookup.success()) return lookup;
+                if (lookup.truncated) throw new IOException("Truncated Instrument proxy PID lookup");
+                for (String pid : lookup.output.trim().split("\\s+")) {
+                    if (!InstrumentProxyStop.validPid(pid))
+                        throw new IOException("Unexpected Instrument proxy pid: " + pid);
+                    String proc = "cat /proc/" + pid + "/";
+                    ShellResult status = budget.read(context, proc + "status");
+                    if (status.deferred() || status.exitCode == 126) return status;
+                    ShellResult cmdline = budget.read(context, proc + "cmdline");
+                    if (cmdline.deferred() || cmdline.exitCode == 126) return cmdline;
+                    ShellResult stat = budget.read(context, proc + "stat");
+                    if (stat.deferred() || stat.exitCode == 126) return stat;
+                    InstrumentProcessIdentity identity = InstrumentProcessIdentity.parse(
+                            status.output, cmdline.output, stat.output);
+                    if (!status.success() || !cmdline.success() || !stat.success()
+                            || status.truncated || cmdline.truncated || stat.truncated
+                            || !stat.output.startsWith(pid + " (") || !identity.isVerifiable()) {
+                        ShellResult again = budget.read(context, "pidof " + processName);
+                        if (again.deferred() || again.exitCode == 126) return again;
+                        if (confirmsPidAbsent(again, pid)) continue;
+                        throw new IOException("Unable to verify Instrument proxy pid=" + pid
+                                + " uid=" + identity.uidSummary + " cmdline=" + identity.sanitizedCmdline()
+                                + " cmdlineExit=" + cmdline.exitCode + " status=" + status.shortDetail()
+                                + " stat=" + stat.shortDetail() + " pidof=" + again.shortDetail());
+                    }
+                    if (legacy && !identity.matchesLegacy(processName)) {
+                        throw new IOException("Refusing unexpected legacy Instrument proxy pid=" + pid
+                                + " uid=" + identity.uidSummary + " cmdline=" + identity.sanitizedCmdline());
+                    }
+                    if (!legacy && !identity.matches(expected, Integer.parseInt(pid))) {
+                        AppEventLogger.event(context, "instrument_proxy cleanup_identity_not_owned pid=" + pid
+                                + " uid=" + identity.uidSummary + " startTicks=" + identity.startTimeTicks
+                                + " generation=" + expected.generation);
+                        continue;
+                    }
+                    stop.verified(pid, identity.startTimeTicks);
+                    AppEventLogger.event(context, "instrument_proxy cleanup_identity pid=" + pid
+                            + " name=" + identity.name + " uid=" + identity.uidSummary
+                            + " startTicks=" + identity.startTimeTicks
+                            + (legacy ? " legacy=true" : " generation=" + expected.generation));
+                }
+                String command = stop.dispatchOnce();
+                if (command == null) {
+                    if (!legacy) return new ShellResult("", 0, lookup.raw);
+                    // Every initial PID vanished during verification. A new legacy PID still
+                    // prevents marking migration complete, even though there is nothing to kill.
+                    budget.beginReadback();
+                    return confirmInstrumentStop(context, processName, true, stop, budget);
+                }
+                try {
+                    ShellResult killed = runTrustedRuntimeShellCommand(context, command, 0, false, false, budget);
+                    if (killed.deferred()) {
+                        stop.deferredBeforeDispatch();
+                        return killed;
+                    }
+                    if (killed.exitCode == 126 && killed.raw.isEmpty()) return killed;
+                    if (!killed.success()) {
+                        stop.dispatchFailure = new IOException("Instrument stop " + killed.shortDetail());
+                    }
+                } catch (IOException error) {
+                    // OPEN might have reached adbd. A second kill could hit a reused PID.
+                    stop.dispatchFailure = error;
+                }
+                if (stop.dispatchFailure != null) {
+                    AppEventLogger.event(context, "instrument_proxy stop uncertain name=" + processName
+                            + " replay=false " + FailureDiagnostics.format(
+                                    stop.dispatchFailure, "instrument_proxy", "kill"));
+                }
+            }
+            try {
+                budget.beginReadback();
+                ShellResult result = confirmInstrumentStop(context, processName, legacy, stop, budget);
+                if (result.deferred()) return result;
+                if (!result.success() && stop.dispatchFailure != null)
+                    throw new IOException("Instrument stop readback " + result.shortDetail());
+                AppEventLogger.event(context, "instrument_proxy stop readback name=" + processName
+                        + " confirmed=" + result.success() + " exit=" + result.exitCode);
+                return result;
+            } catch (IOException failure) {
+                AppEventLogger.event(context, "instrument_proxy stop readback name=" + processName
+                        + " confirmed=false " + FailureDiagnostics.format(failure, "instrument_proxy", "readback"));
+                if (stop.dispatchFailure == null) throw failure;
+                stop.dispatchFailure.addSuppressed(failure);
+                throw stop.dispatchFailure;
+            }
         }
-        if (!killed.success()) {
-            AppEventLogger.event(context, "instrument_proxy stop unconfirmed kill="
-                    + killed.shortDetail() + " pidof=" + recheck.shortDetail());
-            if (!recheck.deferred()) return killed;
-        }
-        if (!recheck.success()) return recheck;
-        throw new IOException("Instrument proxy stop unconfirmed pidof=" + recheck.shortDetail());
     }
 
-    private static boolean containsPid(String output, String expectedPid) {
-        String safeOutput = output == null ? "" : output.trim();
-        for (String value : safeOutput.split("\\s+")) {
-            if (expectedPid.equals(value)) return true;
+    private static ShellResult confirmInstrumentStop(Context context, String name, boolean legacy,
+            InstrumentProxyStop stop, StopBudget budget) throws IOException {
+        String lookupCommand = "pidof " + name;
+        for (;;) {
+            ShellResult lookup = budget.read(context, lookupCommand);
+            if (confirmsPidAbsent(lookup, null)) return new ShellResult("", 0, lookup.raw);
+            if (!lookup.success()) return lookup;
+            if (lookup.truncated) throw new IOException("Truncated Instrument stop readback");
+            boolean originalStillPresent = false;
+            for (String pid : lookup.output.trim().split("\\s+")) {
+                if (!InstrumentProxyStop.validPid(pid))
+                    throw new IOException("Invalid Instrument stop readback " + lookup.shortDetail());
+                if (!stop.targets(pid)) continue;
+                ShellResult stat = budget.read(context, "cat /proc/" + pid + "/stat");
+                if (stat.deferred() || stat.exitCode == 126) return stat;
+                if (!stat.success()) {
+                    // The process may have exited between pidof and /proc/stat.
+                    ShellResult again = budget.read(context, lookupCommand);
+                    if (again.deferred() || again.exitCode == 126) return again;
+                    if (confirmsPidAbsent(again, pid)) continue;
+                    throw new IOException("Instrument stop stat=" + stat.shortDetail()
+                            + " pidof=" + again.shortDetail());
+                }
+                if (stat.truncated || !stat.output.startsWith(pid + " ("))
+                    throw new IOException("Invalid Instrument stat " + stat.shortDetail());
+                if (stop.sameProcess(pid, InstrumentProxyContract.processStartTimeTicks(stat.output))) {
+                    originalStillPresent = true;
+                }
+            }
+            if (!InstrumentProxyStop.mustWait(legacy, originalStillPresent))
+                return new ShellResult("", 0, lookup.raw);
+            try {
+                Thread.sleep(Math.min(40L, budget.remaining()));
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Interrupted waiting for Instrument exit", error);
+            }
         }
-        return false;
     }
 
     static boolean confirmsPidAbsent(ShellResult lookup, String expectedPid) {
         if (lookup == null || lookup.truncated) return false;
         String output = lookup.output.trim();
         if (output.isEmpty()) return lookup.success() || lookup.exitCode == 1;
-        return expectedPid != null && lookup.success() && output.matches("[0-9]+(\\s+[0-9]+)*")
-                && !containsPid(output, expectedPid);
+        if (expectedPid == null || !lookup.success()) return false;
+        for (String pid : output.split("\\s+")) {
+            if (!InstrumentProxyStop.validPid(pid) || pid.equals(expectedPid)) return false;
+        }
+        return true;
     }
 
     private static final class InstrumentProcessIdentity {
@@ -2180,18 +2259,29 @@ final class LocalAdbBridge {
     private static ShellResult runTrustedRuntimeShellCommand(
             Context context, String safeCommand, int maxOutputBytes,
             boolean retryTransportFailure, boolean finishOnExitMarker) throws IOException {
+        return runTrustedRuntimeShellCommand(context, safeCommand, maxOutputBytes,
+                retryTransportFailure, finishOnExitMarker, null);
+    }
+
+    private static ShellResult runTrustedRuntimeShellCommand(
+            Context context, String safeCommand, int maxOutputBytes,
+            boolean retryTransportFailure, boolean finishOnExitMarker, StopBudget budget) throws IOException {
         if (ShellWorkEntryPoint.currentJob != null)
-            return ShellWorkEntryPoint.command(safeCommand, maxOutputBytes, 10_000L);
+            return ShellWorkEntryPoint.command(safeCommand, maxOutputBytes,
+                    budget == null ? 10_000L : Math.min(10_000L, budget.remaining()));
         Context appContext = context.getApplicationContext();
-        synchronized (RUNTIME_CONNECTION_LOCK) {
+        if (budget == null) RUNTIME_CONNECTION_LOCK.lock();
+        else budget.acquire();
+        try {
             if (runtimeHandshakeDeferredLocked(appContext)) {
                 return deferredRuntimeShellResult();
             }
             try {
-                Connection connection = runtimeConnectionLocked(appContext);
+                Connection connection = runtimeConnectionLocked(appContext, budget);
                 if (connection == null) {
                     return unauthorizedRuntimeShellResult();
                 }
+                if (budget != null) budget.watch(connection.socket);
                 ShellResult result = connection.shellWithExit(
                         safeCommand, maxOutputBytes, finishOnExitMarker);
                 runtimeLastUsedMs = android.os.SystemClock.elapsedRealtime();
@@ -2201,10 +2291,11 @@ final class LocalAdbBridge {
                 //Never reopen during a pending RSA prompt; the original transport failure stands.
                 if (!retryTransportFailure || runtimeHandshakeDeferredLocked(appContext)) throw e;
                 try {
-                    Connection connection = runtimeConnectionLocked(appContext);
+                    Connection connection = runtimeConnectionLocked(appContext, budget);
                     if (connection == null) {
                         return unauthorizedRuntimeShellResult();
                     }
+                    if (budget != null) budget.watch(connection.socket);
                     ShellResult result = connection.shellWithExit(safeCommand, maxOutputBytes);
                     runtimeLastUsedMs = android.os.SystemClock.elapsedRealtime();
                     return result;
@@ -2224,6 +2315,9 @@ final class LocalAdbBridge {
                 throw new IOException("ADB runtime command failed: "
                         + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
             }
+        } finally {
+            if (budget != null) budget.releaseSocket();
+            RUNTIME_CONNECTION_LOCK.unlock();
         }
     }
 
@@ -2345,7 +2439,7 @@ final class LocalAdbBridge {
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static Connection runtimeConnectionLocked(Context appContext) throws Exception {
+    private static Connection runtimeConnectionLocked(Context appContext, StopBudget budget) throws Exception {
         long nowMs = android.os.SystemClock.elapsedRealtime();
         if (runtimeConnection != null
                 && runtimeLastUsedMs > 0
@@ -2357,7 +2451,8 @@ final class LocalAdbBridge {
             return runtimeConnection;
         }
 
-        OpenResult openResult = runtimeOpenLocked(appContext);
+        OpenResult openResult = Connection.open(appContext, AuthorizationPromptMode.NEVER,
+                authorizationCancellationGeneration(), budget);
         if (openResult.authorizationRequired || openResult.connection == null) {
             WazeStartCoordinator.onAdbDisconnected();
             runtimeLog(appContext, "adb_runtime unauthorized");
@@ -2367,11 +2462,6 @@ final class LocalAdbBridge {
         runtimeLastUsedMs = nowMs;
         runtimeLog(appContext, "adb_runtime open_session endpoint=" + openResult.endpointLabel);
         return runtimeConnection;
-    }
-
-    //keeps this step explicit so callers can rely on one documented behavior boundary.
-    private static OpenResult runtimeOpenLocked(Context appContext) throws Exception {
-        return Connection.open(appContext, AuthorizationPromptMode.NEVER);
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -2614,6 +2704,11 @@ final class LocalAdbBridge {
                 Context context,
                 AuthorizationPromptMode authorizationPromptMode,
                 long cancellationGeneration) throws Exception {
+            return open(context, authorizationPromptMode, cancellationGeneration, null);
+        }
+
+        private static OpenResult open(Context context, AuthorizationPromptMode authorizationPromptMode,
+                long cancellationGeneration, StopBudget budget) throws Exception {
             if (authorizationPromptMode != AuthorizationPromptMode.NEVER
                     && !isAuthorizationGenerationCurrent(cancellationGeneration)) {
                 AppEventLogger.event(context, "adb_bridge authorization_superseded phase=connect");
@@ -2627,6 +2722,7 @@ final class LocalAdbBridge {
             Socket socket = new Socket();
             boolean socketConnected = false;
             try {
+                if (budget != null) budget.watch(socket);
                 AppEventLogger.event(context, "adb_bridge connect_attempt endpoint=" + endpoint);
                 socket.connect(new InetSocketAddress(HOST, PORT), CONNECT_TIMEOUT_MS);
                 socketConnected = true;
@@ -2720,7 +2816,11 @@ final class LocalAdbBridge {
                     if (persistedAuthorizationRejected) {
                         clearAuthorizedFingerprint(context, keyFingerprint);
                     }
-                    if (!publishAuthorization || !shouldSendPublicKeyForMode(authorizationPromptMode)) {
+                    // AUTO_ONCE may itself be the first reconnect after a one-time grant.
+                    // Only an explicit foreground request may proceed past this rejection.
+                    if (!publishAuthorization || !shouldSendPublicKeyForMode(authorizationPromptMode,
+                            persistedAuthorizationRejected || keyFingerprint.equals(
+                                    prefs(context).getString(KEY_REJECTED_FINGERPRINT, "")))) {
                         connection.close();
                         return new OpenResult(null, true, false, endpoint);
                     }
@@ -3275,6 +3375,7 @@ final class LocalAdbBridge {
         authorizationObservedAtMs = System.currentTimeMillis();
         verifiedFingerprintThisProcess = keyFingerprint == null ? "" : keyFingerprint.trim();
         prefs(context).edit()
+                .remove(KEY_REJECTED_FINGERPRINT)
                 .putString(KEY_AUTHORIZED_FINGERPRINT,
                         verifiedFingerprintThisProcess)
                 .apply();
@@ -3289,7 +3390,8 @@ final class LocalAdbBridge {
         WazeStartCoordinator.onAdbDisconnected();
         authorizationObservedAtMs = System.currentTimeMillis();
         verifiedFingerprintThisProcess = "";
-        prefs(context).edit().remove(KEY_AUTHORIZED_FINGERPRINT).apply();
+        prefs(context).edit().remove(KEY_AUTHORIZED_FINGERPRINT)
+                .putString(KEY_REJECTED_FINGERPRINT, keyFingerprint).apply();
         AppEventLogger.event(context, "adb_bridge authorization_revoked key=" + keyFingerprint);
         MainActivity.requestRuntimeStatusRefresh(context, true, "adb-authorization-rejected");
     }

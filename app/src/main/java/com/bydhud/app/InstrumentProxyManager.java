@@ -270,7 +270,7 @@ final class InstrumentProxyManager {
             }
             log("start requested generation=" + requestGeneration + " reason=" + safe(reason));
             worker.execute(() -> {
-                launch(requestGeneration, requestNonce, requestLaunchToken);
+                launch(requestGeneration, requestNonce, requestLaunchToken, new InstrumentProxyStop());
                 long remaining;
                 synchronized (lock) {
                     remaining = generation == requestGeneration
@@ -529,7 +529,9 @@ final class InstrumentProxyManager {
     private boolean runShanghaiCleanup() throws IOException, InterruptedException {
         Future<Boolean> cleanup;
         try {
-            cleanup = worker.submit(() -> cleanupHelper("shanghai-suspended"));
+            long deadline = SystemClock.elapsedRealtime() + START_TIMEOUT_MS;
+            cleanup = worker.submit(() -> cleanupHelper("shanghai-suspended",
+                    new InstrumentProxyStop(), deadline));
         } catch (RejectedExecutionException error) {
             throw new IOException("Instrument helper cleanup unavailable", error);
         }
@@ -1910,33 +1912,42 @@ final class InstrumentProxyManager {
     }
 
     private void launch(long requestGeneration, String requestNonce,
-            String requestLaunchToken) {
+            String requestLaunchToken, InstrumentProxyStop stop) {
+        long deadline;
         synchronized (lock) {
             if (shanghaiSuspended || !runtimeActive || state != State.STARTING
                     || generation != requestGeneration || !nonce.equals(requestNonce)
                     || !launchToken.equals(requestLaunchToken)) {
                 return;
             }
+            deadline = startupDeadlineAtMs;
         }
-        if (!observeStartStage(requestGeneration, "authorization-started")) return;
+        if (SystemClock.elapsedRealtime() >= deadline) {
+            handleStartTimeout(requestGeneration);
+            return;
+        }
+        // A post-dispatch continuation still owns the original cleanup. Retain its phase
+        // even when RSA was cancelled so failStart cannot schedule a second stop.
+        if (!stop.awaitingReadback() && !observeStartStage(requestGeneration, "authorization-started")) return;
         if (!LocalAdbBridge.isCurrentKeyKnownAuthorized(context)) {
             failStart(requestGeneration, "rsa key not authorized", false);
             return;
         }
-        if (!observeStartStage(requestGeneration, "authorization-ok")) return;
+        if (!stop.awaitingReadback() && !observeStartStage(requestGeneration, "authorization-ok")) return;
         try {
             int appUid = context.getApplicationInfo().uid;
             if (!observeStartStage(requestGeneration, "cleanup-started")) return;
-            if (!migrateLegacyHelperOnce(appUid, requestGeneration)) {
-                return;
+            if (!InstrumentProxyStore.legacyMigrationComplete(context, appUid)) {
+                if (!migrateLegacyHelperOnce(appUid, requestGeneration, stop, deadline)) return;
+                stop = new InstrumentProxyStop();
             }
             InstrumentProxyStore.Identity staleIdentity = helperIdentitySnapshot();
             LocalAdbBridge.ShellResult cleanup =
-                    LocalAdbBridge.stopInstrumentProxy(context, staleIdentity);
-            if (deferLaunch(requestGeneration, cleanup)) return;
+                    LocalAdbBridge.stopInstrumentProxy(context, staleIdentity, stop, deadline);
+            if (deferLaunch(requestGeneration, cleanup, stop)) return;
             if (!cleanup.success()) {
                 failStart(requestGeneration,
-                        "stale cleanup exit=" + cleanup.exitCode, false);
+                        "stale cleanup " + cleanup.shortDetail(), false);
                 return;
             }
             if (!clearHelperIdentity(staleIdentity)) {
@@ -1976,7 +1987,10 @@ final class InstrumentProxyManager {
                 }
                 return;
             }
-            if (deferLaunch(requestGeneration, result)) return;
+            if (result.deferred()) {
+                deferLaunch(requestGeneration, result, new InstrumentProxyStop());
+                return;
+            }
             if (!result.success()) {
                 failStart(requestGeneration,
                         "launch exit=" + result.exitCode, result.exitCode != 126);
@@ -1997,7 +2011,8 @@ final class InstrumentProxyManager {
     }
 
     // Keep the original generation and startup deadline. launch rechecks both ownership and demand.
-    private boolean deferLaunch(long requestGeneration, LocalAdbBridge.ShellResult result) {
+    private boolean deferLaunch(long requestGeneration, LocalAdbBridge.ShellResult result,
+            InstrumentProxyStop stop) {
         if (!result.deferred()) return false;
         synchronized (lock) {
             if (generation != requestGeneration || state != State.STARTING) return true;
@@ -2005,7 +2020,7 @@ final class InstrumentProxyManager {
             String requestToken = launchToken;
             log("startup deferred generation=" + generation + " stage=" + startStage);
             LocalAdbBridge.afterForegroundAuthorization(this, () ->
-                    worker.execute(() -> launch(requestGeneration, requestNonce, requestToken)));
+                    worker.execute(() -> launch(requestGeneration, requestNonce, requestToken, stop)));
         }
         return true;
     }
@@ -2022,15 +2037,15 @@ final class InstrumentProxyManager {
         }
     }
 
-    private boolean migrateLegacyHelperOnce(int appUid, long requestGeneration)
+    private boolean migrateLegacyHelperOnce(int appUid, long requestGeneration,
+            InstrumentProxyStop stop, long deadline)
             throws IOException {
-        if (InstrumentProxyStore.legacyMigrationComplete(context, appUid)) return true;
         LocalAdbBridge.ShellResult result =
-                LocalAdbBridge.stopLegacyInstrumentProxy(context, appUid);
-        if (deferLaunch(requestGeneration, result)) return false;
+                LocalAdbBridge.stopLegacyInstrumentProxy(context, appUid, stop, deadline);
+        if (deferLaunch(requestGeneration, result, stop)) return false;
         if (!result.success()) {
             failStart(requestGeneration,
-                    "legacy cleanup exit=" + result.exitCode, false);
+                    "legacy cleanup " + result.shortDetail(), false);
             return false;
         }
         if (!InstrumentProxyStore.markLegacyMigrationComplete(context, appUid)) {
@@ -2597,16 +2612,18 @@ final class InstrumentProxyManager {
         synchronized (lock) {
             if (generation != requestGeneration || state != State.STARTING) return;
             failedStage = startStage;
+            // No new child exists yet. Re-entering cleanup here would forget an uncertain kill.
+            boolean cleaning = "cleanup-started".equals(failedStage);
             clearProxyLocked();
             state = State.IDLE;
             rapidFailureCount++;
-            if (shouldRetryStart(runtimeActive, retryOnce, rapidFailureCount)) {
+            if (shouldRetryStart(runtimeActive, retryOnce && !cleaning, rapidFailureCount)) {
                 nextRetryAtMs = 0L;
                 immediateRetry = true;
             } else {
                 nextRetryAtMs = SystemClock.elapsedRealtime() + RETRY_DELAY_MS;
             }
-            worker.execute(() -> cleanupHelper("start-failed"));
+            if (!cleaning) worker.execute(() -> cleanupHelper("start-failed"));
             unregisterHandoffReceiver();
             lock.notifyAll();
         }
@@ -2680,9 +2697,15 @@ final class InstrumentProxyManager {
     }
 
     private boolean cleanupHelper(String reason) {
+        return cleanupHelper(reason, new InstrumentProxyStop(), Long.MAX_VALUE);
+    }
+
+    private boolean cleanupHelper(String reason, InstrumentProxyStop stop, long deadline) {
         InstrumentProxyStore.Identity expected = helperIdentitySnapshot();
         log("cleanup started generation=" + expected.generation + " reason=" + safe(reason));
-        if ("start-failed".equals(reason) || "capability-blocked".equals(reason)) {
+        if (stop.awaitingReadback()) {
+            log("cleanup resuming readback generation=" + expected.generation);
+        } else if ("start-failed".equals(reason) || "capability-blocked".equals(reason)) {
             try {
                 String diagnostic = LocalAdbBridge.instrumentProxyStartupDiagnostic(
                         context, expected);
@@ -2699,7 +2722,7 @@ final class InstrumentProxyManager {
         }
         try {
             LocalAdbBridge.ShellResult result =
-                    LocalAdbBridge.stopInstrumentProxy(context, expected);
+                    LocalAdbBridge.stopInstrumentProxy(context, expected, stop, deadline);
             if (result.deferred()) {
                 log("cleanup deferred reason=" + safe(reason) + " generation=" + expected.generation);
                 LocalAdbBridge.afterForegroundAuthorization(worker, () -> worker.execute(() -> {
@@ -2708,13 +2731,13 @@ final class InstrumentProxyManager {
                                 || (generation == expected.generation
                                 && (state == State.READY || state == State.STARTING))) return;
                     }
-                    cleanupHelper(reason);
+                    if (SystemClock.elapsedRealtime() < deadline) cleanupHelper(reason, stop, deadline);
                 }));
                 return false;
             }
             if (!result.success()) {
                 log("cleanup failed reason=" + safe(reason)
-                        + " generation=" + expected.generation + " exit=" + result.exitCode);
+                        + " generation=" + expected.generation + " " + result.shortDetail());
                 return false;
             } else {
                 if (!clearHelperIdentity(expected)) {

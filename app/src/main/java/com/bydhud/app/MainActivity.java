@@ -112,6 +112,10 @@ public final class MainActivity extends ComponentActivity {
     private static volatile boolean cachedAdbKeySnapshotAvailable;
     private static volatile boolean cachedAdbKeyAvailable;
     private static volatile boolean cachedAdbKeyVerifiedThisProcess;
+    private static volatile boolean cachedAdbReauthorizationRequired;
+    private static final AdbAuthorizationUiPolicy.Reminder ADB_REMINDER =
+            new AdbAuthorizationUiPolicy.Reminder();
+    private boolean showAdbReminder;
     private static volatile String cachedAdbKeyFingerprint = "";
     private static volatile long lastRuntimeUiRefreshAtMs;
     private static volatile long lastRuntimeStatusRefreshAtMs;
@@ -313,6 +317,9 @@ public final class MainActivity extends ComponentActivity {
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     protected void onStop() {
         super.onStop();
+        ADB_REMINDER.onStop(isChangingConfigurations(),
+                !isFinishing() && !exitRequested && (adbGrantInProgress
+                        || vehiclePositionPermissionPending || overlayPermissionFlow));
         if (!vehiclePositionPermissionPending) vehiclePositionPermissionAttempted = false;
         NavHudLiveSender.stopBasicHudCheckOnBackground();
         if (exitRequested || isFinishing()) {
@@ -1119,9 +1126,22 @@ public final class MainActivity extends ComponentActivity {
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     public void composeGrantAdb() {
+        if (cachedAdbReauthorizationRequired) ADB_REMINDER.acknowledge();
         requestAdbPermissionGrant(
                 "manual-grant-button",
                 LocalAdbBridge.AuthorizationPromptMode.FORCE);
+    }
+
+    public boolean composeShowAdbReminder() {
+        return showAdbReminder && ADB_REMINDER.due(cachedAdbReauthorizationRequired);
+    }
+
+    public void composeConfirmAdbReminder() {
+        if (!composeShowAdbReminder() || destroyed || exitRequested
+                || !activityResumed || !activityWindowFocused || adbGrantInProgress) return;
+        ADB_REMINDER.acknowledge();
+        showAdbReminder = false;
+        requestAdbPermissionGrant("reauthorize-confirmed", LocalAdbBridge.AuthorizationPromptMode.FORCE);
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -1900,13 +1920,16 @@ public final class MainActivity extends ComponentActivity {
             NavRuntimePermissionStatus refreshed,
             LocalAdbBridge.AuthorizationSnapshot adbSnapshot) {
         boolean changed;
+        boolean reminderChanged;
         synchronized (NAV_RUNTIME_PERMISSION_CACHE_LOCK) {
+            reminderChanged = cachedAdbReauthorizationRequired != adbSnapshot.reauthorizationRequired;
             changed = !sameRuntimePermissionStatus(cachedNavRuntimePermissionStatus, refreshed)
                     || !cachedAdbAuthorizationStatusAvailable
                     || cachedAdbAuthorizationKnown != adbSnapshot.authorized
                     || !cachedAdbKeySnapshotAvailable
                     || cachedAdbKeyAvailable != adbSnapshot.keyAvailable
                     || cachedAdbKeyVerifiedThisProcess != adbSnapshot.verifiedThisProcess
+                    || reminderChanged
                     || !Objects.equals(cachedAdbKeyFingerprint, adbSnapshot.fingerprint);
             cachedNavRuntimePermissionStatus = refreshed;
             cachedAdbAuthorizationKnown = adbSnapshot.authorized;
@@ -1914,11 +1937,16 @@ public final class MainActivity extends ComponentActivity {
             cachedAdbKeySnapshotAvailable = true;
             cachedAdbKeyAvailable = adbSnapshot.keyAvailable;
             cachedAdbKeyVerifiedThisProcess = adbSnapshot.verifiedThisProcess;
+            cachedAdbReauthorizationRequired = adbSnapshot.reauthorizationRequired;
             cachedAdbKeyFingerprint = adbSnapshot.fingerprint;
         }
         if (changed) {
             ShellRuntimeSession.cacheStatus(refreshed,
                     adbSnapshot.keyAvailable && adbSnapshot.authorized);
+            MainActivity activity = RESUMED_ACTIVITY.get();
+            if (activity != null && reminderChanged) {
+                activity.handler.post(activity::maybeStartPendingAdbAuthorization);
+            }
             publishSharedUiStateChange();
         }
     }
@@ -4355,12 +4383,34 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void maybeStartPendingAdbAuthorization() {
+        if (destroyed || exitRequested) return;
+        if (showAdbReminder && !cachedAdbReauthorizationRequired) {
+            showAdbReminder = false;
+            if ("adb-reauthorization".equals(composeBlockingUiFlow)) composeBlockingUiFlow = "";
+            invalidateComposeSnapshot();
+        }
         maybeRequestVehiclePositionPermission();
         maybeRequestOverlayPermission();
         boolean grantInProgress = adbGrantInProgress
                 || LocalAdbBridge.isPermissionGrantInProgress()
                 || NavRuntimePermissionRepair.isRunning()
                 || LocalAdbBridge.isAuthorizationCancellationPending();
+        if (cachedAdbReauthorizationRequired) {
+            cancelPendingAutoAdbStart();
+            if (!ADB_REMINDER.canShow(cachedAdbReauthorizationRequired, mainUiReady,
+                    activityResumed, activityWindowFocused, composeBlockingUiFlow)) return;
+            if (grantInProgress) {
+                pendingAutoAdbStartRunnable = this::maybeStartPendingAdbAuthorization;
+                handler.postDelayed(pendingAutoAdbStartRunnable, NAV_RUNTIME_RECHECK_DELAY_MS);
+                return;
+            }
+            if (composeTryStartBlockingUiFlow("adb-reauthorization")) {
+                showAdbReminder = true;
+                AppEventLogger.event(this, "adb_reauthorization reminder_shown");
+                invalidateComposeSnapshot();
+            }
+            return;
+        }
         if (!AdbAuthorizationUiPolicy.canStart(
                 autoAdbAuthorizationState,
                 mainUiReady,
@@ -4536,6 +4586,11 @@ public final class MainActivity extends ComponentActivity {
             String reason,
             LocalAdbBridge.AuthorizationPromptMode authorizationPromptMode,
             boolean automatic) {
+        if (authorizationPromptMode == LocalAdbBridge.AuthorizationPromptMode.AUTO_ONCE
+                && cachedAdbReauthorizationRequired) {
+            maybeStartPendingAdbAuthorization();
+            return;
+        }
         if (automatic && !AdbAuthorizationUiPolicy.canStart(
                 autoAdbAuthorizationState,
                 mainUiReady,
