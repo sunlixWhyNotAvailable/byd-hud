@@ -60,14 +60,21 @@ internal fun trafficLightSettingsRowKeys(colorCount: Int): List<String> = buildL
 @Composable
 internal fun rememberManeuverTrafficLightUi(cruise: Boolean = false): ManeuverTrafficLightUi {
     val context = LocalContext.current
-    return remember(context, cruise) { ManeuverTrafficLightUi(context, cruise) }
+    val demo = LocalGuideFocus.current != null
+    return remember(context, cruise, demo) { ManeuverTrafficLightUi(context, cruise, demo) }
 }
 
 /** Traffic-light section state, hoisted above the lazy list so each logical row is a separate item. */
 @Stable
-internal class ManeuverTrafficLightUi(private val context: Context, private val cruise: Boolean) {
+internal class ManeuverTrafficLightUi(private val context: Context, private val cruise: Boolean, private val demo: Boolean) {
     private var settings by mutableStateOf(
-        if (cruise) HudPrefs.cruiseLightUiSettings(context) else HudPrefs.maneuverLightSettings(context)
+        if (demo) {
+            val unit = if (cruise) ManeuverTrafficLight.DISTANCE else ManeuverTrafficLight.TIME
+            val defaults = ManeuverTrafficLight.Settings.DEFAULT
+            ManeuverTrafficLight.Settings(unit, unit, defaults.mask, defaults.reversed,
+                defaults.metersFirst, defaults.metersSecond, defaults.metersTwo,
+                defaults.secondsFirst, defaults.secondsSecond, defaults.secondsTwo)
+        } else if (cruise) HudPrefs.cruiseLightUiSettings(context) else HudPrefs.maneuverLightSettings(context)
     )
     private var helpOpen by mutableStateOf(false)
     private val enabled get() = settings.mode != ManeuverTrafficLight.OFF
@@ -85,6 +92,7 @@ internal class ManeuverTrafficLightUi(private val context: Context, private val 
     private fun save(mode: Int = settings.mode, mask: Int = settings.mask,
         reversed: Boolean = settings.reversed, low: Int = first, high: Int = second,
         split: Int = two) {
+        if (demo) return
         settings = ManeuverTrafficLight.Settings(mode,
             if (mode == ManeuverTrafficLight.OFF) unit else mode, mask, reversed,
             if (time) settings.metersFirst else low, if (time) settings.metersSecond else high,

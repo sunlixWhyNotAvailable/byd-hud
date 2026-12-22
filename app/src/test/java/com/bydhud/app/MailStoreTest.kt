@@ -134,6 +134,24 @@ class MailStoreTest {
             assertTrue(s.pendingReads().isEmpty())
         }
     }
+    @Test fun delayedPresentationCollectsBothDeliveriesWithoutCreatingReadReceipts() {
+        for (enabled in listOf(true, false)) JdbcMailSql(temp.newFile()).use { db ->
+            val store = MailStore(db)
+            newBox(store)
+            store.banner(enabled)
+            for (i in 1..2) {
+                val letter = MailIncoming("$i", i.toLong(), "subject", "body", false)
+                store.acceptPage(store.account()!!, listOf(letter), "page-$i")
+                store.acknowledged(store.ackIds())
+            }
+            val pending = store.pendingBanner().map { it.id }
+            assertEquals(if (enabled) setOf("1", "2") else emptySet<String>(), pending.toSet())
+            if (enabled) store.bannerShown(pending)
+            assertTrue(store.pendingBanner().isEmpty())
+            assertEquals(2, store.visible().count { !it.read })
+            assertTrue(store.pendingReads().isEmpty())
+        }
+    }
     @Test fun showingOneBatchDoesNotConsumeNewMailAndDismissalDoesNotMarkRead() {
         val file=temp.newFile()
         JdbcMailSql(file).use { db ->

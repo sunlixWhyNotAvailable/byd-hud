@@ -22,6 +22,13 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal class MailBannerHold {
+    private val sessions = mutableSetOf<Any>()
+    val active get() = sessions.isNotEmpty()
+    fun open(session: Any) = sessions.add(session) && sessions.size == 1
+    fun close(session: Any) = sessions.remove(session) && sessions.isEmpty()
+}
+
 internal object DeveloperMailbox {
     private lateinit var ctx: Context
     private lateinit var store: MailStore
@@ -208,8 +215,19 @@ internal object DeveloperMailbox {
         }
     }
 
+    // Keep sync, unread counts and delivery acknowledgements independent of presentation.
+    private val guide = MailBannerHold()
+
+    fun openGuide(session: Any) {
+        if (guide.open(session)) cancelBanner()
+    }
+
+    fun closeGuide(session: Any) {
+        if (guide.close(session)) requestBanner()
+    }
+
     private fun bannerReady(): Boolean {
-        return eligible() && active && banner && !controlPending && !changingConsent && vehiclePower.raw in 1..4
+        return !guide.active && eligible() && active && banner && !controlPending && !changingConsent && vehiclePower.raw in 1..4
     }
     private fun observePower() {
         val needed=eligible() && active && banner && (bannerPending || bannerAttempt!=null)
@@ -237,7 +255,7 @@ internal object DeveloperMailbox {
         observePower()
         if(!bannerPending && bannerAttempt==null) return
         if(!bannerReady()) {
-            val reason="eligible=${eligible()} active=$active enabled=$banner control=$controlPending changing=$changingConsent power=${vehiclePower.raw}"
+            val reason="guide=${guide.active} eligible=${eligible()} active=$active enabled=$banner control=$controlPending changing=$changingConsent power=${vehiclePower.raw}"
             if(reason!=bannerWaitReason) { bannerWaitReason=reason; log("stage=banner/deferred $reason") }
             cancelBanner(); return
         }

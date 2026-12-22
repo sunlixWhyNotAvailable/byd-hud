@@ -136,6 +136,8 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -195,7 +197,7 @@ object BydHudRuntimeCompose {
 }
 
 //defines class UI/state support so Compose code can keep rendering intent explicit.
-private enum class RuntimeTab {
+internal enum class RuntimeTab {
     Options,
     Apps,
     Storage,
@@ -307,7 +309,7 @@ internal data class Palette(
 )
 
 //defines Copy UI/state support so Compose code can keep rendering intent explicit.
-private data class Copy(
+internal data class Copy(
     val language: Language,
     val title: String,
     val subtitle: String,
@@ -779,7 +781,7 @@ private fun ModalInputBlocker() {
     )
 }
 
-private enum class OptionsSectionKey(val id: String) {
+internal enum class OptionsSectionKey(val id: String) {
     RuntimePermissions("runtime-permissions"),
     BasicNavigation("basic-navigation"),
     Alerts("alerts"),
@@ -970,11 +972,11 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         if (snapshot.darkTheme) darkPalette() else lightPalette()
     }
     val language = remember(snapshot.uiLanguage) { Language.fromCode(snapshot.uiLanguage) }
-    val copy = remember(language) {
-        when (language) { Language.Ua -> uaCopy(); Language.En -> enCopy(); Language.Ru -> ruCopy() }
-    }
+    val copy = remember(language) { runtimeCopy(language) }
+    var guideOpen by remember { mutableStateOf(false) }
     val shareCopy = remember(copy.language) { shareCopy(copy.language) }
     val blockingUiFlow = when {
+        guideOpen -> "quick-guide"
         showSupportDialog -> "support"
         showSetupDialog -> "setup"
         showAdbReminder -> "adb-reauthorization"
@@ -1382,8 +1384,8 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     }
 
     LaunchedEffect(activity, updateSnapshot.dialogRequested, updateSnapshot.manual,
-        updatePresentationAllowed, appInForeground, showSetupDialog) {
-        if (!updateSnapshot.dialogRequested || !appInForeground || showSetupDialog ||
+        updatePresentationAllowed, appInForeground, showSetupDialog, guideOpen) {
+        if (guideOpen || !updateSnapshot.dialogRequested || !appInForeground || showSetupDialog ||
             !updateSnapshot.manual && !updatePresentationAllowed) {
             showUpdateDialog = false
             return@LaunchedEffect
@@ -1398,9 +1400,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         UpdateHintManager.setPresentation(language.code, palette.dark)
     }
 
-    LaunchedEffect(pendingHintRouteResultId, appInForeground) {
+    LaunchedEffect(pendingHintRouteResultId, appInForeground, guideOpen) {
         val resultId = pendingHintRouteResultId ?: return@LaunchedEffect
-        if (!appInForeground) return@LaunchedEffect
+        if (guideOpen || !appInForeground) return@LaunchedEffect
         selectedTab = RuntimeTab.Options
         selectedOptionsSectionKey = OptionsSectionKey.RuntimePermissions.id
         optionsCategoryScrollState.scrollToItem(0)
@@ -1604,7 +1606,12 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                 hudStatus = liveHudStatus,
                 onLanguage = { selected -> runAction { activity.composeSetUiLanguage(selected.code) } },
                 onTheme = { dark -> runAction { activity.composeSetDarkTheme(dark) } },
-                onSupportClick = { showSupportDialog = true }
+                onSupportClick = { showSupportDialog = true },
+                guideEnabled = blockingUiFlow.isEmpty() && !snapshot.hudCheck.running && !snapshot.shanghai.isBusy()
+                    && !snapshot.mapProfileCalibration.running && !mapProfileShowRequested && snapshot.mapLive?.running != true,
+                onGuideClick = {
+                    if (activity.composeTryStartBlockingUiFlow("quick-guide")) guideOpen = true
+                }
             )
 
             Box(
@@ -2171,11 +2178,93 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                 onYes = { deleteMapProfile(source) }
             )
         }
+        if (guideOpen) {
+            GuideHost(copy, palette, onClose = { guideOpen = false }) { step ->
+                GuideScreen(step, copy, palette, activity)
+            }
+        }
     }
 }
 
 @Composable
-//keeps this HUD step isolated so cluster payload behavior stays predictable.
+private fun GuideScreen(step: GuideStep, copy: Copy, palette: Palette, activity: MainActivity) {
+    val data = remember(step) { guideSnapshot(copy.language, palette.dark, step) }
+    val list = remember {
+        // Keep the examples above the guide controls, even on a short screen.
+        val first = when {
+            step.target == "log-days" || step.target == "log-actions" -> 2
+            step.target.startsWith("toggle-") || step.target.startsWith("transfer-") -> 3
+            else -> 0
+        }
+        LazyListState(first)
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal = 18.dp, vertical = 12.dp)) {
+        Header(copy, palette, data, data.hudStatus, {}, {}, {}, true, {})
+        Box(Modifier.fillMaxWidth().weight(1f).padding(top = 10.dp)) {
+            when (step.tab) {
+                RuntimeTab.Options -> OptionsTab(
+                    copy, palette, data, activity, runAction = {}, selectedSectionKey = requireNotNull(step.section),
+                    onSelectedSectionKeyChange = {}, categoryScrollState = remember { LazyListState() },
+                    sectionScrollStates = mapOf(step.section to list),
+                    autoUpdateCheckEnabled = true, onAutoUpdateCheckChange = {},
+                    betaChannelEnabled = false, onBetaChannelChange = {}, onManualUpdateCheck = {},
+                    updateHintEnabled = true, onUpdateHintChange = {}, onUpdateHintSettings = {},
+                    onDisableBgApps = {}, onShutdownClick = {}, dashboardWidget = data.dashboardWidgetState,
+                    widgetOverlayPermission = true, onDashboardWidgetChange = {}, onWidgetPermissionRequest = {},
+                    onOpenMapProfile = {}, onDeleteMapProfile = {}
+                )
+                RuntimeTab.Apps -> AppsTab(copy, palette, list, data, activity, {}, {}, {}, {}, {})
+                RuntimeTab.Storage -> StorageTab(
+                    copy, palette, list, remember { LazyListState() }, data,
+                    configurationShareBusy = false, logcatBusy = false, logcatLocked = false,
+                    onStartLogcat = {}, onStopLogcat = {}, onShareConfiguration = {}, sortOldestFirst = false,
+                    selectedDays = listOf(data.storageDays.first().name), storageActionBusy = false,
+                    storageSortBusy = false, storageLimitDraft = data.storageLimitGb,
+                    onStorageLimitDraftChange = {}, onStorageLimitGb = {}, onSortOldestFirst = {},
+                    onToggleDay = {}, onDeleteSelected = {}, onShareSelected = {}
+                )
+                RuntimeTab.Patch -> PatchTab(copy, palette, list, data, emptySet(), {}, {}, {}, {}, {})
+                RuntimeTab.HudCheck -> HudCheckTab(copy, palette, list, data, activity, runAction = {})
+            }
+        }
+        BottomTabs(copy, palette, step.tab) {}
+    }
+}
+
+internal fun runtimeCopy(language: Language) = when (language) {
+    Language.Ua -> uaCopy()
+    Language.En -> enCopy()
+    Language.Ru -> ruCopy()
+}
+
+@Composable
+internal fun HeaderAction(
+    label: String,
+    p: Palette,
+    modifier: Modifier = Modifier,
+    icon: ImageVector? = null,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val press = rememberPressFeedback(enabled, releaseHoldMillis = VISUAL_PRESS_HOLD_MS)
+    val tint = if (enabled) p.guideAccent else p.muted.copy(alpha = 0.65f)
+    val shape = RoundedCornerShape(7.dp)
+    val link = icon == null
+    Row(modifier.clip(shape)
+        .then(if (link) Modifier else Modifier.border(1.dp, if (enabled) p.borderStrong else p.border, shape))
+        .background(if (press.pressed) p.active else Color.Transparent)
+        .then(press.modifier)
+        .clickable(enabled = enabled, role = Role.Button, interactionSource = press.interactionSource,
+            indication = null, onClick = onClick)
+        .padding(horizontal = if (link) 6.dp else 10.dp, vertical = if (link) 7.dp else 9.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(label, color = tint, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+            fontStyle = if (link) FontStyle.Italic else FontStyle.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (icon != null) Icon(icon, null, Modifier.size(20.dp), tint = tint)
+    }
+}
+
+@Composable
 private fun Header(
     copy: Copy,
     palette: Palette,
@@ -2183,9 +2272,10 @@ private fun Header(
     hudStatus: String,
     onLanguage: (Language) -> Unit,
     onTheme: (Boolean) -> Unit,
-    onSupportClick: () -> Unit
+    onSupportClick: () -> Unit,
+    guideEnabled: Boolean,
+    onGuideClick: () -> Unit
 ) {
-    val supportPress = rememberPressFeedback(releaseHoldMillis = VISUAL_PRESS_HOLD_MS)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -2204,50 +2294,55 @@ private fun Header(
                 .clip(RoundedCornerShape(10.dp))
         )
         Spacer(Modifier.width(14.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(copy.title, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 23.sp)
-                Text(copy.language.choose("Проєкт і підтримка", "Project and support", "Проект и поддержка"),
-                    color = palette.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clip(RoundedCornerShape(5.dp))
-                        .background(if (supportPress.pressed) palette.active else Color.Transparent)
-                        .then(supportPress.modifier)
-                        .clickable(role = Role.Button, interactionSource = supportPress.interactionSource,
-                            indication = null, onClick = onSupportClick)
-                        .padding(horizontal = 6.dp, vertical = 8.dp))
+        BoxWithConstraints(Modifier.weight(1f).padding(end = 8.dp)) {
+            val stacked = maxWidth < 810.dp || !snapshot.adbAuthorized || !snapshot.settingsPermissionsGranted
+            val statuses: @Composable () -> Unit = {
+                Row(Modifier.guideAnchor("status"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HudStatusPill(hudStatus, copy, palette)
+                    // ADB reflects persisted authorization evidence; Permissions reflects current grants.
+                    Pill(
+                        when {
+                            !snapshot.adbAuthorizationStatusAvailable -> copy.adbChecking
+                            snapshot.adbAuthorized -> copy.adbOk
+                            else -> copy.adbNotGranted
+                        },
+                        when {
+                            !snapshot.adbAuthorizationStatusAvailable -> palette.muted
+                            snapshot.adbAuthorized -> palette.green
+                            else -> palette.red
+                        },
+                        when {
+                            !snapshot.adbAuthorizationStatusAvailable -> palette.panelAlt
+                            snapshot.adbAuthorized -> palette.greenSoft
+                            else -> palette.redSoft
+                        })
+                    Pill(if (snapshot.settingsPermissionsGranted) copy.permissionsOk else copy.permissionsMissing,
+                        if (snapshot.settingsPermissionsGranted) palette.green else palette.red,
+                        if (snapshot.settingsPermissionsGranted) palette.greenSoft else palette.redSoft)
+                }
             }
-            Text(
-                copy.subtitle,
-                color = palette.muted,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(copy.title, color = palette.text, fontWeight = FontWeight.Bold, fontSize = 23.sp)
+                        HeaderAction(copy.language.choose("Проєкт і підтримка", "Project and support", "Проект и поддержка"),
+                            palette, modifier = Modifier.guideAnchor("support"), onClick = onSupportClick)
+                    }
+                    Text(copy.subtitle, color = palette.muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MailControlButton(copy.language, palette)
+                        GuideHeaderButton(copy.language, palette, guideEnabled, onGuideClick)
+                        if (!stacked) statuses()
+                    }
+                    if (stacked) statuses()
+                }
+            }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-            MailControlButton(copy.language, palette)
-            HudStatusPill(hudStatus, copy, palette)
-            // ADB reflects persisted authorization evidence; Permissions reflects current grants.
-            Pill(
-                when {
-                    !snapshot.adbAuthorizationStatusAvailable -> copy.adbChecking
-                    snapshot.adbAuthorized -> copy.adbOk
-                    else -> copy.adbNotGranted
-                },
-                when {
-                    !snapshot.adbAuthorizationStatusAvailable -> palette.muted
-                    snapshot.adbAuthorized -> palette.green
-                    else -> palette.red
-                },
-                when {
-                    !snapshot.adbAuthorizationStatusAvailable -> palette.panelAlt
-                    snapshot.adbAuthorized -> palette.greenSoft
-                    else -> palette.redSoft
-                })
-            Pill(if (snapshot.settingsPermissionsGranted) copy.permissionsOk else copy.permissionsMissing,
-                if (snapshot.settingsPermissionsGranted) palette.green else palette.red,
-                if (snapshot.settingsPermissionsGranted) palette.greenSoft else palette.redSoft)
-            Segmented(copy.ukr, copy.eng, copy.language == Language.Ua, palette,
+            Segmented(copy.ukr, copy.eng, copy.language == Language.Ua, palette, itemWidth = 48.dp,
                 onLeft = { onLanguage(Language.Ua) },
                 onRight = { onLanguage(Language.En) },
                 third = copy.ru,
@@ -3858,6 +3953,7 @@ private fun OptionsTab(
         categoryScrollState = categoryScrollState,
         sectionScrollStates = sectionScrollStates
     )
+    if (LocalGuideFocus.current != null) return
     widgetColorTarget?.let { border ->
         WidgetColorPicker(
             initialArgb = if (border) dashboardWidget.borderArgb else dashboardWidget.fillArgb,
@@ -6217,7 +6313,7 @@ private fun NavigatorAssetList(
     onRestore: (String) -> Unit,
     onShowError: (String) -> Unit
 ) {
-    Section("${copy.notice}: ${copy.navigatorAssetsNotice}", palette) {
+    Section("${copy.notice}: ${copy.navigatorAssetsNotice}", palette, Modifier.guideAnchor("versions")) {
         Row(
             modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min).padding(14.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
@@ -6492,6 +6588,7 @@ private fun AppsTab(
             AppSectionHeader(
                 copy.supportedApps,
                 palette,
+                modifier = Modifier.guideAnchor("section"),
                 bottom = snapshot.appScanCacheAvailable && snapshot.supportedApps.isEmpty()
             )
         }
@@ -6554,9 +6651,9 @@ private fun AppsTab(
 }
 
 @Composable
-private fun AppSectionHeader(title: String, palette: Palette, bottom: Boolean = false) {
+private fun AppSectionHeader(title: String, palette: Palette, bottom: Boolean = false, modifier: Modifier = Modifier) {
     Box(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .appSectionSegmentFrame(palette, palette.panelAlt, top = true, bottom = bottom)
             .padding(horizontal = 14.dp, vertical = 10.dp)
@@ -6756,7 +6853,8 @@ private fun AppRow(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             val controlWidth = 220.dp
             if (supported) {
-                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = controlWidth) {
+                CompactSwitchBox(copy.hud, row.hudEnabled, palette, width = controlWidth,
+                modifier = Modifier.guideAnchor("toggle-${row.packageName}")) {
                     runAction { activity.composeSetHudForPackage(row.packageName, it) }
                 }
             } else {
@@ -6769,7 +6867,8 @@ private fun AppRow(
                 palette,
                 primary = row.runtimeBacked && !row.canReturnToMain,
                 enabled = dashboardEnabled,
-                width = controlWidth
+                width = controlWidth,
+            modifier = Modifier.guideAnchor("transfer-${row.packageName}")
             ) {
                 runAction { activity.composeToggleDashboard(row.packageName) }
             }
@@ -6827,7 +6926,7 @@ private fun StorageTab(
         .sortedBy { it.first }
     LazyPageSurface(copy.storage, copy.storageHint, palette, scrollState) {
         item(key = "storage-settings") {
-            Section(copy.storageSettings, palette) {
+            Section(copy.storageSettings, palette, Modifier.guideAnchor("log-limit")) {
                 SettingRow(
                 title = copy.navLogsFolderLimit,
                 hint = copy.navLogsFolderLimitHint,
@@ -6905,6 +7004,7 @@ private fun StorageTab(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .guideAnchor(if (LocalGuideFocus.current?.step?.target == "log-actions") "section" else "log-days")
                         .appSectionSegmentFrame(palette, palette.panelAlt, top = true, bottom = false)
                         .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -6954,6 +7054,7 @@ private fun StorageTab(
                             val day = days[index]
                             Box(
                                 Modifier.fillMaxWidth()
+                                    .then(if (day.name in selectedDays) Modifier.guideAnchor("example-day") else Modifier)
                                     .appSectionSegmentFrame(palette, palette.panel, top = false, bottom = false)
                                     .padding(start = 14.dp, end = 14.dp, top = 10.dp)
                             ) {
@@ -6979,7 +7080,7 @@ private fun StorageTab(
                         primary = true,
                         enabled = !storageActionBusy && !logcatBusy && !logcatLocked,
                         width = 180.dp,
-                        modifier = Modifier.align(Alignment.CenterStart)
+                        modifier = Modifier.align(Alignment.CenterStart).guideAnchor("log-actions")
                     ) {
                         if (snapshot.logcatRecording) onStopLogcat() else onStartLogcat()
                     }
@@ -6989,7 +7090,7 @@ private fun StorageTab(
                         primary = false,
                         enabled = !storageActionBusy && !configurationShareBusy,
                         width = 300.dp,
-                        modifier = Modifier.align(Alignment.Center),
+                        modifier = Modifier.align(Alignment.Center).guideAnchor("configuration"),
                         onClick = onShareConfiguration
                     )
                     HudButton(
@@ -7088,6 +7189,7 @@ private fun PatchTab(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(10.dp)
+                                .guideAnchor("patch-${row.packageName}")
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(1.dp, palette.border, RoundedCornerShape(8.dp))
                                 .background(palette.field)
@@ -7961,7 +8063,7 @@ private fun HudCheckTab(
     runAction: (() -> Unit) -> Unit
 ) {
     val state = snapshot.hudCheck
-    val shanghai = snapshot.shanghai
+    val shanghai = if (LocalGuideFocus.current == null) snapshot.shanghai else remember { ShanghaiTestState() }
     val shanghaiBusy = shanghai.isBusy()
     val ukrainian = snapshot.uaLanguage
     val language = copy.language
@@ -8007,7 +8109,7 @@ private fun HudCheckTab(
                     copy.basicOutputHint,
                     state.mode == HudCheckState.Mode.BASIC,
                     palette,
-                    Modifier.weight(1f),
+                    Modifier.weight(1f).guideAnchor("basic"),
                     enabled = !shanghaiBusy
                 ) { runAction { activity.composeHudCheckSelectMode(HudCheckState.Mode.BASIC) } }
                 HudCheckModeTile(
@@ -8015,7 +8117,7 @@ private fun HudCheckTab(
                     copy.extendedOutputHint,
                     state.mode == HudCheckState.Mode.EXTENDED,
                     palette,
-                    Modifier.weight(1f),
+                    Modifier.weight(1f).guideAnchor("extended"),
                     enabled = !shanghaiBusy
                 ) { runAction { activity.composeHudCheckSelectMode(HudCheckState.Mode.EXTENDED) } }
                 HudCheckModeTile(
@@ -8027,7 +8129,7 @@ private fun HudCheckTab(
                     ),
                     state.mode == HudCheckState.Mode.SHANGHAI,
                     palette,
-                    Modifier.weight(1f),
+                    Modifier.weight(1f).guideAnchor("shanghai"),
                     enabled = !shanghaiBusy
                 ) { runAction { activity.composeHudCheckSelectMode(HudCheckState.Mode.SHANGHAI) } }
             }
@@ -8100,7 +8202,7 @@ private fun HudCheckTab(
                             ) { runAction { activity.composeHudCheckSetTransliterate(it) } }
                         })
                     Divider(palette)
-                    StreetTestFieldControls(state, activity, language, palette, enabled = !shanghaiBusy)
+                    StreetTestFieldControls(state, activity, runAction, language, palette, enabled = !shanghaiBusy)
                     Divider(palette)
                     HudCheckRow(copy.checkTrafficLight, copy.checkTrafficLightHint,
                         localizeHudCheckLabel(state.trafficLightLabel(ukrainian), language), palette,
@@ -8848,6 +8950,7 @@ private fun HudCheckRow(
 private fun StreetTestFieldControls(
     state: HudCheckState,
     activity: MainActivity,
+    runAction: (() -> Unit) -> Unit,
     language: Language,
     palette: Palette,
     enabled: Boolean
@@ -8863,7 +8966,7 @@ private fun StreetTestFieldControls(
             palette = palette,
             enabled = enabled,
             verticalPadding = 12.dp,
-            onChecked = { activity.composeHudCheckSetStreetTestDestination(it) }
+            onChecked = { runAction { activity.composeHudCheckSetStreetTestDestination(it) } }
         )
         Divider(palette)
         ActionRow(
@@ -8882,7 +8985,7 @@ private fun StreetTestFieldControls(
             palette = palette,
             enabled = enabled,
             verticalPadding = 12.dp,
-            onChecked = { activity.composeHudCheckSetStreetTestGuidePoint(it) }
+            onChecked = { runAction { activity.composeHudCheckSetStreetTestGuidePoint(it) } }
         )
         Divider(palette)
         SwitchRow(
@@ -8892,7 +8995,7 @@ private fun StreetTestFieldControls(
             palette = palette,
             enabled = enabled,
             verticalPadding = 12.dp,
-            onChecked = { activity.composeHudCheckSetStreetTestMapState(it) }
+            onChecked = { runAction { activity.composeHudCheckSetStreetTestMapState(it) } }
         )
         Divider(palette)
         SwitchRow(
@@ -8902,7 +9005,7 @@ private fun StreetTestFieldControls(
             palette = palette,
             enabled = enabled,
             verticalPadding = 12.dp,
-            onChecked = { activity.composeHudCheckSetStreetTestRoadClass(it) }
+            onChecked = { runAction { activity.composeHudCheckSetStreetTestRoadClass(it) } }
         )
     }
 }
@@ -9075,7 +9178,11 @@ private fun LazyPageSurface(
             .clip(RoundedCornerShape(8.dp))
             .border(1.dp, palette.border, RoundedCornerShape(8.dp))
             .background(palette.panel),
-        contentPadding = PaddingValues(14.dp),
+        contentPadding = when (LocalGuideFocus.current?.step?.tab) {
+            null -> PaddingValues(14.dp)
+            RuntimeTab.Storage -> PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 228.dp)
+            else -> PaddingValues(start = 14.dp, end = 14.dp, top = 14.dp, bottom = 84.dp)
+        },
         verticalArrangement = Arrangement.spacedBy(itemSpacing)
     ) {
         item(key = "page-header") {
@@ -9172,6 +9279,21 @@ private fun SidebarOptionsSurface(
     sectionScrollStates: Map<String, LazyListState>
 ) {
     val selectedSection = sections.firstOrNull { it.key == selectedKey } ?: sections.first()
+    val guide = LocalGuideFocus.current?.step
+    if (guide != null) {
+        LaunchedEffect(guide) {
+            categoryScrollState.scrollToItem((sections.indexOf(selectedSection) - 1).coerceAtLeast(0))
+            // The section header occupies the first item.
+            val indices = selectedSection.rows.mapIndexedNotNull { index, row ->
+                if (row.key in guide.targets) index + 1 else null
+            }
+            val list = sectionScrollStates.getValue(selectedSection.key)
+            val layout = list.layoutInfo
+            if (indices.any { index -> layout.visibleItemsInfo.none {
+                    it.index == index && it.offset >= 0 && it.offset + it.size <= layout.viewportEndOffset
+                } }) list.scrollToItem(indices.first())
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -9244,13 +9366,14 @@ private fun SidebarOptionsSurface(
                             .clip(RoundedCornerShape(12.dp))
                             .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                             .background(palette.surface),
-                        contentPadding = PaddingValues(12.dp)
+                        contentPadding = if (guide == null) PaddingValues(12.dp)
+                            else PaddingValues(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 72.dp)
                     ) {
                         sidebarOptionsSection(selectedSection, palette)
                     }
                 }
                 selectedSection.preview?.let { preview ->
-                    Box(Modifier.width(196.dp).fillMaxHeight()) { preview() }
+                    Box(Modifier.width(196.dp).fillMaxHeight().guideAnchor("widget-sample")) { preview() }
                 }
             }
         }
@@ -9268,6 +9391,7 @@ private fun SidebarOptionsCategoryItem(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (selected) Modifier.guideAnchor("section") else Modifier)
             .clip(RoundedCornerShape(10.dp))
             .background(if (selected) palette.accent.copy(alpha = 0.14f) else Color.Transparent)
             .clickable(onClick = onClick)
@@ -9312,6 +9436,7 @@ private fun LazyListScope.sidebarOptionsSection(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .guideAnchor(row.key)
                     .appSectionSegmentFrame(
                         palette,
                         palette.panel,
@@ -11015,6 +11140,9 @@ internal fun HudButton(
     modifier: Modifier = Modifier,
     highlightOnPress: Boolean = true,
     mainBackground: Boolean = false,
+    icon: ImageVector? = null,
+    horizontalPadding: Dp = 12.dp,
+    fontStyle: FontStyle = FontStyle.Normal,
     onClick: () -> Unit
 ) {
     val base = if (width == 0.dp) modifier.height(44.dp) else modifier.width(width).height(44.dp)
@@ -11047,22 +11175,20 @@ internal fun HudButton(
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = horizontalPadding),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text,
-            color = when {
-                !enabled -> palette.muted.copy(alpha = 0.55f)
-                destructive -> palette.red
-                primary && palette.dark -> Color.White
-                else -> palette.text
-            },
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 14.sp,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        val tint = when {
+            !enabled -> palette.muted.copy(alpha = 0.55f)
+            destructive -> palette.red
+            primary && palette.dark -> Color.White
+            else -> palette.text
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (icon != null) Icon(icon, null, Modifier.size(18.dp), tint = tint)
+            Text(text, color = tint, fontWeight = FontWeight.SemiBold, fontStyle = fontStyle,
+                fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
     }
 }
 
@@ -11178,13 +11304,14 @@ private fun CompactSwitchBox(
     checked: Boolean,
     palette: Palette,
     width: Dp,
+    modifier: Modifier = Modifier,
     onChecked: (Boolean) -> Unit
 ) {
     val switchControl = remember { mutableStateOf<SwitchExternalControl?>(null) }
     val rowEnabled = switchControl.value?.pending != true
     val press = rememberPressFeedback(rowEnabled, releaseHoldMillis = VISUAL_PRESS_HOLD_MS)
     Row(
-        modifier = Modifier
+        modifier = modifier
             .width(width)
             .height(44.dp)
             .clip(RoundedCornerShape(7.dp))
@@ -11491,6 +11618,7 @@ private fun TabButton(
     Row(
         modifier = modifier
             .fillMaxHeight()
+            .then(if (active) Modifier.guideAnchor("tab") else Modifier)
             .clip(RoundedCornerShape(6.dp))
             .border(1.dp, if (active) palette.accent else Color.Transparent, RoundedCornerShape(6.dp))
             .background(pressBackground(baseBackground, palette, press.pressed))

@@ -28,6 +28,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.MailOutline
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -46,6 +48,10 @@ import java.util.Locale
 
 @Composable
 internal fun MailControlButton(language: Language, p: Palette) {
+    if (LocalGuideFocus.current != null) {
+        MailHeader(language, p, 1) {}
+        return
+    }
     val mail = DeveloperMailbox
     var open by rememberSaveable { mutableStateOf(false) }
     val anchor = LocalView.current
@@ -58,11 +64,16 @@ internal fun MailControlButton(language: Language, p: Palette) {
         onDispose { lifecycle?.removeObserver(observer); mail.visible(null, false) }
     }
     if (open) MailDialog(mail, language, p) { open = false }
-    val unread = mail.unread
-    val label = language.choose("Вхідні", "Inbox", "Входящие")
-    Box {
-        HudIconButton(R.drawable.ic_mail_closed, if (unread == 0) label else "$label ($unread)",
-            p, p.accent, onClick = { open = true })
+    MailHeader(language, p, mail.unread) { open = true }
+}
+
+@Composable
+private fun MailHeader(language: Language, p: Palette, unread: Int, onClick: () -> Unit) {
+    val label = language.choose("Пошта", "Mail", "Почта")
+    Box(Modifier.guideAnchor("mail")) {
+        HeaderAction(label, p, Modifier.semantics {
+            if (unread > 0) contentDescription = "$label ($unread)"
+        }, Icons.Outlined.MailOutline, onClick = onClick)
         if (unread > 0) Box(Modifier.align(Alignment.TopEnd).offset(x = 2.dp, y = (-2).dp)
             .size(12.dp).background(p.red, CircleShape).border(2.dp, p.panel, CircleShape))
     }
@@ -76,7 +87,10 @@ private fun mailDate(value: Long): String =
     mailTimestamp.format(Instant.ofEpochMilli(value).atZone(ZoneId.systemDefault()))
 
 @Composable
-internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, onClose: () -> Unit) {
+internal fun MailDialog(
+    mail: DeveloperMailbox, language: Language, p: Palette, demo: Boolean = false,
+    showSettings: Boolean = false, onClose: () -> Unit
+) {
     fun t(uk: String, en: String, ru: String) = language.choose(uk, en, ru)
     val inbox = t("Вхідні", "Inbox", "Входящие")
     val sent = t("Вихідні", "Sent", "Исходящие")
@@ -86,60 +100,75 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
     val developer = t("Розробник BYD HUD", "BYD HUD developer", "Разработчик BYD HUD")
     val close = t("Закрити", "Close", "Закрыть")
     var folder by rememberSaveable { mutableStateOf(MailFolder.Inbox) }
-    var page by rememberSaveable { mutableStateOf(MailPage.List) }
+    var page by rememberSaveable(showSettings) { mutableStateOf(if (showSettings) MailPage.Settings else MailPage.List) }
     var selected by rememberSaveable { mutableStateOf("") }
     var subject by rememberSaveable { mutableStateOf("") }
     var body by rememberSaveable { mutableStateOf("") }
     var initialNews by rememberSaveable { mutableStateOf(true) }
     var draftId by rememberSaveable { mutableStateOf("") }
-    val letter = mail.letters.find { it.id == selected }
+    val letters = if (demo) remember(language) {
+        listOf(
+            MailLetter("guide-1", t("Ваші перші кроки", "Getting started", "Первые шаги"),
+                t("Як вибрати навігатор для HUD", "Choosing a navigator for the HUD", "Как выбрать навигатор для HUD"),
+                1792130400000L, sent = false, read = true, trash = false,
+                announcement = false, delivery = "", appId = MAIL_APP_ID, appVersion = ""),
+            MailLetter("guide-2", t("Оновлення навігаторів", "Navigator updates", "Обновление навигаторов"),
+                t("Нові версії доступні на вкладці «Застосунки».", "New versions are on the Apps tab.", "Новые версии доступны на вкладке «Приложения»."),
+                1792216800000L, sent = false, read = false, trash = false,
+                announcement = true, delivery = "", appId = MAIL_APP_ID, appVersion = "")
+        )
+    } else mail.letters
+    val unread = if (demo) 1 else mail.unread
+    val letter = letters.find { it.id == selected }
     val ctx = LocalContext.current
     fun back() { if (page == MailPage.List) onClose() else page = MailPage.List }
     fun draft(title: String) { draftId = java.util.UUID.randomUUID().toString(); subject = title; body = ""; page = MailPage.Compose }
 
-    Dialog(onDismissRequest = { back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        val dialogView=LocalView.current
-        DisposableEffect(dialogView) {
-            mail.dialog(dialogView)
-            onDispose { mail.dialog(null) }
-        }
+    val panel: @Composable () -> Unit = {
         Column(Modifier.widthIn(max = 900.dp).fillMaxWidth(.94f).fillMaxHeight(.92f)
             .clip(RoundedCornerShape(10.dp)).background(p.surface)
             .border(1.dp, p.borderStrong, RoundedCornerShape(10.dp)).padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                HudIconButton(if (page == MailPage.List) android.R.drawable.ic_menu_close_clear_cancel else R.drawable.ic_mail_back,
-                    if (page == MailPage.List) close else t("Назад", "Back", "Назад"), p, p.muted, onClick = { back() })
+                if (page == MailPage.List) {
+                    HudIconButton(R.drawable.ic_options_settings, settings, p, p.accent) { page = MailPage.Settings }
+                } else {
+                    HudIconButton(R.drawable.ic_mail_back, t("Назад", "Back", "Назад"), p, p.muted, onClick = { back() })
+                }
                 Text(when (page) {
                     MailPage.Settings -> settings
                     MailPage.Compose -> t("Новий лист", "New message", "Новое письмо")
                     MailPage.Message -> t("Лист", "Message", "Письмо")
                     MailPage.List -> t("Пошта", "Mail", "Почта")
-                }, Modifier.weight(1f), fontSize = 22.sp, color = p.text, fontWeight = FontWeight.Bold)
-                if (page == MailPage.List) HudIconButton(R.drawable.ic_options_settings, settings, p, p.accent) { page = MailPage.Settings }
+                }, Modifier.weight(1f).guideAnchor("mail-heading"), fontSize = 22.sp, color = p.text, fontWeight = FontWeight.Bold)
+                if (page == MailPage.List) HudIconButton(android.R.drawable.ic_menu_close_clear_cancel, close, p, p.muted, onClick = onClose)
             }
             when (page) {
                 MailPage.List -> {
-                    var checked by remember(folder) { mutableStateOf(emptySet<String>()) }
+                    var checked by remember(folder) {
+                        mutableStateOf(if (demo) setOf(letters.last().id) else emptySet<String>())
+                    }
                     var pendingPurge by remember(folder) { mutableStateOf<Set<String>?>(null) }
                     val inTrash = folder == MailFolder.Trash
-                    val visible = mail.letters.filter { when (folder) {
+                    val visible = letters.filter { when (folder) {
                         MailFolder.Inbox -> !it.sent && !it.trash
                         MailFolder.Sent -> it.sent && !it.trash
                         MailFolder.Trash -> it.trash
                     } }.asReversed()
                     Row(Modifier.fillMaxWidth().heightIn(min = 44.dp), horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Segmented(left = if (mail.unread == 0) inbox else "$inbox (${mail.unread})", right = sent,
-                            leftActive = folder == MailFolder.Inbox, palette = p, itemWidth = 110.dp,
-                            onLeft = { folder = MailFolder.Inbox }, onRight = { folder = MailFolder.Sent },
-                            third = trash, thirdActive = folder == MailFolder.Trash, onThird = { folder = MailFolder.Trash })
+                        Box(Modifier.guideAnchor("mail-folders")) {
+                            Segmented(left = if (unread == 0) inbox else "$inbox ($unread)", right = sent,
+                                leftActive = folder == MailFolder.Inbox, palette = p, itemWidth = 110.dp,
+                                onLeft = { folder = MailFolder.Inbox }, onRight = { folder = MailFolder.Sent },
+                                third = trash, thirdActive = folder == MailFolder.Trash, onThird = { folder = MailFolder.Trash })
+                        }
                         Spacer(Modifier.weight(1f))
                         if (folder == MailFolder.Inbox) MailButton(t("Отримати", "Receive", "Получить"),
-                            p, false, enabled = mail.active && !mail.busy, icon = R.drawable.ic_mail_receive) {
-                            mail.receive()
+                            p, false, Modifier.guideAnchor("mail-receive"), enabled = demo || mail.active && !mail.busy, icon = R.drawable.ic_mail_receive) {
+                            if (!demo) mail.receive()
                         }
-                        if (folder != MailFolder.Trash) MailButton(compose, p, true, enabled = mail.active) { draft("") }
+                        if (folder != MailFolder.Trash) MailButton(compose, p, true, enabled = demo || mail.active) { draft("") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         val selection = when {
@@ -163,7 +192,7 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                         MailButton(t("Видалити вибране", "Delete selected", "Удалить выбранное"), p, false, Modifier.width(188.dp),
                             enabled = checked.isNotEmpty(), icon = R.drawable.ic_delete, destructive = true) {
                             if (inTrash) pendingPurge = checked
-                            else { mail.trash(checked, true); checked = emptySet() }
+                            else if (!demo) { mail.trash(checked, true); checked = emptySet() }
                         }
                         if (inTrash) MailButton(t("Відновити вибране", "Restore selected", "Восстановить выбранное"),
                             p, false, enabled = checked.isNotEmpty(), icon = R.drawable.ic_mail_restore) {
@@ -171,13 +200,15 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                             checked = emptySet()
                         }
                         if (folder == MailFolder.Inbox) {
-                            HudIconButton(R.drawable.ic_mail_open, t("Позначити як прочитане", "Mark as read", "Отметить как прочитанное"),
-                                p, p.accent, modifier = Modifier.size(48.dp), enabled = visible.any { it.id in checked && !it.read }) {
-                                mail.setRead(checked, true)
-                            }
-                            HudIconButton(R.drawable.ic_mail_closed, t("Позначити як непрочитане", "Mark as unread", "Отметить как непрочитанное"),
-                                p, p.accent, modifier = Modifier.size(48.dp), enabled = visible.any { it.id in checked && it.read }) {
-                                mail.setRead(checked, false)
+                            Row(Modifier.guideAnchor("mail-read"), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HudIconButton(R.drawable.ic_mail_open, t("Позначити як прочитане", "Mark as read", "Отметить как прочитанное"),
+                                    p, p.accent, modifier = Modifier.size(48.dp), enabled = visible.any { it.id in checked && !it.read }) {
+                                    if (!demo) mail.setRead(checked, true)
+                                }
+                                HudIconButton(R.drawable.ic_mail_closed, t("Позначити як непрочитане", "Mark as unread", "Отметить как непрочитанное"),
+                                    p, p.accent, modifier = Modifier.size(48.dp), enabled = visible.any { it.id in checked && it.read }) {
+                                    if (!demo) mail.setRead(checked, false)
+                                }
                             }
                         }
                         if (checked.isNotEmpty()) Text(t("Вибрано: ", "Selected: ", "Выбрано: ") + checked.size,
@@ -193,7 +224,7 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                             dismissButton = { TextButton(onClick = { pendingPurge = null }) { Text(t("Скасувати", "Cancel", "Отмена")) } },
                             containerColor = p.surface, titleContentColor = p.text, textContentColor = p.muted)
                     }
-                    if (!mail.active) {
+                    if (!demo && !mail.active) {
                         Column(Modifier.fillMaxWidth().background(p.panelAlt, RoundedCornerShape(7.dp)).padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(7.dp)) {
                             Text(if (mail.id.isEmpty()) t("Для листування з розробником потрібна твоя згода.", "Give consent to exchange mail with the developer.", "Для переписки с разработчиком нужно твоё согласие.")
@@ -222,7 +253,9 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                             val detail = if (folder == MailFolder.Trash) {
                                 (if (item.sent) t("Вихідний", "Outgoing", "Исходящее") else t("Вхідний", "Incoming", "Входящее")) + " · " + sender
                             } else if (item.sent) t("Кому: ", "To: ", "Кому: ") + sender else sender
-                            Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp))
+                            Row(Modifier.fillMaxWidth()
+                                .then(if (demo && unread) Modifier.guideAnchor("mail-list") else Modifier)
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(rowColor), verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(checked = item.id in checked,
                                     onCheckedChange = { checked = if (it) checked + item.id else checked - item.id },
@@ -230,6 +263,7 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                                     colors = CheckboxDefaults.colors(checkedColor = p.accent, uncheckedColor = p.muted, checkmarkColor = Color.White))
                                 Row(Modifier.weight(1f)
                                     .clickable(role = Role.Button) {
+                                        if (demo) return@clickable
                                         selected = item.id
                                         if (!item.read) mail.setRead(setOf(item.id), true)
                                         page = MailPage.Message
@@ -302,74 +336,95 @@ internal fun MailDialog(mail: DeveloperMailbox, language: Language, p: Palette, 
                 }
                 MailPage.Settings -> Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    var nickname by rememberSaveable(mail.nickname) { mutableStateOf(mail.nickname) }
-                    var description by rememberSaveable(mail.vehicleDescription) { mutableStateOf(mail.vehicleDescription) }
-                    Column(Modifier.fillMaxWidth().background(p.panelAlt, RoundedCornerShape(7.dp)).padding(12.dp),
+                    val profileName = if (demo) "Demo" else mail.nickname
+                    val vehicle = if (demo) "BYD" else mail.vehicleDescription
+                    val mailboxId = if (demo) "00000000-0000-4000-8000-000000000001" else mail.id
+                    val connected = demo || mail.active
+                    var nickname by rememberSaveable(profileName) { mutableStateOf(profileName) }
+                    var description by rememberSaveable(vehicle) { mutableStateOf(vehicle) }
+                    Column(Modifier.fillMaxWidth().guideAnchor("mail-profile").background(p.panelAlt, RoundedCornerShape(7.dp)).padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text(t("Листування з розробником", "Mail with the developer", "Переписка с разработчиком"), color = p.text,
                             fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
                         Text(t("Сервіс використовує DiLink ID для прив’язки скриньки до авто й обліку лімітів. BYD HUD зберігає його зашифрованим на пристрої та передає під час реєстрації й оновлення даних про версію. Розробник бачить твій нік, ID скриньки, необов’язковий опис авто й версію застосунку в кожному новому листі. Коли ти відкриєш лист або позначиш його прочитаним, розробник отримає одне підтвердження. Позначка «Непрочитане» діє лише на пристрої. Згоду можна відкликати, зберігши листи.",
                             "The service uses your DiLink ID to link your mailbox to the vehicle and apply limits. BYD HUD stores it encrypted on this device and sends it when registering or updating your app version on file. The developer sees your nickname, mailbox ID, optional vehicle description and the app version for each new message. When you open a message or mark it as read, the developer receives one read receipt. Marking it unread only affects this device. You can withdraw consent and keep your messages.",
                             "Сервис использует DiLink ID для привязки ящика к автомобилю и учёта лимитов. BYD HUD хранит его на устройстве в зашифрованном виде и передаёт при регистрации и обновлении данных о версии. Разработчик видит твой ник, ID ящика, необязательное описание авто и версию приложения в каждом новом письме. Когда ты откроешь письмо или отметишь его прочитанным, разработчик получит одно подтверждение. Отметка «Непрочитанное» действует только на устройстве. Согласие можно отозвать, сохранив письма."), color = p.muted)
-                        if (mail.nickname.isEmpty()) {
+                        if (profileName.isEmpty()) {
                             MailField(nickname, { if (it.codePointCount(0, it.length) <= DeveloperMailbox.MAX_NICKNAME) nickname = it },
                                 t("Нік (обов’язково)", "Nickname (required)", "Ник (обязательно)"), p, true)
                             MailField(description, { if (it.codePointCount(0, it.length) <= DeveloperMailbox.MAX_DESCRIPTION) description = it },
                                 t("Опис авто (необов’язково)", "Vehicle description (optional)", "Описание авто (необязательно)"), p, true)
                         } else {
-                            Text(listOf(mail.nickname, mail.vehicleDescription).filter { it.isNotEmpty() }.joinToString(" · "),
+                            Text(listOf(profileName, vehicle).filter { it.isNotEmpty() }.joinToString(" · "),
                                 color = p.text, fontWeight = FontWeight.SemiBold)
                         }
-                        if (mail.id.isNotEmpty()) Text("ID: " + mail.id, color = p.text, fontSize = 14.sp)
-                        if (mail.id.isEmpty()) {
+                        if (mailboxId.isNotEmpty()) Text("ID: " + mailboxId, color = p.text, fontSize = 14.sp)
+                        if (mailboxId.isEmpty()) {
                             MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
                                 t("Увімкнено за замовчуванням. Можеш вимкнути оголошення зараз або пізніше в налаштуваннях пошти. Особисті листи надходитимуть і далі.",
                                     "On by default. You can turn announcements off now or later in Mail settings. You’ll still receive personal messages.",
                                     "Включены по умолчанию. Можно отключить объявления сейчас или позже в настройках почты. Личные письма продолжат приходить."),
                                 initialNews, mail.ready && !mail.signupPending, p) { initialNews = it }
                         }
-                        if (!mail.active || mail.nickname.isEmpty()) {
+                        if (!connected || profileName.isEmpty()) {
                             MailButton(when {
-                                mail.active -> t("Зберегти профіль", "Save profile", "Сохранить профиль")
-                                mail.id.isEmpty() -> t("Згенерувати ID і передати розробнику", "Generate ID and share with developer", "Создать ID и передать разработчику")
+                                connected -> t("Зберегти профіль", "Save profile", "Сохранить профиль")
+                                mailboxId.isEmpty() -> t("Згенерувати ID і передати розробнику", "Generate ID and share with developer", "Создать ID и передать разработчику")
                                 else -> t("Відновити згоду", "Renew consent", "Возобновить согласие")
                             }, p, true, enabled = mail.ready && !mail.signupPending && nickname.isNotBlank()) {
                                 mail.confirmProfile(nickname, description, initialNews)
                             }
                         }
-                        if (mail.active) MailButton(t("Відкликати згоду", "Withdraw consent", "Отозвать согласие"), p, false) {
-                            mail.revoke { page = MailPage.List; folder = MailFolder.Inbox }
+                        if (connected) MailButton(t("Відкликати згоду", "Withdraw consent", "Отозвать согласие"), p, false) {
+                            if (!demo) mail.revoke { page = MailPage.List; folder = MailFolder.Inbox }
                         }
                     }
-                    if (mail.id.isNotEmpty()) MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
-                        t("Отримувати розсилки розробника для всіх підписаних. Особисті листи надходять незалежно від цієї опції.",
-                            "Receive developer announcements sent to all subscribers. Personal messages arrive regardless of this setting.",
-                            "Получать рассылки разработчика для всех подписавшихся. Личные письма приходят независимо от этой настройки."),
-                        mail.announcements, mail.active, p) { mail.setNewsEnabled(it) }
-                    MailSwitch(t("Спливаючий віджет-вікно вхідного листа зверху", "Incoming mail pop-up at the top of the screen", "Всплывающее виджет-окно входящего письма сверху"),
-                        t("Торкніться спливаючого вікна, щоб прибрати його. Лист залишиться непрочитаним у «Вхідних».",
-                            "Tap the pop-up to dismiss it. The message stays unread in your inbox.",
-                            "Коснитесь всплывающего окна, чтобы убрать его. Письмо останется непрочитанным во входящих."),
-                        mail.banner, mail.active, p) { mail.setBannerEnabled(it); if (!it) MailBanner.dismiss() }
-                    if (mail.active && mail.banner && !Settings.canDrawOverlays(ctx)) {
+                    Column(Modifier.fillMaxWidth().guideAnchor("mail-notifications"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (mailboxId.isNotEmpty()) MailSwitch(t("Загальні оголошення", "Developer announcements", "Общие объявления"),
+                            t("Отримувати розсилки розробника для всіх підписаних. Особисті листи надходять незалежно від цієї опції.",
+                                "Receive developer announcements sent to all subscribers. Personal messages arrive regardless of this setting.",
+                                "Получать рассылки разработчика для всех подписавшихся. Личные письма приходят независимо от этой настройки."),
+                            demo || mail.announcements, connected, p) { if (!demo) mail.setNewsEnabled(it) }
+                        MailSwitch(t("Спливаючий віджет-вікно вхідного листа зверху", "Incoming mail pop-up at the top of the screen", "Всплывающее виджет-окно входящего письма сверху"),
+                            t("Торкніться спливаючого вікна, щоб прибрати його. Лист залишиться непрочитаним у «Вхідних».",
+                                "Tap the pop-up to dismiss it. The message stays unread in your inbox.",
+                                "Коснитесь всплывающего окна, чтобы убрать его. Письмо останется непрочитанным во входящих."),
+                            demo || mail.banner, connected, p) { if (!demo) { mail.setBannerEnabled(it); if (!it) MailBanner.dismiss() } }
+                    }
+                    if (!demo && mail.active && mail.banner && !Settings.canDrawOverlays(ctx)) {
                         MailButton(t("Дозволити показ поверх застосунків", "Allow display over other apps", "Разрешить показ поверх приложений"), p, false) {
                             ctx.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + ctx.packageName)))
                         }
                     }
                 }
             }
-            val pending = when {
-                mail.signupPending -> t("Підключаємо пошту…", "Connecting mail…", "Подключаем почту…")
-                mail.id.isNotEmpty() && !mail.active && mail.controlPending ->
-                    t("Обмін зупинено на пристрої. Очікуємо підтвердження відкликання від сервера.",
-                      "Exchange stopped on this device. Waiting for the server to confirm withdrawal.",
-                      "Обмен остановлен на устройстве. Ожидаем подтверждения отзыва сервером.")
-                mail.active && mail.state?.revision == 0L ->
-                    t("Очікуємо реєстрації скриньки на сервері.", "Waiting for mailbox registration.", "Ожидаем регистрации ящика на сервере.")
-                else -> ""
+            if (!demo) {
+                val pending = when {
+                    mail.signupPending -> t("Підключаємо пошту…", "Connecting mail…", "Подключаем почту…")
+                    mail.id.isNotEmpty() && !mail.active && mail.controlPending ->
+                        t("Обмін зупинено на пристрої. Очікуємо підтвердження відкликання від сервера.",
+                          "Exchange stopped on this device. Waiting for the server to confirm withdrawal.",
+                          "Обмен остановлен на устройстве. Ожидаем подтверждения отзыва сервером.")
+                    mail.active && mail.state?.revision == 0L ->
+                        t("Очікуємо реєстрації скриньки на сервері.", "Waiting for mailbox registration.", "Ожидаем регистрации ящика на сервере.")
+                    else -> ""
+                }
+                val feedback = listOf(pending, mail.status).filter { it.isNotBlank() }.joinToString(" · ")
+                if (feedback.isNotEmpty()) Text(feedback, color = p.muted, fontSize = 14.sp)
             }
-            val feedback = listOf(pending, mail.status).filter { it.isNotBlank() }.joinToString(" · ")
-            if (feedback.isNotEmpty()) Text(feedback, color = p.muted, fontSize = 14.sp)
+        }
+    }
+    if (demo) {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f)),
+            contentAlignment = Alignment.Center) { panel() }
+    } else {
+        Dialog(onDismissRequest = { back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+            val dialogView=LocalView.current
+            DisposableEffect(dialogView) {
+                mail.dialog(dialogView)
+                onDispose { mail.dialog(null) }
+            }
+            panel()
         }
     }
 }

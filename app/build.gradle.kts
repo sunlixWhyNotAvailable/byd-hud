@@ -17,8 +17,8 @@ android {
         applicationId = "com.bydhud.app"
         minSdk = 29
         targetSdk = 29
-        versionCode = 137
-        versionName = "3.8.1"
+        versionCode = 138
+        versionName = "3.9.0"
         buildConfigField(
             "String",
             "UPDATE_RELEASE_API_URL",

@@ -87,6 +87,8 @@ Accessibility and notification access do not replace a compatible navigator buil
 
 ## Everyday use
 
+Open `Quick guide` in the header for a `Full tour` or search for one feature. The guide uses examples and leaves your settings and route intact. Finish a single topic to return to the same search. The guide is unavailable during HUD checks and map calibration.
+
 In `Apps`, supported navigators have a `Show on HUD` switch. Other apps have a `Record logs` switch. Enable HUD output for your navigator and start navigation. BYD HUD can keep working after you switch apps if background operation is allowed.
 
 The navigator download area offers `Download`, then `Install`. `Installed` can also be used to reinstall an offered package. The app checks downloaded files before installation. If an operation fails, open `Error` for the reason and use `Retry`.
@@ -110,7 +112,9 @@ The navigator download area offers `Download`, then `Install`. `Installed` can a
 
 ### Mail with the developer
 
-Open the envelope in the header and choose `Set up mail`. In `Mail settings`, enter a nickname and, optionally, a vehicle description, then confirm consent. Registration requires a readable DiLink ID. Use `Compose` to write to the developer.
+Open `Mail` in the header and choose `Set up mail`. In `Mail settings`, enter a nickname and, optionally, a vehicle description, then confirm consent. Registration requires a readable DiLink ID. Use `Compose` to write to the developer.
+
+The gear on the left opens mail settings. The × on the right closes the message list. Mail continues to arrive during the guide. If pop-ups are enabled, pending messages share one notification when you leave the guide. They stay unread.
 
 Use `Receive` in `Inbox` to check for mail manually. Automatic receiving works with an internet connection while the tablet screen is on and BYD HUD is visible or its background service is running. `Developer announcements` is on by default for new mailboxes. You can turn it off before registering or later in `Mail settings`. Personal messages will still arrive. The incoming mail pop-up has its own switch. Receiving a letter or tapping to dismiss the pop-up leaves the letter unread.
 
