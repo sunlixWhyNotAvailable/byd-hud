@@ -13,6 +13,23 @@ import static org.junit.Assert.*;
 public class NavigatorPatchDailyReportTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
+    @Test public void lateProgressCannotErasePersistedSigningFailureOrMoveItToAnotherJob() throws Exception {
+        File journal = new File(temporary.getRoot(), "prepare.json");
+        JSONObject operation = new JSONObject().put("id", "prepare").put("type", "patch")
+                .put("artifact", temporary.getRoot().getPath()).put("boot", 1).put("version", 1)
+                .put("stage", "RUNNING").put("input", new JSONObject().put("operation", "first"));
+        JSONObject late = new JSONObject(operation.toString());
+        JSONObject sign = new JSONObject().put("id", "baseline").put("state", "FAILED")
+                .put("detail", "Unreadable base.apk");
+        operation.put("signs", new JSONObject().put("SIGN_BASELINE", sign));
+        ShellWorkClient.writePatchExpectation(journal, operation);
+        ShellWorkClient.writePatchExpectation(journal, late);
+        assertEquals("Unreadable base.apk", ShellWorkClient.patchFailure(ShellWorkFiles.read(journal)));
+        late.getJSONObject("input").put("operation", "second");
+        assertThrows(IOException.class, () -> ShellWorkClient.writePatchExpectation(journal, late));
+        assertEquals("Unreadable base.apk", ShellWorkClient.patchFailure(ShellWorkFiles.read(journal)));
+    }
+
     @Test public void appendsSnapshotsWithoutMovingTheirDayOrOverwritingWorker() throws Exception {
         JSONObject app = new JSONObject().put("operationId", "same-operation")
                 .put("kind", "CHECK").put("day", "20261016").put("detail", "first snapshot");

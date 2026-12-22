@@ -18,6 +18,7 @@ final class ShellWorkClient {
     private static final String[] TYPES = {"patch", "log", "configuration", "upload", "shanghai"};
     private static final java.util.Map<String, List<String>> logPins =
             new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Object PATCH_STATE_LOCK = new Object();
     private static final Object CLEANUP_LOCK = new Object();
     private static final java.util.Set<String> CLEANUP_REPORTED = new java.util.HashSet<>();
 
@@ -456,6 +457,13 @@ final class ShellWorkClient {
         JSONObject expected = expected(context, artifactJob);
         String before = expected.toString();
         try {
+            // A terminal patch outcome is immutable and was accepted from this job's Binder session.
+            if ("patch".equals(expected.optString("type")) && terminal(expected.optString("stage"))
+                    && expected.has("acceptedResult")) {
+                return new JSONObject().put("id", expected.getString("id"))
+                        .put("state", expected.getString("stage"))
+                        .put("result", expected.getJSONObject("acceptedResult"));
+            }
             Bundle result = InstrumentProxyManager.get(context).workState(expected.getString("id"));
             JSONObject value = new JSONObject().put("id", expected.getString("id"))
                     .put("state", result.getString("state"))
@@ -464,9 +472,10 @@ final class ShellWorkClient {
                     .put("signRequest", jsonObject(result, "sign_request_json"));
             String phase = value.getJSONObject("progress").optString("phase");
             if (!phase.isEmpty()) expected.put("progressPhase", phase);
+            boolean finished = terminal(value.optString("state")) && !terminal(expected.optString("stage"));
             if (terminal(value.optString("state"))) {
                 expected.put("stage", value.optString("state"));
-                if ("SUCCEEDED".equals(value.optString("state")))
+                if ("SUCCEEDED".equals(value.optString("state")) || "patch".equals(expected.optString("type")))
                     expected.put("acceptedResult", value.getJSONObject("result"));
                 String id = expected.optString("id");
                 logPins.remove(id);
@@ -474,6 +483,7 @@ final class ShellWorkClient {
                     LogShareZip.releaseResolvedPin(id, strings(expected.getJSONObject("input").optJSONArray("days")));
             }
             if (!before.equals(expected.toString())) writeExpectation(context, expected);
+            if (finished) NavigationLogStorage.reconcileShellWrites(context, expected.optLong("createdAt"));
             return value;
         } catch (org.json.JSONException | RuntimeException error) {
             throw new IOException(FailureDiagnostics.format(
@@ -651,7 +661,17 @@ final class ShellWorkClient {
                     continue;
                 }
                 JSONObject sign = current.optJSONObject("signRequest");
-                if (sign != null && !sign.optString("id").isEmpty()) serviceSigning(context, artifact, sign);
+                if (!terminal(current.optString("state")) && sign != null && !sign.optString("id").isEmpty()) {
+                    try {
+                        serviceSigning(context, artifact, sign);
+                    } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException
+                            | InstrumentProxyManager.ShellWorkNotDispatchedException delivery) {
+                        AppEventLogger.event(context, FailureDiagnostics.format(delivery,
+                                expected.optString("id"), "sign-result-delivery"));
+                        reconciliation.retry(delivery);
+                        continue;
+                    }
+                }
                 JSONObject phase = current.optJSONObject("progress");
                 String serialized = phase == null ? "{}" : phase.toString();
                 if (progress != null && !serialized.equals(lastProgress)) progress.accept(phase);
@@ -662,6 +682,16 @@ final class ShellWorkClient {
                 if ("FAILED".equals(status) || "CANCELLED".equals(status)
                         || "INTERRUPTED".equals(status)) {
                     JSONObject result = current.optJSONObject("result");
+                    if ("patch".equals(expected.optString("type"))) {
+                        JSONObject saved = expected(context, artifact);
+                        String detail = patchFailure(saved);
+                        if (!detail.isEmpty()) {
+                            if (signingInterrupted(saved)) throw new PatchInterruptedException(detail);
+                            throw new IOException(detail);
+                        }
+                        if ("CANCELLED".equals(status)) throw new NavigatorPatchPipeline.OperationCancelledException();
+                        if ("INTERRUPTED".equals(status)) throw new PatchInterruptedException(result);
+                    }
                     IOException failure = new IOException(result == null ? "Shell work " + status.toLowerCase(java.util.Locale.ROOT)
                             : result.optString("error", "Shell work " + status.toLowerCase(java.util.Locale.ROOT)));
                     if (result != null && !result.optString("diagnostic").isEmpty())
@@ -880,7 +910,7 @@ final class ShellWorkClient {
         return summary.length() > 256 ? summary.substring(0, 256) : summary;
     }
 
-    private static void serviceSigning(Context context, File artifact, JSONObject request)
+    private static synchronized void serviceSigning(Context context, File artifact, JSONObject request)
             throws IOException {
         JSONObject expected = expected(context, artifact);
         String signId = request.optString("id");
@@ -888,43 +918,64 @@ final class ShellWorkClient {
         try {
             JSONObject original = expected.optJSONObject("input");
             String stage = request.optString("stage");
-            File target = authorizedSigningTarget(context, expected, request);
+            if (!"patch".equals(expected.optString("type")) || original == null || signId.isEmpty()
+                    || original.optInt("command", -1) != NavigatorPatchWorkerClient.MSG_PREPARE
+                    || !("SIGN_BASELINE".equals(stage) || "SIGN_MAP".equals(stage)))
+                throw new IOException("Missing signing operation or invalid stage");
 
             JSONObject signs = expected.optJSONObject("signs");
             if (signs == null) signs = new JSONObject();
             JSONObject prior = signs.optJSONObject(stage);
             if (prior != null && !signId.equals(prior.optString("id")))
                 throw new IOException("Signing refused: duplicate output stage");
-            if (prior != null && "DONE".equals(prior.optString("state"))) {
+            if (prior != null && ("DONE".equals(prior.optString("state"))
+                    || "FAILED".equals(prior.optString("state")))) {
+                if ("DONE".equals(prior.optString("state"))) authorizedSigningTarget(context, expected, request);
                 completionAttempted = true;
-                completeSign(context, expected, signId, true, "Already signed by this operation");
+                completeSign(context, expected, signId, "DONE".equals(prior.optString("state")),
+                        prior.optString("detail", "Saved signing outcome"));
                 return;
             }
-            if (prior != null)
-                throw new IOException("Signing refused: prior signing attempt was interrupted");
 
-            signs.put(stage, new JSONObject().put("id", signId).put("state", "IN_PROGRESS"));
-            expected.put("signs", signs);
-            writeExpectation(context, expected);
-            boolean ok = false;
-            String detail = "";
-            try {
-                NavigatorPatchStore.Profile profile = NavigatorPatchStore.Profile.fromId(
-                        original.optString("profile"));
-                if (profile == null) throw new IOException("Unknown PREPARE profile");
-                NavigatorApkSet.readDirectory(context, profile, target);
-                NavigatorPatchPipeline.signSet(target);
-                ok = true;
-                signs.put(stage, new JSONObject().put("id", signId).put("state", "DONE"));
-            } catch (Exception error) {
-                detail = error.toString();
-                signs.put(stage, new JSONObject().put("id", signId).put("state", "FAILED"));
+            JSONObject outcome = new JSONObject().put("id", signId).put("state", "IN_PROGRESS");
+            if (prior == null) {
+                signs.put(stage, outcome);
+                expected.put("signs", signs);
+                writeExpectation(context, expected);
             }
-            expected.put("signs", signs);
+            String operation = original.getString("operation");
+            String detail = "";
+            boolean ok = false;
+            try {
+                if (prior != null) throw new IOException("Interrupted signing attempt, signing was not repeated");
+                File target = authorizedSigningTarget(context, expected, request);
+                JSONObject baseline = signs.optJSONObject("SIGN_BASELINE");
+                String fingerprint = NavigatorPatchPipeline.verifyAndSign(context, original, stage,
+                        baseline == null ? "" : baseline.optString("fingerprint"), target);
+                outcome.put("state", "DONE").put("fingerprint", fingerprint);
+                ok = true;
+            } catch (Exception | OutOfMemoryError error) {
+                detail = FailureDiagnostics.formatBounded(error, operation,
+                        stage + " request=" + signId + " directory=" + new File(request.optString("directory")).getName(),
+                        24 * 1024);
+                outcome.put("state", "FAILED").put("detail", detail);
+                if (prior != null) outcome.put("interrupted", true);
+            }
+            signs.put(stage, outcome);
             writeExpectation(context, expected);
+            if (!ok) {
+                try {
+                    // An optional map failure keeps the already verified baseline.
+                    NavigatorPatchReportStore.recordStage(context, operation, stage,
+                            !"SIGN_BASELINE".equals(stage) ? "OPTIONAL_FAILED"
+                                    : prior != null ? "INTERRUPTED" : "FAILED", detail, outcome);
+                } catch (IOException logging) {
+                    AppEventLogger.event(context, FailureDiagnostics.format(logging, operation, "sign-report"));
+                }
+            }
             completionAttempted = true;
             completeSign(context, expected, signId, ok, detail);
-            if (!ok) throw new IOException("Signing refused: " + detail);
+            // Await the worker's terminal outcome, including its optional-map fallback.
         } catch (Exception error) {
             if (!completionAttempted && !signId.isEmpty()) {
                 completionAttempted = true;
@@ -934,6 +985,33 @@ final class ShellWorkClient {
             if (error instanceof IOException) throw (IOException) error;
             throw new IOException("Signing refused: " + error, error);
         }
+    }
+
+    static final class PatchInterruptedException extends IOException {
+        PatchInterruptedException(String detail) {
+            super("Interrupted navigator worker: " + detail);
+        }
+
+        PatchInterruptedException(JSONObject result) {
+            this(result == null ? "no result" : result.optString("diagnostic", result.optString("error", "no detail")));
+        }
+    }
+
+    static boolean signingInterrupted(JSONObject expected) {
+        JSONObject signs = expected.optJSONObject("signs");
+        JSONObject baseline = signs == null ? null : signs.optJSONObject("SIGN_BASELINE");
+        return baseline != null && baseline.optBoolean("interrupted");
+    }
+
+    static String patchFailure(JSONObject expected) {
+        JSONObject signs = expected.optJSONObject("signs");
+        JSONObject baseline = signs == null ? null : signs.optJSONObject("SIGN_BASELINE");
+        if (baseline != null && "FAILED".equals(baseline.optString("state"))
+                && !baseline.optString("detail").isEmpty()) return baseline.optString("detail");
+        JSONObject result = expected.optJSONObject("acceptedResult");
+        if (result == null || !"FAILED".equals(expected.optString("stage"))) return "";
+        String diagnostic = result.optString("diagnostic");
+        return diagnostic.isEmpty() ? result.optString("error", "Patch worker failed") : diagnostic;
     }
 
     static File authorizedSigningTarget(Context context, JSONObject expected, JSONObject request)
@@ -1024,7 +1102,45 @@ final class ShellWorkClient {
         String type = expected.optString("type");
         String id = expected.optString("id");
         requireAttached(context, id, null);
-        ShellWorkFiles.write(expectationFile(context, type, id), expected);
+        File file = expectationFile(context, type, id);
+        if (!"patch".equals(type)) {
+            ShellWorkFiles.write(file, expected);
+            return;
+        }
+        writePatchExpectation(file, expected);
+    }
+
+    // Status polling, cancellation and signing can finish in a different order.
+    static void writePatchExpectation(File file, JSONObject expected) throws IOException {
+        String id = expected.optString("id");
+        synchronized (PATCH_STATE_LOCK) {
+            JSONObject saved = ShellWorkFiles.readManifest(file);
+            if (saved.length() != 0 && !sameOperation(saved, expected))
+                throw new IOException("Patch identity changed while saving " + id);
+            try {
+                if (terminal(saved.optString("stage")) && saved.has("acceptedResult")) {
+                    expected.put("stage", saved.getString("stage"))
+                            .put("acceptedResult", saved.getJSONObject("acceptedResult"));
+                } else if (saved.optString("stage").startsWith("CANCEL_")
+                        && !terminal(expected.optString("stage")) && !expected.optString("stage").startsWith("CANCEL_")) {
+                    expected.put("stage", saved.getString("stage"));
+                }
+                JSONObject signs = saved.optJSONObject("signs");
+                if (signs != null) {
+                    JSONObject next = expected.optJSONObject("signs");
+                    if (next == null) next = new JSONObject();
+                    for (String stage : new String[]{"SIGN_BASELINE", "SIGN_MAP"}) {
+                        JSONObject previous = signs.optJSONObject(stage);
+                        if (previous != null && (!next.has(stage) || !"IN_PROGRESS".equals(previous.optString("state"))))
+                            next.put(stage, previous);
+                    }
+                    expected.put("signs", next);
+                }
+            } catch (org.json.JSONException error) {
+                throw new IOException("Cannot preserve patch result " + id, error);
+            }
+            ShellWorkFiles.write(file, expected);
+        }
     }
 
     private static File validateArtifact(Context context, File artifact) throws IOException {

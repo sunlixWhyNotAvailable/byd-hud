@@ -6,6 +6,47 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 
 public final class ManeuverTrafficLightTest {
+    @Test public void unsupportedSelectorDoesNotDisableOtherGroupsOrForgiveEarlierWrites() {
+        int[] primary = HudCheckTrafficLight.selectors(0);
+        int[] other = HudCheckTrafficLight.selectors(1);
+        java.util.Set<Integer> supported = new java.util.HashSet<>();
+        for (int fid : primary) supported.add(fid);
+        for (int fid : other) supported.add(fid);
+        supported.remove(primary[primary.length - 1]);
+        assertEquals(primary[primary.length - 1], HudCheckTrafficLight.missing(supported, primary));
+        assertEquals(0, HudCheckTrafficLight.missing(supported, other));
+        assertEquals(0, HudCheckTrafficLight.missing(null, primary));
+
+        HudCheckTrafficLight.Output output = new HudCheckTrafficLight.Output();
+        output.initialized(false);
+        assertFalse(output.isOwned());
+        output.dispatched(1);
+        output.dispatched(HudCheckTrafficLight.Output.DISTANCE);
+        output.initialized(false);
+        output.cleared(1);
+        org.junit.Assert.assertTrue(output.needsClear(HudCheckTrafficLight.Output.DISTANCE));
+        assertFalse(output.needsClear(0));
+        output.cleared(HudCheckTrafficLight.Output.DISTANCE);
+        assertFalse(output.isOwned());
+    }
+
+    @Test public void replacementProxyCannotAcknowledgeAnEarlierUnconfirmedWrite() throws Exception {
+        HudCheckTrafficLight.Dispatches writes = new HudCheckTrafficLight.Dispatches();
+        int live = HudCheckTrafficLight.Dispatches.MANEUVER;
+        boolean first = writes.begin(live, 1);
+        writes.rejected(live, 1, first);
+        writes.requireClean();
+        writes.begin(live, 1);
+        first = writes.begin(live, 1);
+        writes.rejected(live, 1, first);
+        writes.begin(live, 2);
+        writes.begin(HudCheckTrafficLight.Dispatches.MANUAL, 2);
+        writes.cleared(2, true);
+        org.junit.Assert.assertThrows(java.io.IOException.class, writes::requireClean);
+        writes.cleared(1, true);
+        writes.requireClean();
+    }
+
     @Test public void tripTimeSurvivesCoalescingWithoutGeometryAndKeepsItsAge() {
         WazeTripStateQueue<String, String> queue = new WazeTripStateQueue<>();
         queue.merge(update(10, 1_000, "turn", "route6", "", 37, 1_000));

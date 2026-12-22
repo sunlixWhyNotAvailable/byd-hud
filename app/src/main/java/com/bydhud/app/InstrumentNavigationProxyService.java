@@ -125,6 +125,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private volatile boolean connected;
     private volatile int activeCapabilities;
     private final HudCheckTrafficLight.Output trafficLightOutput = new HudCheckTrafficLight.Output();
+    private final boolean[] lightGroups = new boolean[HudCheckTrafficLight.INTERSECTION_COUNT + 1];
     private boolean liveManeuverLightOwned;
     private boolean liveCruiseLightOwned;
     private boolean outputSuspended;
@@ -134,8 +135,8 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private volatile boolean stopped;
     private IBinder.DeathRecipient clientDeath;
     private final Runnable recoverClient = this::recoverClient;
-    private static final long[] RECOVERY_DELAYS = {2_000L, 5_000L, 10_000L, 30_000L, 60_000L};
-    private int recoveryStep;
+    private final ShellRecoveryCommand.RetrySchedule recoverySchedule = new ShellRecoveryCommand.RetrySchedule();
+    private long recoveryEpoch;
     private int busyAttempts;
     private String lastRequestFailure = "";
     private int requestFailures;
@@ -150,7 +151,8 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private void restartRecovery() {
         if (stopped || connected || !recoveryEnabled) return;
         recoveryHandler.removeCallbacks(recoverClient);
-        recoveryStep = 0;
+        recoveryEpoch++;
+        recoverySchedule.reset();
         lastRequestFailure = "";
         requestFailures = 0;
         if (!listeningForWake) {
@@ -166,7 +168,8 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         recoveryHandler.removeCallbacks(recoverClient);
         recoveryHandler.post(() -> {
             if (!stopped && !connected && recoveryEnabled) return;
-            recoveryStep = 0;
+            recoveryEpoch++;
+            recoverySchedule.reset();
             busyAttempts = 0;
             if (!listeningForWake) return;
             try { systemContext.unregisterReceiver(recoveryWake); }
@@ -252,11 +255,13 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                         InstrumentProxyStartupLog.Stage.OEM_BODYWORK,
                         bodyworkApi == null ? InstrumentProxyStartupLog.Outcome.UNAVAILABLE
                                 : InstrumentProxyStartupLog.Outcome.AVAILABLE);
-                if (bodyworkApi != null && bodyworkApi.trafficLightCapable()) {
-                    capabilities |= InstrumentProxyContract.CAP_TRAFFIC_LIGHT;
-                }
-                if (bodyworkApi != null && bodyworkApi.cruiseLightCapable) {
-                    capabilities |= InstrumentProxyContract.CAP_CRUISE_LIGHT;
+                synchronized (operationLock) {
+                    long identity = Binder.clearCallingIdentity();
+                    try {
+                        capabilities |= checkLightFeatures(bodyworkApi, fidReadiness.ready ? current : null);
+                    } finally {
+                        Binder.restoreCallingIdentity(identity);
+                    }
                 }
                 activeCapabilities = capabilities;
                 long nativeIdentity = Binder.clearCallingIdentity();
@@ -890,49 +895,17 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     return InstrumentProxyContract.operationResult(new ArrayList<>(),
                             "inactive Instrument proxy session");
                 }
-                if (!hasCapability(InstrumentProxyContract.CAP_TRAFFIC_LIGHT)) {
-                    return InstrumentProxyContract.operationResult(new ArrayList<>(),
-                            "traffic-light capability unavailable");
-                }
-                if (sampleIndex != HudCheckTrafficLight.CLEAR
-                        && !hasCapability(InstrumentProxyContract.CAP_DIRECT_FID)) {
-                    return InstrumentProxyContract.operationResult(new ArrayList<>(),
-                            "HUD Check traffic-light distance FID capability unavailable");
-                }
                 List<InstrumentProxyContract.Operation> operations = new ArrayList<>(4);
                 if (sampleIndex != HudCheckTrafficLight.CLEAR
                         && (!clearLiveManeuverLightIfOwned(operations) | !clearLiveCruiseLightsIfOwned(operations))) {
                     return InstrumentProxyContract.operationResult(operations,
                             "live traffic-light ownership surrender failed before HUD Check");
                 }
-                boolean allSucceeded = trafficLightOutput.write(sampleIndex, (fullState, values) -> {
-                    BodyworkApi currentBodywork = bodywork();
-                    if (currentBodywork == null || !currentBodywork.trafficLightCapable()) {
-                        operations.add(operation("bodywork_traffic_light", -1,
-                                SystemClock.elapsedRealtime(), "unavailable"));
-                    } else {
-                        // Inactive records and distance belong to setup/cleanup, not 1Hz refresh.
-                        for (int intersection = 0;
-                                intersection < (fullState ? HudCheckTrafficLight.INTERSECTION_COUNT : 1);
-                                intersection++) {
-                            operations.add(setBodyworkTrafficLight(currentBodywork,
-                                    intersection, intersection == 0
-                                            ? values : HudCheckTrafficLight.clearValues()));
-                        }
-                    }
-                    if (fullState) {
-                        InstrumentApi currentInstrument = instrument();
-                        if (currentInstrument == null || currentInstrument.writer == null) {
-                            operations.add(operation("instrument_fid:distance_to_traffic_light", -1,
-                                    SystemClock.elapsedRealtime(), "unavailable"));
-                        } else {
-                            operations.add(setInt(FID_DISTANCE_TO_TRAFFIC_LIGHT,
-                                    sampleIndex == HudCheckTrafficLight.CLEAR
-                                            ? 0 : HudCheckTrafficLight.DISTANCE_METERS));
-                        }
-                    }
-                    return allOperationsSucceeded(operations);
-                });
+                boolean allSucceeded = writeManualLight(sampleIndex, operations);
+                if (sampleIndex != HudCheckTrafficLight.CLEAR && !lightGroups[0]) {
+                    return InstrumentProxyContract.operationResult(operations,
+                            "primary traffic-light group unavailable");
+                }
                 return InstrumentProxyContract.operationResult(operations,
                         allSucceeded ? "" : "traffic-light operation failed");
             } finally {
@@ -974,11 +947,10 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     return InstrumentProxyContract.operationResult(operations,
                             "live maneuver Bodywork traffic light unavailable");
                 }
-                liveManeuverLightOwned = true;
                 operations.add(setBodyworkTrafficLight(current, 0, clear
                         ? HudCheckTrafficLight.clearValues()
                         : new int[]{state, HudCheckTrafficLight.DESCRIPTION_COUNTDOWN,
-                                direction, 0, digits, 0, 0}));
+                                direction, 0, digits, 0, 0}, false));
                 boolean success = allOperationsSucceeded(operations);
                 if (clear && success) liveManeuverLightOwned = false;
                 return InstrumentProxyContract.operationResult(operations,
@@ -992,13 +964,13 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private boolean clearLiveManeuverLightIfOwned(List<InstrumentProxyContract.Operation> operations) {
         if (!liveManeuverLightOwned) return true;
         BodyworkApi current = bodywork();
-        if (current == null || !current.trafficLightCapable()) {
+        if (current == null || !current.trafficLightCapable() || !lightGroups[0]) {
             operations.add(operation("bodywork_traffic_light:clear", -1,
                     SystemClock.elapsedRealtime(), "Bodywork maneuver light unavailable during clear"));
             return false;
         }
         InstrumentProxyContract.Operation operation = setBodyworkTrafficLight(
-                current, 0, HudCheckTrafficLight.clearValues());
+                current, 0, HudCheckTrafficLight.clearValues(), false);
         operations.add(operation);
         if (operation.result == 0 && operation.error.isEmpty()) {
             liveManeuverLightOwned = false;
@@ -1034,7 +1006,6 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     return InstrumentProxyContract.operationResult(operations,
                             "live cruise Bodywork traffic light unavailable");
                 }
-                liveCruiseLightOwned = true;
                 operations.add(setCruiseTrafficLights(current, values));
                 boolean success = allOperationsSucceeded(operations);
                 if (clear && success) liveCruiseLightOwned = false;
@@ -1049,7 +1020,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private boolean clearLiveCruiseLightsIfOwned(List<InstrumentProxyContract.Operation> operations) {
         if (!liveCruiseLightOwned) return true;
         BodyworkApi current = bodywork();
-        if (current == null || !current.cruiseLightCapable) {
+        if (current == null || !current.cruiseLightCapable || !hasCapability(InstrumentProxyContract.CAP_CRUISE_LIGHT)) {
             operations.add(operation("bodywork_cruise_traffic_light:clear", -1,
                     SystemClock.elapsedRealtime(), "Bodywork cruise light unavailable during clear"));
             return false;
@@ -1073,13 +1044,32 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             try {
                 outputSuspended = true;
                 List<InstrumentProxyContract.Operation> operations = new ArrayList<>();
-                boolean cleared = clearLiveManeuverLightIfOwned(operations) & clearLiveCruiseLightsIfOwned(operations)
-                        & trafficLightOutput.clearIfOwned(false, this::clearTrafficLightOutputs);
+                boolean cleared = clearLiveManeuverLightIfOwned(operations);
+                describeLightCleanup(operations, 0, "maneuver");
+                int start = operations.size();
+                cleared &= clearLiveCruiseLightsIfOwned(operations);
+                describeLightCleanup(operations, start, "cruise");
+                start = operations.size();
+                cleared &= writeManualLight(HudCheckTrafficLight.CLEAR, operations);
+                describeLightCleanup(operations, start, "manual");
                 return InstrumentProxyContract.operationResult(operations,
                         cleared ? "" : "traffic-light output surrender failed");
             } finally {
                 Binder.restoreCallingIdentity(identity);
             }
+        }
+    }
+
+    private static void describeLightCleanup(List<InstrumentProxyContract.Operation> operations,
+            int start, String mode) {
+        for (int i = start; i < operations.size(); i++) {
+            InstrumentProxyContract.Operation op = operations.get(i);
+            if (succeeded(op)) continue;
+            String device = op.name.startsWith("instrument_fid:")
+                    ? "Instrument fid=0x" + Integer.toHexString(FID_DISTANCE_TO_TRAFFIC_LIGHT)
+                    : "Bodywork group=" + op.name;
+            operations.set(i, new InstrumentProxyContract.Operation("mode=" + mode + " device=" + device,
+                    op.result, op.durationMs, op.error));
         }
     }
 
@@ -1827,14 +1817,16 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     private InstrumentProxyContract.Operation setBodyworkTrafficLight(
-            BodyworkApi current, int intersection, int[] values) {
+            BodyworkApi current, int intersection, int[] values, boolean manual) {
         long startedAt = SystemClock.elapsedRealtime();
         String name = "bodywork_traffic_light:" + (intersection + 1);
         try {
             Object eventValue = current.writer.constructor.newInstance();
             current.writer.intArrayField.set(eventValue, values.clone());
-            Object result = current.writer.set.invoke(current.writer.device,
-                    HudCheckTrafficLight.selectors(intersection), eventValue);
+            int[] selectors = HudCheckTrafficLight.selectors(intersection);
+            if (manual) trafficLightOutput.dispatched(intersection);
+            else liveManeuverLightOwned = true;
+            Object result = current.writer.set.invoke(current.writer.device, selectors, eventValue);
             return operation(name, resultCode(result), startedAt,
                     success(result) ? "" : "call returned failure");
         } catch (Throwable error) {
@@ -1848,8 +1840,9 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         try {
             Object event = current.writer.constructor.newInstance();
             current.writer.intArrayField.set(event, values.clone());
-            Object result = current.writer.set.invoke(current.writer.device,
-                    CruiseTrafficLight.SELECTORS.clone(), event);
+            int[] selectors = CruiseTrafficLight.SELECTORS.clone();
+            liveCruiseLightOwned = true;
+            Object result = current.writer.set.invoke(current.writer.device, selectors, event);
             return operation("bodywork_cruise_traffic_light", resultCode(result), startedAt,
                     success(result) ? "" : "call returned failure");
         } catch (Throwable error) {
@@ -1896,7 +1889,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     private InstrumentProxyContract.Operation setFeature(
-            int featureId, int intValue, byte[] bytes, boolean fullFailure) {
+            int featureId, int intValue, byte[] bytes, boolean manualDistance) {
         long startedAt = SystemClock.elapsedRealtime();
         String name = "instrument_fid:" + featureId;
         InstrumentApi current = instrument();
@@ -1910,12 +1903,13 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             } else {
                 current.writer.bytesField.set(eventValue, bytes);
             }
+            if (manualDistance) trafficLightOutput.dispatched(HudCheckTrafficLight.Output.DISTANCE);
             Object result = current.writer.set.invoke(
                     current.writer.device, new int[]{featureId}, eventValue);
             return operation(name, resultCode(result), startedAt,
                     success(result) ? "" : "call returned failure");
         } catch (Throwable error) {
-            return operation(name, -1, startedAt, fullFailure
+            return operation(name, -1, startedAt, manualDistance
                     ? FailureDiagnostics.format(error, name, "set") : describe(error));
         }
     }
@@ -2050,6 +2044,9 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
 
     private void recoverClient() {
         if (stopped || connected || !recoveryEnabled) return;
+        long epoch = recoveryEpoch;
+        boolean launched = false;
+        boolean busy = false;
         try {
             // An explicit shell start also clears the OEM package-stopped state. No Activity.
             android.content.pm.ApplicationInfo owner = systemContext.getPackageManager()
@@ -2065,13 +2062,12 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
                     "-n", "com.bydhud.app/.HudRuntimeService", "-a",
                     "com.bydhud.app.action.RECOVER_SHELL_RUNTIME")
                     .redirectErrorStream(true);
-            java.io.File commandLog = recoveryLogFile();
-            command.redirectOutput(commandLog == null
-                    ? ProcessBuilder.Redirect.to(new java.io.File("/dev/null"))
-                    : ProcessBuilder.Redirect.appendTo(commandLog));
             synchronized (operationLock) {
                 if (stopped || connected || !recoveryEnabled) return;
-                if (!recoveryCommand.start(command)) {
+                launched = recoveryCommand.start(command,
+                        failure -> recoveryHandler.post(() -> scheduleRecovery(epoch, failure)));
+                if (!launched) {
+                    busy = true;
                     busyAttempts++;
                     return;
                 }
@@ -2087,7 +2083,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             systemContext.sendBroadcast(handoff);
             lastRequestFailure = "";
             requestFailures = 0;
-            if (recoveryStep == 0 || busyAttempts != 0) {
+            if (recoverySchedule.immediate() || busyAttempts != 0) {
                 logRecovery("handoff_requested busySkipped=" + busyAttempts);
                 busyAttempts = 0;
             }
@@ -2103,13 +2099,16 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             }
             if (error instanceof PackageManager.NameNotFoundException) { stop("owner removed"); return; }
         } finally {
-            synchronized (operationLock) {
-                if (!stopped && !connected && recoveryEnabled) {
-                    recoveryHandler.removeCallbacks(recoverClient);
-                    recoveryHandler.postDelayed(recoverClient, RECOVERY_DELAYS[recoveryStep]);
-                    recoveryStep = Math.min(recoveryStep + 1, RECOVERY_DELAYS.length - 1);
-                }
-            }
+            if (!launched) scheduleRecovery(epoch, busy ? null : "");
+        }
+    }
+
+    private void scheduleRecovery(long epoch, String failure) {
+        synchronized (operationLock) {
+            if (epoch != recoveryEpoch || stopped || connected || !recoveryEnabled) return;
+            recoveryHandler.removeCallbacks(recoverClient);
+            long delay = failure == null ? 2_000L : recoverySchedule.nextDelay(failure);
+            recoveryHandler.postDelayed(recoverClient, delay);
         }
     }
 
@@ -2246,7 +2245,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             List<InstrumentProxyContract.Operation> operations = new ArrayList<>();
             clearLiveManeuverLightIfOwned(operations);
             clearLiveCruiseLightsIfOwned(operations);
-            trafficLightOutput.clearIfOwned(outputSuspended, this::clearTrafficLightOutputs);
+            writeManualLight(HudCheckTrafficLight.CLEAR, operations);
         }
         IInstrumentNavigationClient current = client;
         client = null;
@@ -2270,28 +2269,33 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         System.exit(0);
     }
 
-    private boolean clearTrafficLightOutputs() {
-        List<InstrumentProxyContract.Operation> operations = new ArrayList<>(4);
-        BodyworkApi currentBodywork = bodywork;
-        if (currentBodywork != null && currentBodywork.trafficLightCapable()) {
-            int[] clearValues = HudCheckTrafficLight.clearValues();
-            for (int intersection = 0;
-                    intersection < HudCheckTrafficLight.INTERSECTION_COUNT;
-                    intersection++) {
-                operations.add(setBodyworkTrafficLight(currentBodywork, intersection, clearValues));
+    private boolean writeManualLight(int sample, List<InstrumentProxyContract.Operation> operations) {
+        boolean clear = sample == HudCheckTrafficLight.CLEAR;
+        boolean full = clear || trafficLightOutput.needsSetup();
+        if (clear) trafficLightOutput.initialized(false);
+        boolean ok = true;
+        for (int group = 0; group <= (full ? HudCheckTrafficLight.Output.DISTANCE : 0); group++) {
+            if (clear ? !trafficLightOutput.needsClear(group) : !lightGroups[group]) continue;
+            boolean distance = group == HudCheckTrafficLight.Output.DISTANCE;
+            boolean clearingGroup = clear || (!distance && group != 0);
+            InstrumentProxyContract.Operation op;
+            if (!lightGroups[group]) {
+                op = operation(distance ? "instrument_fid:" + FID_DISTANCE_TO_TRAFFIC_LIGHT
+                                : "bodywork_traffic_light:" + (group + 1),
+                        -1, SystemClock.elapsedRealtime(), "previously dispatched group now unavailable");
+            } else {
+                op = distance
+                        ? setFeature(FID_DISTANCE_TO_TRAFFIC_LIGHT,
+                                clear ? 0 : HudCheckTrafficLight.DISTANCE_METERS, null, true)
+                        : setBodyworkTrafficLight(bodywork, group, clearingGroup
+                                ? HudCheckTrafficLight.clearValues() : HudCheckTrafficLight.valuesForSample(sample), true);
+                if (clearingGroup && succeeded(op)) trafficLightOutput.cleared(group);
             }
-        } else {
-            operations.add(operation("bodywork_traffic_light", -1,
-                    SystemClock.elapsedRealtime(), "unavailable"));
+            operations.add(op);
+            ok &= succeeded(op);
         }
-        InstrumentApi currentInstrument = instrument();
-        if (currentInstrument != null && currentInstrument.writer != null) {
-            operations.add(setInt(FID_DISTANCE_TO_TRAFFIC_LIGHT, 0));
-        } else {
-            operations.add(operation("instrument_fid:distance_to_traffic_light", -1,
-                    SystemClock.elapsedRealtime(), "unavailable"));
-        }
-        return allOperationsSucceeded(operations);
+        if (!clear) trafficLightOutput.initialized(ok);
+        return ok;
     }
 
     private static boolean success(Object result) {
@@ -2444,6 +2448,55 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         Readiness(boolean ready, String detail) {
             this.ready = ready;
             this.detail = detail == null ? "" : detail;
+        }
+    }
+
+    private int checkLightFeatures(BodyworkApi bodywork, InstrumentApi instrument) {
+        java.util.Arrays.fill(lightGroups, false);
+        lightGroups[HudCheckTrafficLight.Output.DISTANCE] = instrument != null && instrument.writer != null
+                && LightFeatures.read(instrument.device).supports("instrument_distance", FID_DISTANCE_TO_TRAFFIC_LIGHT);
+        if (bodywork == null || !bodywork.trafficLightCapable()) return 0;
+        LightFeatures body = LightFeatures.read(bodywork.device);
+        for (int i = 0; i < HudCheckTrafficLight.INTERSECTION_COUNT; i++) {
+            lightGroups[i] = body.supports("bodywork_traffic_light:" + (i + 1),
+                    HudCheckTrafficLight.selectors(i));
+        }
+        int result = lightGroups[0] ? InstrumentProxyContract.CAP_TRAFFIC_LIGHT : 0;
+        if (bodywork.cruiseLightCapable && body.supports("cruise", CruiseTrafficLight.SELECTORS)) {
+            result |= InstrumentProxyContract.CAP_CRUISE_LIGHT;
+        }
+        return result;
+    }
+
+    // Use the same per-device list as AbsBYDAutoDevice.set, not just declared SDK constants.
+    private static final class LightFeatures {
+        final int deviceType;
+        final java.util.Set<?> fields;
+
+        LightFeatures(int deviceType, java.util.Set<?> fields) {
+            this.deviceType = deviceType;
+            this.fields = fields;
+        }
+
+        static LightFeatures read(Object device) {
+            try {
+                int type = (int) device.getClass().getMethod("getDevicetype").invoke(device);
+                Object ids = Class.forName("android.hardware.bydauto.BYDAutoDeviceFeaturesMap")
+                        .getMethod("getFeatureIdsFromDevice", int.class).invoke(null, type);
+                if (ids instanceof java.util.Set) return new LightFeatures(type, (java.util.Set<?>) ids);
+                Log.w(TAG, "traffic-light feature list unavailable device=" + type);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError error) {
+                Log.w(TAG, "traffic-light feature list unknown: " + device.getClass().getName(), error);
+            }
+            return new LightFeatures(-1, null);
+        }
+
+        boolean supports(String group, int... selectors) {
+            int missing = HudCheckTrafficLight.missing(fields, selectors);
+            if (missing == 0) return true;
+            Log.w(TAG, "traffic-light unsupported group=" + group + " device=" + deviceType
+                    + " fid=0x" + Integer.toHexString(missing));
+            return false;
         }
     }
 

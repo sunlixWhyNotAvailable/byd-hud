@@ -676,7 +676,8 @@ final class NavigatorPatchStore {
                     : FAILED.equals(phase) || CANCELLED.equals(phase)
                     || RECOVERY_REQUIRED.equals(phase) ? phase : "IN_PROGRESS";
             NavigatorPatchReportStore.recordStageAsync(context, id,
-                    VERIFIED.equals(phase) ? "TERMINAL" : phase, outcome, detail, null);
+                    VERIFIED.equals(phase) || "INTERRUPTED".equals(outcome) ? "TERMINAL" : phase,
+                    outcome, detail, null);
         } catch (IOException error) {
             AppEventLogger.event(context, "navigator_patch report_error=" + clean(error.getMessage()));
         }

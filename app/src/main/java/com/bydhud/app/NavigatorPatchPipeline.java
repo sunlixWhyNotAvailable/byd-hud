@@ -509,7 +509,7 @@ final class NavigatorPatchPipeline {
                             "Patch preparation cancelled");
                 } else {
                     NavigatorPatchStore.transition(context, profile,
-                            NavigatorPatchStore.FAILED, error.toString());
+                            NavigatorPatchStore.FAILED, workerFailureDetail(error));
                 }
             }
             if (!NavigatorPatchWorkerClient.retained(context, profile)) deleteTree(transaction);
@@ -588,8 +588,13 @@ final class NavigatorPatchPipeline {
         } catch (Exception error) {
             AppEventLogger.event(context, FailureDiagnostics.format(error, profile.id, "recover-worker"));
             if (!registered || NavigatorPatchWorkerClient.retained(context, profile)) return;
-            if (NavigatorPatchStore.isCancellationRequested(context, profile))
+            JSONObject input = expected == null ? null : expected.optJSONObject("input");
+            if (input == null || !input.optString("operation").equals(
+                    NavigatorPatchStore.operation(context, profile).operationToken)) return;
+            if (NavigatorPatchStore.isCancellationRequested(context, profile) || error instanceof OperationCancelledException)
                 NavigatorPatchStore.markCancelled(context, profile, "Cancelled");
+            else if (input.optInt("command") == NavigatorPatchWorkerClient.MSG_PREPARE)
+                NavigatorPatchStore.transition(context, profile, NavigatorPatchStore.FAILED, workerFailureDetail(error));
             else saveFailure(context, profile, error);
         } finally {
             if (registered) {
@@ -732,15 +737,7 @@ final class NavigatorPatchPipeline {
         try {
             checkWorkerInterrupted();
             reportStage(context, "MAP", "IN_PROGRESS", baseline.mapRevision);
-            File payload = new File(transaction, "map-capture-payload.dex");
-            if (!NavigatorHudProfile.supports(profile.id, baseline.versionName))
-                PatchPayloadDex.extract(context, "Lcom/bydhud/mapcapture/", payload);
-            NavigatorMapPatcher.Inspection patchedMap = NavigatorMapPatcher.patch(
-                    NavigatorApkSet.memberFiles(patched), new File(candidate, "members"),
-                    payload, null, profile.id, baseline.versionName);
-            if (!NavigatorPatchStore.PATCHED.equals(patchedMap.state)) {
-                throw new IOException(patchedMap.reason, patchedMap.failure);
-            }
+            prepareMapMembers(context, profile, baseline.versionName, patched, candidate, transaction);
             checkWorkerInterrupted();
             signSet(candidate);
             NavigatorApkSet.SetInfo set = NavigatorApkSet.readDirectory(context, profile, candidate);
@@ -1719,6 +1716,56 @@ final class NavigatorPatchPipeline {
         repack(inputApk, outputApk, replacements, Collections.emptyMap());
     }
 
+    private static void prepareMapMembers(Context context, NavigatorPatchStore.Profile profile, String version,
+            File patched, File candidate, File transaction) throws Exception {
+        File payload = new File(transaction, "map-capture-payload.dex");
+        if (!NavigatorHudProfile.supports(profile.id, version))
+            PatchPayloadDex.extract(context, "Lcom/bydhud/mapcapture/", payload);
+        NavigatorMapPatcher.Inspection result = NavigatorMapPatcher.patch(
+                NavigatorApkSet.memberFiles(patched), new File(candidate, "members"),
+                payload, null, profile.id, version);
+        if (!NavigatorPatchStore.PATCHED.equals(result.state)) throw new IOException(result.reason, result.failure);
+    }
+
+    // Only the app owns the signing key. Reproduce the allowed transformation inside the
+    // private signing directory so the shared directory cannot change what is signed.
+    static String verifyAndSign(Context context, JSONObject input, String stage,
+            String baselineFingerprint, File target) throws Exception {
+        ScanResult scan = workerUnbundle(ShellWorkFiles.bundle(input.getJSONObject("expected")));
+        NavigatorPatchStore.Profile profile = NavigatorPatchStore.Profile.fromId(input.getString("profile"));
+        String signer = NavigatorSigningKey.localCertificateSha256();
+        if (profile == null || scan == null || scan.profile != profile || !signer.equals(input.getString("certificate")))
+            throw new IOException("Signing identity differs from PREPARE");
+        boolean map = "SIGN_MAP".equals(stage);
+        if (map && baselineFingerprint.isEmpty()) throw new IOException("Verified signed baseline missing");
+        File transaction = target.getParentFile();
+        File work = Files.createTempDirectory(context.getCacheDir().toPath(), "patch-sign-").toFile();
+        try {
+            File original = new File(work, "input");
+            NavigatorApkSet.SetInfo source = NavigatorApkSet.signingInput(context, profile,
+                    new File(transaction, map ? "patched-set" : "source-set"), original,
+                    map ? baselineFingerprint : scan.sha256, map ? signer : scan.signerSha256);
+            if (source.versionCode != scan.versionCode || !source.versionName.equals(scan.versionName))
+                throw new IOException("Signing input version mismatch");
+            File prepared = new File(work, "prepared");
+            if (map) prepareMapMembers(context, profile, scan.versionName, original, prepared, work);
+            else buildUnsignedSet(context, profile, source, prepared, work, scan, false);
+            NavigatorApkSet.validateIntermediate(context, target, prepared, source);
+            checkWorkerInterrupted();
+            signSet(prepared);
+            NavigatorApkSet.SetInfo verified = NavigatorApkSet.readDirectory(context, profile, prepared);
+            if (verified.versionCode != scan.versionCode || !verified.versionName.equals(scan.versionName)
+                    || !signer.equals(verified.signerSha256)) throw new IOException("Signed APK identity mismatch");
+            for (NavigatorApkSet.Member member : verified.members) {
+                File output = outputMember(target, member.installName);
+                Files.copy(member.file.toPath(), output.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            return verified.fingerprint;
+        } finally {
+            deleteTree(work);
+        }
+    }
+
     static void signSet(File directory) throws Exception {
         if (ShellWorkEntryPoint.currentJob != null) { ShellWorkEntryPoint.sign(directory); return; }
         List<File> members = new ArrayList<>();
@@ -1728,8 +1775,12 @@ final class NavigatorPatchPipeline {
         Collections.addAll(members, files);
         for (File input : members) {
             File signed = new File(input.getParentFile(), input.getName() + ".signed");
-            sign(input, signed);
-            replaceFile(signed, input);
+            try {
+                sign(input, signed);
+                replaceFile(signed, input);
+            } catch (Exception error) {
+                throw new IOException("Cannot sign or verify APK member: " + input.getName(), error);
+            }
         }
     }
 
@@ -2116,6 +2167,10 @@ final class NavigatorPatchPipeline {
         }
     }
 
+    private static String workerFailureDetail(Exception error) {
+        return error instanceof ShellWorkClient.PatchInterruptedException ? error.getMessage() : error.toString();
+    }
+
     private static void saveFailure(Context context, NavigatorPatchStore.Profile profile,
             Exception error) {
         AppEventLogger.event(context, FailureDiagnostics.format(error, profile.id, "compatibility-scan"));
@@ -2125,7 +2180,7 @@ final class NavigatorPatchPipeline {
                 NavigatorPatchStore.NOT_CHECKED,
                 clean(error.toString()));
         if (!NavigatorPatchStore.completeScanUnlessCancelled(
-                context, failure, NavigatorPatchStore.FAILED, error.toString())) {
+                context, failure, NavigatorPatchStore.FAILED, workerFailureDetail(error))) {
             NavigatorPatchStore.markCancelled(context, profile, "Check cancelled");
         }
     }

@@ -468,7 +468,7 @@ final class NavigationLogStorage {
                         && ("general".equals(reason) || "storage".equals(reason))
                         && !HudRuntimeService.isPeriodicMaintenancePaused()
                         && System.nanoTime() - lastDayReviewNanos >= previous.reviewIntervalNanos();
-                File dir = context.getNoBackupFilesDir();
+                File dir = ownsIndex(context) ? context.getNoBackupFilesDir() : null;
                 File index = dir == null ? null : new File(dir, "navigation-day-index.bin");
                 result = USAGE.refresh(roots, force, index, activeNavCaptureDay(), review,
                         failure -> logRetention(context, "storage_index_failed reason=" + reason
@@ -620,11 +620,35 @@ final class NavigationLogStorage {
                 || hasActiveDirectSessionForDay(day, activeDirectSessionsSnapshot()));
     }
 
-    //keeps this step explicit so callers can rely on one documented behavior boundary.
-    static void enforceNavCaptureRetention(Context context) {
-        if (context == null) {
-            return;
+    private static final java.util.concurrent.atomic.AtomicBoolean INDEX_CALLER_LOGGED =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static boolean ownsIndex(Context context) {
+        int uid = android.os.Process.myUid();
+        int owner = context.getApplicationInfo().uid;
+        boolean local = uid == owner && uid != 2000 && !(context instanceof ShellWorkContext);
+        if (INDEX_CALLER_LOGGED.compareAndSet(false, true)) {
+            Log.i(TAG, "storage_index pid=" + android.os.Process.myPid()
+                    + " uid=" + uid + " appUid=" + owner + " local=" + local);
         }
+        return local;
+    }
+
+    static void reconcileShellWrites(Context context, long startedAt) {
+        try {
+            if (!ownsIndex(context)) return;
+            RetentionRequest request = new RetentionRequest(context.getApplicationContext(),
+                    retentionLimitBytes(context), "shell-work", false, null);
+            request.shellDays.add(activeNavCaptureDay());
+            if (startedAt > 0) request.shellDays.add(NavCaptureStore.todayDir(startedAt));
+            scheduleNavCaptureRetention(request);
+        } catch (RuntimeException error) {
+            Log.e(TAG, "Cannot schedule shell log reconciliation", error);
+        }
+    }
+
+    static void enforceNavCaptureRetention(Context context) {
+        if (context == null || !ownsIndex(context)) return;
         if (!shouldRunRetentionNow()) {
             return;
         }
@@ -638,7 +662,8 @@ final class NavigationLogStorage {
 
     //runs an explicit user-requested retention pass without blocking the UI caller.
     static void forceNavCaptureRetention(Context context, String reason, Runnable onComplete) {
-        if (context == null) {
+        if (context == null || !ownsIndex(context)) {
+            if (onComplete != null) onComplete.run();
             return;
         }
         scheduleNavCaptureRetention(new RetentionRequest(
@@ -656,6 +681,7 @@ final class NavigationLogStorage {
         final String reason;
         final boolean force;
         final List<Runnable> completions = new ArrayList<>();
+        final java.util.Set<String> shellDays = new java.util.HashSet<>();
 
         RetentionRequest(
                 Context context,
@@ -818,12 +844,19 @@ final class NavigationLogStorage {
             return;
         }
         synchronized (RETENTION_WORKER_LOCK) {
-            if (!request.force && (retentionWorkerRunning || !retentionIntervalElapsed())) {
+            if (!request.force && request.shellDays.isEmpty()
+                    && (retentionWorkerRunning || !retentionIntervalElapsed())) {
                 return;
             }
             if (retentionWorkerRunning) {
-                if (pendingRetentionRequest != null)
+                if (pendingRetentionRequest != null) {
+                    if (!request.force) {
+                        pendingRetentionRequest.shellDays.addAll(request.shellDays);
+                        return;
+                    }
                     request.completions.addAll(pendingRetentionRequest.completions);
+                    request.shellDays.addAll(pendingRetentionRequest.shellDays);
+                }
                 pendingRetentionRequest = request;
                 return;
             }
@@ -884,7 +917,11 @@ final class NavigationLogStorage {
         }
         long started = SystemClock.elapsedRealtime();
         long cpuStarted = SystemClock.currentThreadTimeMillis();
-        List<File> roots = rootFiles(accessibleRootsLocked(request.context, !request.force));
+        List<File> roots = rootFiles(accessibleRootsLocked(request.context,
+                !request.force && request.shellDays.isEmpty()));
+        for (String day : request.shellDays) {
+            for (File root : roots) markStorageFileChanged(new File(root, day));
+        }
         NavigationStorageInventory.Snapshot usage = refreshUsage(
                 request.context, roots, request.force, request.reason);
         long visited = usage.visitedFiles;

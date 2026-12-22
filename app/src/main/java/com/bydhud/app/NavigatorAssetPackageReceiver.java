@@ -14,7 +14,8 @@ public final class NavigatorAssetPackageReceiver extends BroadcastReceiver {
         if (intent != null && !Intent.ACTION_PACKAGE_CHANGED.equals(intent.getAction())) {
             NavigatorAssetManager.onCatalogPackageChanged(context, packageName);
         }
-        NavHudLiveSender.onNavigatorPackageChanged(packageName);
+        NavHudLiveSender.onNavigatorPackageChanged(packageName,
+                intent != null && Intent.ACTION_PACKAGE_REMOVED.equals(intent.getAction()));
         StockNavigationLayout.onPackageChanged(context, packageName);
     }
 }

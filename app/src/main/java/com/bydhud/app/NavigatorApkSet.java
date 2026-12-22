@@ -260,6 +260,118 @@ final class NavigatorApkSet {
         return validateSelected(profile, candidates);
     }
 
+    // Freeze the signed input in app-private storage before reading any APK metadata.
+    static SetInfo signingInput(Context context, NavigatorPatchStore.Profile profile, File input,
+            File snapshot, String fingerprint, String signer) throws Exception {
+        File members = new File(snapshot, "members");
+        if (!members.mkdirs()) throw new IOException("Cannot stage signing input");
+        long remaining = MAX_SOURCE_BYTES;
+        for (File member : stageMembers(input)) {
+            requireFreeSpace(members, member.length());
+            File target = new File(members, member.getName());
+            copyFileBounded(member, target, remaining);
+            remaining -= target.length();
+        }
+        SetInfo verified = readDirectory(context, profile, snapshot);
+        if (!verified.fingerprint.equals(fingerprint) || !verified.signerSha256.equals(signer)) {
+            throw new IOException("Signing input differs from the authorized scan or signed baseline");
+        }
+        for (Member member : verified.members) {
+            if (!member.installName.equals(member.file.getName())) throw new IOException(
+                    "Noncanonical signing input: " + member.file.getName());
+        }
+        return verified;
+    }
+
+    private static File[] stageMembers(File directory) throws IOException {
+        File root = new File(directory, "members");
+        File[] members = root.listFiles();
+        if (!root.equals(root.getCanonicalFile()) || members == null || members.length == 0
+                || members.length > MAX_CONTAINER_ENTRIES) throw new IOException("Invalid APK member directory");
+        long bytes = 0;
+        for (File member : members) {
+            if (!member.isFile() || !member.equals(member.getCanonicalFile()) || !member.getName().endsWith(".apk"))
+                throw new IOException("Unexpected APK member: " + member.getName());
+            rejectSize(member.length());
+            bytes += member.length();
+            if (bytes > MAX_SOURCE_BYTES) throw new IOException("APK-set exceeds size limit");
+        }
+        return members;
+    }
+
+    // Compare every entry with the privately derived result. ZIP timestamps and alignment
+    // are packaging details. Only the private result is passed to the signing key.
+    static void validateIntermediate(Context context, File proposed, File derived, SetInfo source) throws IOException {
+        Set<String> names = new HashSet<>();
+        for (Member member : source.members) names.add(member.installName);
+        validateIntermediateMembers(proposed, derived, source.packageName, names);
+        File base = new File(derived, "members/base.apk");
+        PackageInfo info = context.getPackageManager().getPackageArchiveInfo(base.getPath(), 0);
+        if (info == null) throw new IOException("PackageManager could not read unsigned base.apk metadata");
+        if (info.getLongVersionCode() != source.versionCode
+                || !source.versionName.equals(info.versionName == null ? "" : info.versionName))
+            throw new IOException("Unsigned base.apk version mismatch");
+    }
+
+    static void validateIntermediateMembers(File proposed, File derived, String packageName,
+            Set<String> members) throws IOException {
+        Set<String> missing = new HashSet<>(members);
+        if (stageMembers(derived).length != members.size()) throw new IOException("Derived APK set changed");
+        for (File file : stageMembers(proposed)) {
+            if (!missing.remove(file.getName())) throw new IOException("Unexpected APK: " + file.getName());
+            File expected = new File(new File(derived, "members"), file.getName());
+            try {
+                verifyIntermediateMember(expected, file, packageName, file.getName());
+            } catch (IOException error) {
+                throw new IOException("Intermediate APK validation failed: " + file.getName(), error);
+            }
+        }
+        if (!missing.isEmpty()) throw new IOException("Missing APK members: " + missing);
+    }
+
+    static void verifyIntermediateMember(File expected, File proposed, String packageName,
+            String installName) throws IOException {
+        ManifestInfo manifest = readManifest(expected);
+        if (!packageName.equals(manifest.packageName) || !canonicalName(manifest).equals(installName))
+            throw new IOException("Intermediate package or split mismatch");
+        validateDexLimits(expected);
+        try (ZipFile trusted = new ZipFile(expected); ZipFile candidate = new ZipFile(proposed)) {
+            if (trusted.size() != candidate.size()) throw new IOException("ZIP entry count differs");
+            Set<String> seen = new HashSet<>();
+            long remaining = MAX_EXPANDED_BYTES;
+            byte[] buffer = new byte[64 * 1024];
+            java.util.Enumeration<? extends ZipEntry> entries = candidate.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                ZipEntry original = trusted.getEntry(name);
+                if (original == null || !seen.add(name) || original.getSize() != entry.getSize()
+                        || entry.getSize() < 0 || entry.getSize() > remaining) {
+                    throw new IOException("Unexpected ZIP entry: " + name);
+                }
+                remaining -= entry.getSize();
+                if (!Arrays.equals(entryDigest(candidate, entry, buffer), entryDigest(trusted, original, buffer)))
+                    throw new IOException("Unexpected APK content: " + name);
+            }
+        }
+    }
+
+    private static byte[] entryDigest(ZipFile zip, ZipEntry entry, byte[] buffer) throws IOException {
+        MessageDigest digest;
+        try { digest = MessageDigest.getInstance("SHA-256"); }
+        catch (java.security.NoSuchAlgorithmException error) { throw new IOException(error); }
+        long left = entry.getSize();
+        try (InputStream in = zip.getInputStream(entry)) {
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                if ((left -= n) < 0) throw new IOException("Expanded entry too large: " + entry.getName());
+                digest.update(buffer, 0, n);
+            }
+        }
+        if (left != 0) throw new IOException("Truncated entry: " + entry.getName());
+        return digest.digest();
+    }
+
     static List<File> memberFiles(File directory) throws IOException {
         File membersDirectory = new File(directory, "members");
         File[] files = membersDirectory.listFiles((file, name) ->
@@ -505,8 +617,13 @@ final class NavigatorApkSet {
         rejectSize(file.length());
         PackageInfo info = context.getPackageManager().getPackageArchiveInfo(
                 file.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
-        if (info == null) throw new IOException("AndroidManifest could not be parsed");
-        ManifestInfo manifest = readManifest(file);
+        if (info == null) throw new IOException("PackageManager could not read signed APK metadata: " + file.getName());
+        ManifestInfo manifest;
+        try {
+            manifest = readManifest(file);
+        } catch (IOException error) {
+            throw new IOException("Cannot read signed APK manifest: " + file.getName(), error);
+        }
         if (!info.packageName.equals(manifest.packageName)) {
             throw new IOException("APK manifest package mismatch");
         }
@@ -519,7 +636,7 @@ final class NavigatorApkSet {
             throw new StorageException("Cannot read APK for signature verification", error);
         }
         if (!verified.isVerified() || verified.getSignerCertificates().size() != 1) {
-            throw new IOException("APK signature verification failed");
+            throw new IOException("APK signature verification failed: " + file.getName() + " " + verified.getErrors());
         }
         String signer = NavigatorSigningKey.archiveCertificateSha256(
                 verified.getSignerCertificates());

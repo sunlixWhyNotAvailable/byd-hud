@@ -223,6 +223,7 @@ final class NavigatorPatchReportStore {
             drainPendingLocked();
             mutate(context, operationId, report -> {
                 long now = System.currentTimeMillis();
+                if (isTerminal(report.optString("status"))) return;
                 report.getJSONArray("stages").put(event("TERMINAL", terminal, reason, null));
                 report.put("currentStage", "TERMINAL")
                         .put("status", terminal)

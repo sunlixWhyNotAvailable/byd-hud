@@ -277,6 +277,17 @@ final class WazeCaptureDebugWriter {
         handler = new Handler(thread.getLooper());
     }
 
+    static void finishShellEvents() {
+        WazeCaptureDebugWriter writer;
+        synchronized (INSTANCE_LOCK) { writer = instance; }
+        try {
+            if (writer != null && !writer.awaitCheckpoint(2_000L))
+                android.util.Log.w("BYDHUD_SHELL_WORK", "Event checkpoint incomplete");
+        } catch (RuntimeException error) {
+            android.util.Log.w("BYDHUD_SHELL_WORK", "Event checkpoint failed", error);
+        }
+    }
+
     static WazeCaptureDebugWriter get() {
         synchronized (INSTANCE_LOCK) {
             if (instance == null) {

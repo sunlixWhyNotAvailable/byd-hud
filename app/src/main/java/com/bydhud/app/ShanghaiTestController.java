@@ -538,7 +538,12 @@ final class ShanghaiTestController {
             run.outputSuspended = true;
             if (run.cancelled) { finish(run); return; }
             run.instrumentSuspendAttempted = true;
-            InstrumentProxyManager.get(context).suspendForShanghai();
+            try {
+                InstrumentProxyManager.get(context).suspendForShanghai();
+            } catch (Exception error) {
+                fail(run, "OUTPUT_SUSPEND_FAILED", FailureDiagnostics.format(error, "shanghai", "suspend-before-gps"));
+                return;
+            }
             if (run.cancelled) { finish(run); return; }
             run.job = ShellWorkClient.prepare(context, "shanghai", run.id, new JSONObject()
                     .put("id", run.id).put("day", run.day).put("evidence", run.directory.getPath()));

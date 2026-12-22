@@ -146,10 +146,15 @@ final class AppEventLogger {
             }
         }
         if (requestRetention && anyWritten) {
+            if (context instanceof ShellWorkContext && SHELL_WRITER_LOGGED.compareAndSet(false, true))
+                Log.i(TAG, "app_event shell writer pid=" + android.os.Process.myPid() + " uid=" + android.os.Process.myUid());
             NavigationLogStorage.enforceNavCaptureRetention(context);
         }
         return allWritten;
     }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean SHELL_WRITER_LOGGED =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     private static final class BatchAppend {
         final File file;

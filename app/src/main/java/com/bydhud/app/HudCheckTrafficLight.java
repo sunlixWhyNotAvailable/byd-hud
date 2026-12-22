@@ -77,32 +77,67 @@ final class HudCheckTrafficLight {
         }
     }
 
-    /** Owned by the proxy's operation lock; state changes surround the actual vendor writes. */
+    // A missing OEM list means unknown support. Never infer rejection from a return code alone.
+    static int missing(java.util.Set<?> features, int... selectors) {
+        if (features != null) {
+            for (int fid : selectors) if (!features.contains(fid)) return fid;
+        }
+        return 0;
+    }
+
+    /** App-side Binder uncertainty. An empty replacement proxy cannot clear a retired writer. */
+    static final class Dispatches {
+        static final int MANEUVER = 0, CRUISE = 1, MANUAL = 2;
+        private final java.util.List<java.util.Set<Long>> owners = java.util.Arrays.asList(
+                new java.util.HashSet<>(), new java.util.HashSet<>(), new java.util.HashSet<>());
+
+        boolean begin(int mode, long generation) {
+            return owners.get(mode).add(generation);
+        }
+
+        void rejected(int mode, long generation, boolean firstDispatch) {
+            if (firstDispatch) owners.get(mode).remove(generation);
+        }
+
+        boolean anyLive() { return !owners.get(MANEUVER).isEmpty() || !owners.get(CRUISE).isEmpty(); }
+        boolean currentLive(long generation) {
+            return owners.get(MANEUVER).contains(generation) || owners.get(CRUISE).contains(generation);
+        }
+
+        void manualCleared(long generation) {
+            owners.get(MANUAL).remove(generation);
+        }
+
+        void cleared(long generation, boolean includeManual) {
+            owners.get(MANEUVER).remove(generation);
+            owners.get(CRUISE).remove(generation);
+            if (includeManual) manualCleared(generation);
+        }
+
+        void requireClean() throws java.io.IOException {
+            for (int mode = 0; mode < owners.size(); mode++) {
+                if (owners.get(mode).isEmpty()) continue;
+                String group = mode == MANEUVER ? "maneuver" : mode == CRUISE ? "cruise" : "manual";
+                throw new java.io.IOException("stage=suspend-before-gps mode=" + group
+                        + " cleanup unconfirmed for retired proxy generation=" + owners.get(mode));
+            }
+        }
+    }
+
+    /** Access under the proxy operation lock. Distance is the last, independent group. */
     static final class Output {
-        private boolean owned;
+        static final int DISTANCE = INTERSECTION_COUNT;
+        private int pending;
         private boolean initialized;
 
-        boolean isOwned() { return owned; }
+        boolean isOwned() { return pending != 0; }
+        boolean needsClear(int group) { return (pending & (1 << group)) != 0; }
+        boolean needsSetup() { return !initialized; }
+        void initialized(boolean success) { initialized = success; }
 
-        boolean write(int sample, java.util.function.BiFunction<Boolean, int[], Boolean> writer) {
-            boolean full = !initialized || sample == CLEAR;
-            if (sample == CLEAR) initialized = false;
-            else owned = true; // A partial write or exception still requires cleanup.
-            boolean success = writer.apply(full, sample == CLEAR ? clearValues() : valuesForSample(sample));
-            if (success) {
-                if (sample == CLEAR) owned = false;
-                else initialized = true;
-            }
-            return success;
-        }
-
-        boolean clearIfOwned(boolean suspended, java.util.function.BooleanSupplier clear) {
-            if (!owned || suspended) return true;
-            initialized = false;
-            boolean success = clear.getAsBoolean();
-            if (success) owned = false;
-            return success;
-        }
+        // Mark at dispatch. A thrown call or a lost acknowledgement can leave a partial write.
+        void dispatched(int group) { pending |= 1 << group; }
+        void cleared(int group) { pending &= ~(1 << group); }
     }
 
     private static int[] values(int state, int description, int direction, int countdown) {

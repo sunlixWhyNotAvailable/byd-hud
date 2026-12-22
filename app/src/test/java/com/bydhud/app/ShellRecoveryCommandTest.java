@@ -14,6 +14,20 @@ import org.junit.rules.TemporaryFolder;
 public final class ShellRecoveryCommandTest {
     @Rule public final TemporaryFolder files = new TemporaryFolder();
 
+    @Test public void onlyConsecutiveMinuteFailuresExtendRecoveryUntilWakeOrChange() {
+        ShellRecoveryCommand.RetrySchedule schedule = new ShellRecoveryCommand.RetrySchedule();
+        for (long delay : new long[]{2000, 5000, 10000, 30000, 60000, 60000, 60000, 300000}) {
+            org.junit.Assert.assertEquals(delay, schedule.nextDelay("Failed transaction (2147483646)"));
+        }
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay(""));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
+        schedule.reset();
+        assertTrue(schedule.immediate());
+        org.junit.Assert.assertEquals(2000, schedule.nextDelay("timeout"));
+    }
+
     @Test public void realCommandExitIsLoggedAndAdmitsTheNextCommand() throws Exception {
         LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
         File output = files.newFile();
@@ -52,10 +66,12 @@ public final class ShellRecoveryCommandTest {
         LinkedBlockingQueue<String> failures = new LinkedBlockingQueue<>();
         ProcessBuilder invalidJava = new ProcessBuilder(new File(System.getProperty("java.home"),
                 "bin/" + (isWindows() ? "java.exe" : "java")).getPath(), "--bydhud-invalid-option")
-                .redirectErrorStream(true).redirectOutput(files.newFile());
+                .redirectErrorStream(true);
         try (ShellRecoveryCommand owner = new ShellRecoveryCommand(10_000L, events::add, failures::add)) {
             assertTrue(owner.start(invalidJava));
-            assertTrue(awaitExit(events).contains("exited exitCode=1 reason=completed"));
+            String exit = awaitExit(events);
+            assertTrue(exit.contains("exited exitCode=1 reason=completed"));
+            assertTrue(exit.contains("--bydhud-invalid-option"));
             String failure = failures.poll(5, TimeUnit.SECONDS);
             assertTrue(failure != null && failure.contains("exitCode=1")
                     && failure.contains("--bydhud-invalid-option"));

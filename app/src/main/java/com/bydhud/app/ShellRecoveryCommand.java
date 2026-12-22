@@ -26,11 +26,39 @@ final class ShellRecoveryCommand implements AutoCloseable {
         this.failureObserver = failureObserver;
     }
 
-    synchronized boolean start(ProcessBuilder builder) throws IOException {
+    // Only a completed attempt can contribute to the minute-level failure streak.
+    static final class RetrySchedule {
+        private static final long[] DELAYS = {2_000L, 5_000L, 10_000L, 30_000L, 60_000L};
+        private int step;
+        private String previous = "";
+        private int minuteFailures;
+
+        void reset() {
+            step = minuteFailures = 0;
+            previous = "";
+        }
+
+        boolean immediate() { return step == 0; }
+
+        long nextDelay(String failure) {
+            if (step < DELAYS.length) return DELAYS[step++];
+            if (!previous.equals(failure)) minuteFailures = 0;
+            previous = failure;
+            if (failure.isEmpty()) minuteFailures = 0;
+            else minuteFailures++;
+            return minuteFailures >= 3 ? 300_000L : 60_000L;
+        }
+    }
+
+    boolean start(ProcessBuilder builder) throws IOException {
+        return start(builder, ignored -> { });
+    }
+
+    synchronized boolean start(ProcessBuilder builder, Consumer<String> completed) throws IOException {
         if (closed || running != null) return false;
         Attempt attempt = new Attempt(++sequence, builder.start(), builder.command().toString());
         running = attempt;
-        Thread monitor = new Thread(() -> monitor(attempt), "shell-recovery-command");
+        Thread monitor = new Thread(() -> monitor(attempt, completed), "shell-recovery-command");
         monitor.setDaemon(true);
         monitor.start();
         if (sameExits == 0) log(attempt, "started timeoutMs=" + timeoutMs);
@@ -48,7 +76,10 @@ final class ShellRecoveryCommand implements AutoCloseable {
         cancel("runtime_stopped");
     }
 
-    private void monitor(Attempt attempt) {
+    private void monitor(Attempt attempt, Consumer<String> completed) {
+        Thread reader = new Thread(attempt::readOutput, "shell-recovery-output");
+        reader.setDaemon(true);
+        reader.start();
         boolean interrupted = false;
         try {
             if (!attempt.process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
@@ -62,23 +93,32 @@ final class ShellRecoveryCommand implements AutoCloseable {
         for (;;) {
             try {
                 int exitCode = attempt.process.waitFor();
+                reader.join(1_000L);
+                String output = attempt.output;
+                String exit = "exited exitCode=" + exitCode + " reason=" + attempt.reason;
+                String detail = output.isEmpty() ? exit : exit + " output=" + output;
+                boolean cancelled = "client_connected".equals(attempt.reason)
+                        || "runtime_stopped".equals(attempt.reason);
+                boolean failed = !cancelled && (exitCode != 0 || !"completed".equals(attempt.reason));
+                int repeats;
+                int previousCount = 0;
                 synchronized (this) {
                     if (running == attempt) running = null;
-                }
-                String exit = "exited exitCode=" + exitCode + " reason=" + attempt.reason;
-                int repeats;
-                synchronized (this) {
-                    if (!lastExit.equals(exit)) { lastExit = exit; sameExits = 0; }
+                    if (!lastExit.equals(detail)) {
+                        previousCount = sameExits;
+                        lastExit = detail;
+                        sameExits = 0;
+                    }
                     repeats = ++sameExits;
                 }
-                if (exitCode == 0 || repeats == 1 || repeats % 10 == 0)
-                    log(attempt, exit + " count=" + repeats);
-                if ((exitCode != 0 || "timeout".equals(attempt.reason))
-                        && !"client_connected".equals(attempt.reason) && !"runtime_stopped".equals(attempt.reason)) {
-                    try { failureObserver.accept("attempt=" + attempt.id + " exitCode=" + exitCode
-                            + " reason=" + attempt.reason + " command=" + attempt.command); }
+                if (previousCount > 1) log(attempt, "previous_exit_count=" + previousCount);
+                if (repeats == 1 || (exitCode == 0 && !failed) || repeats % 10 == 0)
+                    log(attempt, (repeats == 1 ? detail : exit) + " count=" + repeats);
+                if (failed && repeats == 1) {
+                    try { failureObserver.accept("attempt=" + attempt.id + " " + detail + " command=" + attempt.command); }
                     catch (RuntimeException error) { log(attempt, "failure_observer_error=" + error); }
                 }
+                completed.accept(failed ? detail : "");
                 break;
             } catch (InterruptedException error) {
                 interrupted = true;
@@ -124,6 +164,26 @@ final class ShellRecoveryCommand implements AutoCloseable {
         final String command;
         final long started = System.nanoTime();
         volatile String reason = "completed";
+        volatile String output = "output drain timed out";
+
+        // Drain while the process runs, so a full pipe cannot block process exit.
+        void readOutput() {
+            java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+            boolean truncated = false;
+            String error = "";
+            try (java.io.InputStream input = process.getInputStream()) {
+                byte[] buffer = new byte[4096];
+                for (int count; (count = input.read(buffer)) != -1;) {
+                    int kept = Math.min(count, 65536 - bytes.size());
+                    bytes.write(buffer, 0, kept);
+                    truncated |= kept < count;
+                }
+            } catch (IOException failure) {
+                error = " output_read_failed=" + failure;
+            }
+            output = new String(bytes.toByteArray(), java.nio.charset.StandardCharsets.UTF_8).trim()
+                    + (truncated ? " [truncated at 65536 bytes]" : "") + error;
+        }
 
         Attempt(long id, Process process, String command) {
             this.id = id;

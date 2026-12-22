@@ -224,12 +224,20 @@ final class VehicleTbtPublisher {
         return ukrainian ? "очікування" : "waiting";
     }
 
-    VehicleTbtPublisher(Context context, Handler ownerHandler) {
+    private final java.util.function.BiPredicate<String, Long> currentDirectSession;
+    private boolean directReplayBlocked;
+
+    VehicleTbtPublisher(Context context, Handler ownerHandler,
+            java.util.function.BiPredicate<String, Long> currentDirectSession) {
+        this.currentDirectSession = currentDirectSession;
         this.context = context.getApplicationContext();
         this.ownerHandler = ownerHandler;
         this.instrument = InstrumentProxyManager.get(this.context);
-        this.instrument.addReadyListener(
-                () -> this.ownerHandler.post(this::replayInstrumentState));
+        this.instrument.addReadyListener(() -> {
+            // The Shanghai handoff publishes ready synchronously while the gate is closed.
+            // Its resume callback restores both writers after release, using the latest route.
+            if (!ShanghaiOutputGate.isSuspended()) this.ownerHandler.post(this::replayInstrumentState);
+        });
         this.instrument.addUnavailableListener(reason -> this.ownerHandler.post(
                 () -> handleInstrumentUnavailable(reason)));
     }
@@ -328,7 +336,9 @@ final class VehicleTbtPublisher {
                 sendTerminalGuidanceClear(replaced);
                 sendAmapTerminal(replaced);
                 ownerGeneration = generation;
+                directReplayBlocked = false;
                 ++routeToken;
+                hasInstrumentGuidance = false;
                 resetNativeEtaState("route-generation-replaced");
                 resetAmapEndpointForFreshSession("route-generation-replaced");
                 resolveAmapReceiver("route-generation-replaced", false, false);
@@ -369,6 +379,7 @@ final class VehicleTbtPublisher {
         resolveAmapReceiver("route-start", false, false);
         ownerPackage = owner;
         ownerGeneration = generation;
+        directReplayBlocked = false;
         routeActive = true;
         captureRouteManeuverCompatibilityProfile(reason);
         instrument.setOutputDemand(true, "route:" + sourceForOwner(owner));
@@ -423,6 +434,7 @@ final class VehicleTbtPublisher {
         }
         ownerPackage = successor;
         ownerGeneration = successorGeneration;
+        directReplayBlocked = false;
         ownerHasHudPriority = successorHasHudPriority;
         instrument.setOutputDemand(true, "handoff:" + sourceForOwner(successor));
         ++routeToken;
@@ -490,10 +502,16 @@ final class VehicleTbtPublisher {
             beginRoute(packageName, generation, false, false);
         }
         if (!routeActive || !matches(packageName, generation)) return;
+        boolean sourceRestored = directReplayBlocked;
+        directReplayBlocked = false;
         latestManualState = null;
         boolean hasGuidance = frame.hasGuidance();
         if (hasGuidance) handoffPendingInstrumentRecovery = false;
         Trace trace = directTrace(frame, reason);
+        if (sourceRestored && hasInstrumentStatus && lastInstrumentStatus == STATUS_ACTIVE
+                && !alreadyActivated(packageName)) {
+            sendStatus(STATUS_ACTIVE, trace);
+        }
         lastGuidanceHasAmapFallback = true;
         if (hasGuidance || trace.hudOptions != null) sendInstrumentFrame(trace);
         NativeEtaSnapshot etaSnapshot = updateNativeEta(frame, trace, reason);
@@ -1911,11 +1929,36 @@ final class VehicleTbtPublisher {
         hasLastAmapSemantic = false;
     }
 
+    void invalidateDirectReplay(String owner, String reason) {
+        if (!routeActive || !isDirectOwner(owner) || !ownerPackage.equals(owner)) return;
+        ++routeToken;
+        directReplayBlocked = true;
+        stopStatusWatch(reason);
+        invalidateAmapSession(reason);
+        dropReplacedGuidance(owner, reason);
+        log("tbt_replay_invalidated owner=" + owner + " generation=" + ownerGeneration + " reason=" + reason);
+    }
+
+    // A current cluster route keeps its activation while its first frame replaces the lost Surface.
+    void dropReplacedGuidance(String owner, String reason) {
+        if (!routeActive || !isDirectOwner(owner) || !ownerPackage.equals(owner)) return;
+        resetNativeEtaState(reason);
+        resetGuidanceDedup();
+        hasInstrumentGuidance = false;
+        lastGuidanceHasAmapFallback = false;
+    }
+
+    private boolean canReplayRoute() {
+        return routeActive && !ShanghaiOutputGate.isSuspended()
+                && (!isDirectOwner(ownerPackage) || (!directReplayBlocked
+                        && currentDirectSession.test(ownerPackage, ownerGeneration)));
+    }
+
     private void replayCurrentRouteState(String reason) {
         if (hudCheckTransitionPending) return;
-        if (!routeActive || amapTransitionPending) return;
+        if (!canReplayRoute() || amapTransitionPending) return;
         if (restartDenzaAfterRecovery(reason)) return;
-        if (hasInstrumentStatus) {
+        if (hasInstrumentStatus && (latestManualState != null || latestNativeEtaFrame != null)) {
             sendStatus(lastInstrumentStatus,
                     trace(ownerPackage, ownerGeneration, reason,
                             latestNativeEtaFrame, latestManualState));
@@ -2181,7 +2224,9 @@ final class VehicleTbtPublisher {
         long token = routeToken;
         HudCheckState sample = latestHudCheck;
         instrument.sendHudCheckTrafficLight(index, reason, result -> ownerHandler.post(() -> {
-            int outcome = successfulCheckResult(result) ? 1 : -1;
+            boolean alreadyClear = index < 0 && result != null && result.available && !result.intentionallySkipped
+                    && result.error.isEmpty() && result.operations.isEmpty();
+            int outcome = alreadyClear || successfulCheckResult(result) ? 1 : -1;
             String outcomeReason = checkResultReason(result);
             if (routeActive && token == routeToken && sample != null) {
                 recordHudCheck(sample, "Instrument-light", outcome, outcomeReason);
@@ -2231,12 +2276,18 @@ final class VehicleTbtPublisher {
         replayInstrumentStateSelected();
     }
 
+    private boolean alreadyActivated(String owner) {
+        return ownerHasHudPriority && isDirectOwner(owner)
+                && lastInstrumentStatus == STATUS_ACTIVE && activeStatusProxy >= 0
+                && activeStatusProxy == instrument.navigationStatusGeneration(false);
+    }
+
     private void replayInstrumentStateSelected() {
         if (hudCheckTransitionPending) return;
         if (hudCheckLightOwned && hudCheckLightIndex < 0) {
             publishHudCheckLight(-1, "hud-check-ready-clear", true);
         }
-        if (!routeActive) return;
+        if (!canReplayRoute()) return;
         if (MANUAL_OWNER.equals(ownerPackage) && HudCheckChannelPolicy.isolated(hudCheckOutput)
                 && !hudCheckOutput.usesInstrument() && !hudCheckOutput.usesClusterDebug()) return;
         if (restartDenzaAfterRecovery("proxy-ready")) return;
@@ -2272,10 +2323,7 @@ final class VehicleTbtPublisher {
         trace.hudCheck = latestHudCheck;
         // A start or promotion may have queued status after the handshake but before
         // this callback. Still replay guidance, without sending a second activation.
-        boolean alreadyActivated = ownerHasHudPriority && isDirectOwner(owner)
-                && lastInstrumentStatus == STATUS_ACTIVE && activeStatusProxy >= 0
-                && activeStatusProxy == instrument.navigationStatusGeneration(false);
-        if (hasInstrumentStatus && !alreadyActivated) {
+        if (hasInstrumentStatus && !alreadyActivated(owner)) {
             sendStatus(lastInstrumentStatus, trace);
         }
         if (hasInstrumentGuidance) {

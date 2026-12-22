@@ -113,7 +113,7 @@ final class InstrumentProxyManager {
     private PendingTrafficLight deferredTrafficLight;
     private boolean liveLightClearPending;
     private ResultCallback liveLightClearCallback;
-    private long liveLightWriteGeneration = -1L;
+    private final HudCheckTrafficLight.Dispatches lightDispatches = new HudCheckTrafficLight.Dispatches();
     private boolean trafficLightScheduled;
     private boolean trafficLightBarrierActive;
     private long trafficLightBarrierToken;
@@ -393,7 +393,10 @@ final class InstrumentProxyManager {
             outputRetry.cancel();
             if (state == State.READY && proxy != null && proxyBinder != null
                     && proxyBinder.isBinderAlive()) {
-                if (shanghaiHelperAcknowledged) return;
+                if (shanghaiHelperAcknowledged) {
+                    lightDispatches.requireClean();
+                    return;
+                }
                 current = proxy;
                 requestGeneration = generation;
             } else if (state == State.STARTING) {
@@ -407,10 +410,7 @@ final class InstrumentProxyManager {
                 launchToken = "";
                 startStage = "shanghai-suspended";
                 unregisterHandoffReceiver();
-                shanghaiHelperAcknowledged = true;
                 lock.notifyAll();
-            } else {
-                shanghaiHelperAcknowledged = true;
             }
         }
         if (starting != null) shutdownCandidate(starting, requestGeneration);
@@ -418,6 +418,10 @@ final class InstrumentProxyManager {
         if (current == null) {
             if (!runShanghaiCleanup()) {
                 throw new IOException("Instrument helper cleanup could not be confirmed");
+            }
+            synchronized (lock) {
+                lightDispatches.requireClean();
+                shanghaiHelperAcknowledged = true;
             }
             return;
         }
@@ -427,13 +431,24 @@ final class InstrumentProxyManager {
         Bundle result = runShanghaiTransition(
                 () -> active.suspendOutput(activeGeneration), "suspend");
         String error = InstrumentProxyContract.error(result);
-        if (!error.isEmpty()) throw new IOException(error);
-        synchronized (lock) {
-            if (shanghaiSuspended && proxy == active && generation == activeGeneration) {
-                shanghaiHelperAcknowledged = true;
-                navigationOutputReady = false;
-                lock.notifyAll();
+        if (!error.isEmpty() || InstrumentProxyContract.intentionallySkipped(result)) {
+            StringBuilder detail = new StringBuilder("stage=suspend-before-gps ").append(error)
+                    .append(InstrumentProxyContract.skipReason(result));
+            for (InstrumentProxyContract.Operation op : InstrumentProxyContract.operations(result)) {
+                if (op.result == 0 && op.error.isEmpty()) continue;
+                detail.append(" [").append(op.name).append(" code=").append(op.result)
+                        .append(" cause=").append(op.error).append(']');
             }
+            throw new IOException(detail.toString());
+        }
+        synchronized (lock) {
+            if (!shanghaiSuspended || proxy != active || generation != activeGeneration)
+                throw new IOException("Instrument proxy changed during Shanghai handoff");
+            lightDispatches.cleared(activeGeneration, true);
+            lightDispatches.requireClean();
+            shanghaiHelperAcknowledged = true;
+            navigationOutputReady = false;
+            lock.notifyAll();
         }
     }
 
@@ -999,10 +1014,10 @@ final class InstrumentProxyManager {
     private Bundle clearDispatchedManeuverLight(IInstrumentNavigationProxy current,
             long currentGeneration) throws RemoteException {
         synchronized (lock) {
-            if (liveLightWriteGeneration < 0) {
+            if (!lightDispatches.anyLive()) {
                 return InstrumentProxyContract.operationResult(Collections.emptyList(), "");
             }
-            if (currentGeneration != liveLightWriteGeneration) {
+            if (!lightDispatches.currentLive(currentGeneration)) {
                 return InstrumentProxyContract.operationResult(Collections.emptyList(),
                         "cleanup of retired traffic-light ownership is unconfirmed",
                         true, "retired_live_light_generation");
@@ -1027,7 +1042,7 @@ final class InstrumentProxyManager {
         if (cleared != null && InstrumentProxyContract.error(cleared).isEmpty()
                 && !InstrumentProxyContract.intentionallySkipped(cleared)) {
             synchronized (lock) {
-                if (liveLightWriteGeneration == currentGeneration) liveLightWriteGeneration = -1;
+                lightDispatches.cleared(currentGeneration, false);
             }
         }
         return cleared;
@@ -1043,7 +1058,7 @@ final class InstrumentProxyManager {
     }
 
     private void enqueueTrafficLight(PendingTrafficLight next) {
-        if (!(next.live != null && next.live.length == 9
+        if (next.live != null && !(next.live.length == 9
                 ? cruiseLightCapabilityAvailable() : trafficLightCapabilityAvailable())) {
             deliver(next.callback, Result.unavailable("traffic-light capability unavailable"));
             return;
@@ -1088,6 +1103,12 @@ final class InstrumentProxyManager {
     private boolean cruiseLightCapabilityAvailable() {
         synchronized (lock) {
             return state == State.READY && proxy != null && cruiseLightCapable;
+        }
+    }
+
+    boolean liveLightDispatched() {
+        synchronized (lock) {
+            return lightDispatches.currentLive(generation);
         }
     }
 
@@ -1146,8 +1167,14 @@ final class InstrumentProxyManager {
         }
         executeCall("traffic_light_clear:" + safe(reason),
                 result -> finishTrafficLightClear(requestToken, result),
-                (current, currentGeneration) -> current.sendHudCheckTrafficLight(
-                        currentGeneration, HudCheckTrafficLight.CLEAR));
+                (current, currentGeneration) -> {
+                    Bundle result = current.sendHudCheckTrafficLight(currentGeneration, HudCheckTrafficLight.CLEAR);
+                    if (InstrumentProxyContract.error(result).isEmpty()
+                            && !InstrumentProxyContract.intentionallySkipped(result)) {
+                        synchronized (lock) { lightDispatches.manualCleared(currentGeneration); }
+                    }
+                    return result;
+                });
     }
 
     private void finishTrafficLightClear(long requestToken, Result result) {
@@ -1184,33 +1211,29 @@ final class InstrumentProxyManager {
         }
         if (request == null) return;
         executeCall("traffic_light:" + request.reason, request.callback,
-                (current, currentGeneration) -> request.live == null
-                        ? current.sendHudCheckTrafficLight(currentGeneration, request.sampleIndex)
-                        : dispatchLiveManeuverLight(current, currentGeneration, request));
+                (current, currentGeneration) -> dispatchTrafficLight(current, currentGeneration, request));
     }
 
-    private Bundle dispatchLiveManeuverLight(IInstrumentNavigationProxy current,
+    private Bundle dispatchTrafficLight(IInstrumentNavigationProxy current,
             long currentGeneration, PendingTrafficLight request) throws RemoteException {
-        final long previousOwnership;
+        final boolean firstDispatch;
+        int mode = request.live == null ? HudCheckTrafficLight.Dispatches.MANUAL
+                : request.live.length == 9 ? HudCheckTrafficLight.Dispatches.CRUISE
+                : HudCheckTrafficLight.Dispatches.MANEUVER;
         synchronized (lock) {
-            if (request.generation != currentGeneration || proxy != current || generation != currentGeneration) {
+            if ((request.live != null && request.generation != currentGeneration)
+                    || proxy != current || generation != currentGeneration || shanghaiSuspended) {
                 return InstrumentProxyContract.operationResult(Collections.emptyList(),
                         "", true, "stale_live_light_generation");
             }
-            previousOwnership = liveLightWriteGeneration;
-            liveLightWriteGeneration = currentGeneration;
+            firstDispatch = lightDispatches.begin(mode, currentGeneration);
         }
-        Bundle result = request.live.length == 9
-                ? current.sendLiveCruiseLights(currentGeneration, request.live)
+        Bundle result = request.live == null ? current.sendHudCheckTrafficLight(currentGeneration, request.sampleIndex)
+                : request.live.length == 9 ? current.sendLiveCruiseLights(currentGeneration, request.live)
                 : current.sendLiveManeuverLight(currentGeneration,
                         request.live[0], request.live[1], request.live[2]);
         if (result != null && InstrumentProxyContract.operations(result).isEmpty()) {
-            // A rejection before Bodywork does not replace an earlier, possibly dirty generation.
-            synchronized (lock) {
-                if (liveLightWriteGeneration == currentGeneration) {
-                    liveLightWriteGeneration = previousOwnership;
-                }
-            }
+            synchronized (lock) { lightDispatches.rejected(mode, currentGeneration, firstDispatch); }
         }
         return result;
     }
@@ -1613,7 +1636,7 @@ final class InstrumentProxyManager {
                             : "traffic_light:live-cruise".equals(operation)
                                 ? cruiseLightCapable : trafficLightCapable);
             } else if (isTrafficLightOperation(operation)) {
-                outputReady = navigationOutputReady && directFidCapable && trafficLightCapable;
+                outputReady = state == State.READY && clusterDebugOutputReady; // Independent of Instrument FID/SDK.
             } else {
                 outputReady = navigationOutputReady || operation.startsWith("native_speed:")
                         || (("vehicle_power".equals(operation) || "naviauto_layout".equals(operation))
@@ -2241,7 +2264,11 @@ final class InstrumentProxyManager {
                 lock.notifyAll();
             }
         }
-        worker.execute(() -> clearStartupDiagnostic(connectedIdentity));
+        worker.execute(() -> {
+            clearStartupDiagnostic(connectedIdentity);
+            NavigationLogStorage.reconcileShellWrites(context, 0L);
+            if (ShellRuntimeSession.mayRestore(context)) NavigatorPatchWorkerClient.restore(context);
+        });
         LogcatRecorder.recoverShellCapture(context);
         if (outputReady || clusterDebugReady) notifyReadyListeners();
         signalShellRecovery();

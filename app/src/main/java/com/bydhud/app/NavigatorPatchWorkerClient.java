@@ -165,14 +165,9 @@ final class NavigatorPatchWorkerClient {
             if (input == null || input.optString("operation").isEmpty())
                 throw new IOException("Saved patch worker operation identity is missing");
             if (!state.operationToken.equals(input.optString("operation"))) return false;
-            try {
-                return !ShellWorkClient.terminal(ShellWorkClient.state(context,
-                        new File(path)).optString("state"));
-            } catch (IOException unavailable) {
-                AppEventLogger.event(context,
-                        FailureDiagnostics.format(unavailable, state.operationToken, "patch-pending-state"));
-                return true;
-            }
+            // Even a finished helper must be consumed before the installer can call this
+            // an abandoned transaction. restore() reattaches to this exact operation.
+            return true;
         } catch (Exception unavailable) {
             AppEventLogger.event(context,
                     FailureDiagnostics.format(unavailable, state.operationToken, "patch-pending-expectation"));
@@ -189,28 +184,49 @@ final class NavigatorPatchWorkerClient {
                     NavigatorPatchStore.operation(context, profile);
             if (!operation.busy() || NavigatorPatchStore.READY_TO_INSTALL.equals(operation.phase)) continue;
             int startedBoot = NavigatorPatchStore.operationBoot(context, profile);
-            if (startedBoot == boot) continue;
+            if (startedBoot == boot && ShellRuntimeSession.mayRestore(context)) continue;
             String path = ShellRuntimeSession.prefs(context).getString("patch_" + profile.id, "");
+            String primaryFailure = "";
+            boolean cancelled = false;
+            String interruption = "";
             if (!path.isEmpty()) {
                 try {
                     org.json.JSONObject expected = ShellWorkClient.expected(context, new File(path));
                     org.json.JSONObject input = expected.optJSONObject("input");
-                    if (input != null && operation.operationToken.equals(input.optString("operation"))
-                            && expected.optInt("boot", -1) == boot) {
-                        NavigatorPatchStore.setOperationBoot(context, profile, boot);
-                        continue;
+                    boolean matches = input != null && operation.operationToken.equals(input.optString("operation"));
+                    if (matches) {
+                        primaryFailure = ShellWorkClient.patchFailure(expected);
+                        cancelled = primaryFailure.isEmpty() && "CANCELLED".equals(expected.optString("stage"));
+                        if (ShellWorkClient.signingInterrupted(expected)) {
+                            interruption = new ShellWorkClient.PatchInterruptedException(primaryFailure).getMessage();
+                            primaryFailure = "";
+                        } else if ("INTERRUPTED".equals(expected.optString("stage"))) {
+                            interruption = new ShellWorkClient.PatchInterruptedException(
+                                    expected.optJSONObject("acceptedResult")).getMessage();
+                        }
+                        if (expected.optInt("boot", -1) == boot && primaryFailure.isEmpty() && !cancelled
+                                && interruption.isEmpty()) {
+                            NavigatorPatchStore.setOperationBoot(context, profile, boot);
+                            continue;
+                        }
                     }
-                } catch (Exception ignored) { }
+                } catch (IOException error) {
+                    AppEventLogger.event(context, FailureDiagnostics.format(error, operation.operationToken, "patch-boot"));
+                }
             }
-            String detail = "Interrupted by device reboot before navigator work completed";
-            NavigatorPatchStore.transition(context, profile, NavigatorPatchStore.FAILED, detail);
+            if (startedBoot == boot && primaryFailure.isEmpty() && !cancelled && interruption.isEmpty()) continue;
+            String detail = !primaryFailure.isEmpty() ? primaryFailure : !interruption.isEmpty() ? interruption
+                    : "Interrupted by device reboot before navigator work completed";
+            if (cancelled) NavigatorPatchStore.markCancelled(context, profile, "Cancelled");
+            else NavigatorPatchStore.transition(context, profile, NavigatorPatchStore.FAILED, detail);
             ShellRuntimeSession.prefs(context).edit().remove("patch_" + profile.id).commit();
             String report = NavigatorPatchStore.reportId(context, profile);
             if (!report.isEmpty()) {
-                try { NavigatorPatchReportStore.finish(context, report, "INTERRUPTED", detail); }
+                String status = cancelled ? "CANCELLED" : primaryFailure.isEmpty() ? "INTERRUPTED" : "FAILED";
+                try { NavigatorPatchReportStore.finish(context, report, status, cancelled ? "Cancelled" : detail); }
                 catch (IOException error) {
-                    AppEventLogger.event(context, "navigator_patch interrupted_report_failed profile="
-                            + profile.id + " error=" + error.getClass().getSimpleName());
+                    AppEventLogger.event(context, FailureDiagnostics.format(
+                            error, operation.operationToken, "patch-boot-report"));
                 }
             }
         }
@@ -218,7 +234,7 @@ final class NavigatorPatchWorkerClient {
 
     static void restore(Context context) {
         for (NavigatorPatchStore.Profile profile : NavigatorPatchStore.Profile.values()) {
-            if (!pending(context, profile)) continue;
+            if (NavigatorPatchPipeline.hasActiveWorker(profile) || !pending(context, profile)) continue;
             File job = new File(ShellRuntimeSession.prefs(context).getString("patch_" + profile.id, ""));
             new Thread(() -> NavigatorPatchPipeline.recoverShellWork(context, profile, job),
                     "patch-shell-reattach-" + profile.id).start();

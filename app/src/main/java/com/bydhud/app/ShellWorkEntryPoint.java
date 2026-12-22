@@ -78,6 +78,7 @@ public final class ShellWorkEntryPoint {
                     state = unknown ? "UNCERTAIN" : cancelled ? "CANCELLED" : "FAILED";
                 }
                 if (!"UNCERTAIN".equals(state)) Thread.interrupted();
+                WazeCaptureDebugWriter.finishShellEvents();
                 writeState(control, state, result, new JSONObject().put("phase", state));
                 cancellation.interrupt();
                 if (!"UNCERTAIN".equals(state)) {
