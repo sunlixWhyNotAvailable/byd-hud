@@ -43,6 +43,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.TextStyle
@@ -98,9 +99,11 @@ internal fun Modifier.guideAnchor(id: String) = composed {
 // The scrim intercepts pointers. Also exclude the demonstration from keyboard and accessibility actions.
 private fun Modifier.guideBackdrop() = clearAndSetSemantics {}.focusProperties { canFocus = false }
 
+internal enum class GuideEntry { Invitation, Picker }
+
 @Composable
 internal fun GuideHost(
-    copy: Copy, p: Palette, onClose: () -> Unit, content: @Composable (GuideStep) -> Unit
+    copy: Copy, p: Palette, entry: GuideEntry, onClose: () -> Unit, content: @Composable (GuideStep) -> Unit
 ) {
     var tour by remember { mutableStateOf<GuideTour?>(null) }
     DisposableEffect(Unit) {
@@ -109,6 +112,10 @@ internal fun GuideHost(
         onDispose { DeveloperMailbox.closeGuide(session) }
     }
     val current = tour
+    if (current == null && entry == GuideEntry.Invitation) {
+        GuideInvitation(copy.language, p, onStart = { tour = GuideTour(guideCatalog(copy)) }, onSkip = onClose)
+        return
+    }
     if (current == null || current.singleTopic) {
         GuidePicker(copy, p, visible = current == null, onClose = onClose, onStart = { tour = it })
     }
@@ -138,6 +145,45 @@ internal fun GuideHost(
 }
 
 private fun Language.guideTitle() = choose("Швидкий гід", "Quick guide", "Быстрый гид")
+
+@Composable
+private fun GuideInvitation(language: Language, p: Palette, onStart: () -> Unit, onSkip: () -> Unit) {
+    Dialog(onDismissRequest = onSkip, properties = DialogProperties(
+        usePlatformDefaultWidth = false, dismissOnClickOutside = false
+    )) {
+        val context = LocalContext.current
+        DisposableEffect(Unit) {
+            HudRuntimeUpgradeGuard.markGuideOffered(context)
+            onDispose {}
+        }
+        val shape = RoundedCornerShape(8.dp)
+        Column(
+            Modifier.widthIn(max = 620.dp).fillMaxWidth(.94f).clip(shape).background(p.surface)
+                .border(1.dp, p.borderStrong, shape).padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(language.guideTitle(), color = p.text, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(language.choose(
+                "Пропонуємо ознайомитися з можливостями BYD HUD та налаштуваннями застосунку за допомогою інтерактивного гіда.\n\n" +
+                    "Усі дії демонстраційні й не змінюють ваших налаштувань.\n\n" +
+                    "Ви можете завершити огляд у будь-який момент або запустити його пізніше за допомогою кнопки «Швидкий гід» на верхній панелі застосунку.",
+                "Take an interactive tour of BYD HUD features and settings.\n\n" +
+                    "The guide uses examples and leaves your settings unchanged.\n\n" +
+                    "You can end the tour at any time or start it later using Quick guide in the top bar.",
+                "Предлагаем познакомиться с возможностями BYD HUD и настройками приложения с помощью интерактивного гида.\n\n" +
+                    "Все действия демонстрационные и не меняют ваших настроек.\n\n" +
+                    "Вы можете завершить обзор в любой момент или запустить его позже кнопкой «Быстрый гид» на верхней панели приложения."
+            ), modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                color = p.text, fontSize = 16.sp, lineHeight = 23.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                HudButton(language.choose("ОК", "OK", "ОК"), p, primary = true,
+                    width = 0.dp, modifier = Modifier.weight(1f), onClick = onStart)
+                HudButton(language.choose("Пропустити", "Skip", "Пропустить"), p,
+                    width = 0.dp, modifier = Modifier.weight(1f), onClick = onSkip)
+            }
+        }
+    }
+}
 
 @Composable
 internal fun GuideHeaderButton(language: Language, p: Palette, enabled: Boolean, onClick: () -> Unit) {

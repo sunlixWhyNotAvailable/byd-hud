@@ -1180,6 +1180,16 @@ public final class MainActivity extends ComponentActivity {
         }
     }
 
+    public boolean composeTryStartGuideInvitation() {
+        if (destroyed || exitRequested || cachedAdbReauthorizationRequired || showAdbReminder
+                || vehiclePositionPermissionPending || overlayPermissionFlow || overlayPermissionManualPending
+                || pendingNavPermissionSelfCheckRunnable != null) return false;
+        if (!AdbAuthorizationUiPolicy.canRequestOverlay(autoAdbAuthorizationState,
+                mainUiReady, activityResumed, activityWindowFocused, composeBlockingUiFlow,
+                authorizationBusy())) return false;
+        return initialOverlayHandled() && composeTryStartBlockingUiFlow("quick-guide");
+    }
+
     public boolean composeTryStartBlockingUiFlow(String flow) {
         String nextFlow = normalizeBlockingUiFlow(flow);
         if (nextFlow.isEmpty()) {
@@ -1540,12 +1550,16 @@ public final class MainActivity extends ComponentActivity {
         super.onSaveInstanceState(outState);
     }
 
+    private boolean initialOverlayHandled() {
+        return overlayPermissionAttempted || getSharedPreferences("overlay-permission", MODE_PRIVATE)
+                .getBoolean("initial-setup-handled", false);
+    }
+
     private void maybeRequestOverlayPermission() {
         handler.removeCallbacks(overlayPermissionRetry);
         if (destroyed || exitRequested || overlayPermissionFlow) return;
+        if (!overlayPermissionManualPending && initialOverlayHandled()) return;
         android.content.SharedPreferences prefs = getSharedPreferences("overlay-permission", MODE_PRIVATE);
-        boolean alreadyAsked = overlayPermissionAttempted || prefs.getBoolean("initial-setup-handled", false);
-        if (!overlayPermissionManualPending && alreadyAsked) return;
         if (Settings.canDrawOverlays(this)) {
             overlayPermissionManualPending = false;
             prefs.edit().putBoolean("initial-setup-handled", true).apply();
@@ -4382,6 +4396,12 @@ public final class MainActivity extends ComponentActivity {
         maybeStartPendingAdbAuthorization();
     }
 
+    private boolean authorizationBusy() {
+        return adbGrantInProgress || LocalAdbBridge.isPermissionGrantInProgress()
+                || NavRuntimePermissionRepair.isRunning()
+                || LocalAdbBridge.isAuthorizationCancellationPending();
+    }
+
     private void maybeStartPendingAdbAuthorization() {
         if (destroyed || exitRequested) return;
         if (showAdbReminder && !cachedAdbReauthorizationRequired) {
@@ -4391,10 +4411,7 @@ public final class MainActivity extends ComponentActivity {
         }
         maybeRequestVehiclePositionPermission();
         maybeRequestOverlayPermission();
-        boolean grantInProgress = adbGrantInProgress
-                || LocalAdbBridge.isPermissionGrantInProgress()
-                || NavRuntimePermissionRepair.isRunning()
-                || LocalAdbBridge.isAuthorizationCancellationPending();
+        boolean grantInProgress = authorizationBusy();
         if (cachedAdbReauthorizationRequired) {
             cancelPendingAutoAdbStart();
             if (!ADB_REMINDER.canShow(cachedAdbReauthorizationRequired, mainUiReady,
@@ -4429,10 +4446,7 @@ public final class MainActivity extends ComponentActivity {
                 : NAV_PERMISSION_SELF_CHECK_DELAY_MS;
         pendingAutoAdbStartRunnable = () -> {
             pendingAutoAdbStartRunnable = null;
-            boolean stillBusy = adbGrantInProgress
-                    || LocalAdbBridge.isPermissionGrantInProgress()
-                    || NavRuntimePermissionRepair.isRunning()
-                    || LocalAdbBridge.isAuthorizationCancellationPending();
+            boolean stillBusy = authorizationBusy();
             if (stillBusy) {
                 maybeStartPendingAdbAuthorization();
                 return;

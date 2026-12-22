@@ -12,6 +12,7 @@ final class HudRuntimeUpgradeGuard {
     private static final String PREFS_NAME = "byd_hud_runtime_upgrade_guard";
     private static final String KEY_LAST_VERSION_CODE = "last_version_code";
     private static final String KEY_LAST_VERSION_NAME = "last_version_name";
+    private static final String KEY_GUIDE_PENDING = "initial_guide_pending";
     private static final String KEY_REINIT_PENDING = "reinit_pending";
     private static final String KEY_PENDING_REASON = "pending_reason";
     private static final String KEY_PACKAGE_REPLACE_TOKEN = "package_replace_token";
@@ -46,6 +47,7 @@ final class HudRuntimeUpgradeGuard {
                     .putString(KEY_LAST_VERSION_NAME, BuildConfig.VERSION_NAME);
             if (decision == VersionStartDecision.INITIALIZE) {
                 boolean persisted = editor
+                        .putBoolean(KEY_GUIDE_PENDING, isFreshInstall(appContext))
                         .putBoolean(KEY_HARD_RESET_PENDING, false)
                         .putString(KEY_HARD_RESET_REASON, "")
                         .commit();
@@ -55,6 +57,7 @@ final class HudRuntimeUpgradeGuard {
                 return;
             }
             boolean persisted = editor
+                    .remove(KEY_GUIDE_PENDING)
                     .putBoolean(KEY_REINIT_PENDING, true)
                     .putString(KEY_PENDING_REASON, "version-change:" + safe(reason))
                     .putBoolean(KEY_HARD_RESET_PENDING, true)
@@ -74,6 +77,31 @@ final class HudRuntimeUpgradeGuard {
         return previousCode == currentCode
                 ? VersionStartDecision.UNCHANGED
                 : VersionStartDecision.HARD_RESET;
+    }
+
+    private static boolean isFreshInstall(Context context) {
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), 0);
+            return isFreshInstall(info.firstInstallTime, info.lastUpdateTime);
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            AppEventLogger.event(context, "quick_guide install_check_failed "
+                    + android.util.Log.getStackTraceString(e));
+            return false;
+        }
+    }
+
+    static boolean isFreshInstall(long firstInstallTime, long lastUpdateTime) {
+        // An older package may have been updated before its first launch.
+        return firstInstallTime > 0L && firstInstallTime == lastUpdateTime;
+    }
+
+    static boolean guideInvitationPending(Context context) {
+        return prefs(context).getBoolean(KEY_GUIDE_PENDING, false);
+    }
+
+    static void markGuideOffered(Context context) {
+        prefs(context).edit().remove(KEY_GUIDE_PENDING).apply();
     }
 
     static boolean shouldArmPackageReplaceHardReset(
@@ -97,6 +125,7 @@ final class HudRuntimeUpgradeGuard {
                     prefs.getLong(KEY_LAST_HARD_RESET_PACKAGE_UPDATE_MS, 0L),
                     prefs.getBoolean(KEY_HARD_RESET_PENDING, false));
             SharedPreferences.Editor editor = prefs.edit()
+                    .remove(KEY_GUIDE_PENDING)
                     .putInt(KEY_LAST_VERSION_CODE, BuildConfig.VERSION_CODE)
                     .putString(KEY_LAST_VERSION_NAME, BuildConfig.VERSION_NAME)
                     .putLong(KEY_PACKAGE_REPLACE_TOKEN, System.currentTimeMillis());

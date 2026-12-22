@@ -87,6 +87,8 @@ Accessibility and notification access do not replace a compatible navigator buil
 
 ## Everyday use
 
+On a fresh install, BYD HUD offers the full tour once after the initial permission and ADB prompts. Choose `OK` to start or `Skip` to continue.
+
 Open `Quick guide` in the header for a `Full tour` or search for one feature. The guide uses examples and leaves your settings and route intact. Finish a single topic to return to the same search. The guide is unavailable during HUD checks and map calibration.
 
 In `Apps`, supported navigators have a `Show on HUD` switch. Other apps have a `Record logs` switch. Enable HUD output for your navigator and start navigation. BYD HUD can keep working after you switch apps if background operation is allowed.

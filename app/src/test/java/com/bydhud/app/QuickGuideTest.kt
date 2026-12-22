@@ -4,6 +4,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class QuickGuideTest {
+    @Test fun invitationRequiresAnInitialVersionAndAnUnreplacedPackage() {
+        val initial = HudRuntimeUpgradeGuard.VersionStartDecision.INITIALIZE
+        assertEquals(initial, HudRuntimeUpgradeGuard.versionStartDecision(0, 138))
+        assertNotEquals(initial, HudRuntimeUpgradeGuard.versionStartDecision(137, 138))
+        assertNotEquals(initial, HudRuntimeUpgradeGuard.versionStartDecision(138, 138))
+        assertTrue(HudRuntimeUpgradeGuard.isFreshInstall(100L, 100L))
+        assertFalse(HudRuntimeUpgradeGuard.isFreshInstall(100L, 200L))
+        assertFalse(HudRuntimeUpgradeGuard.isFreshInstall(0L, 0L))
+    }
+
+    @Test fun invitationWaitsForTheEndOfTheAuthorizationCycleAndForegroundFocus() {
+        for (state in AdbAuthorizationUiPolicy.AutoState.values()) {
+            fun eligible(focus: Boolean = true, flow: String = "", busy: Boolean = false) =
+                AdbAuthorizationUiPolicy.canRequestOverlay(state, true, true, focus, flow, busy)
+            assertEquals(state == AdbAuthorizationUiPolicy.AutoState.AUTHORIZED ||
+                state == AdbAuthorizationUiPolicy.AutoState.FAILED, eligible())
+            assertFalse(eligible(focus = false))
+            assertFalse(eligible(flow = "setup"))
+            assertFalse(eligible(flow = "overlay-permission"))
+            assertFalse(eligible(busy = true))
+        }
+    }
+
     @Test fun localizedToursHaveTheSameTargetsAndSearchableTopics() {
         val expected = guideCatalog(runtimeCopy(Language.Ua)).map { it.targets }
         for (language in Language.entries) {

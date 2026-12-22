@@ -973,7 +973,8 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
     }
     val language = remember(snapshot.uiLanguage) { Language.fromCode(snapshot.uiLanguage) }
     val copy = remember(language) { runtimeCopy(language) }
-    var guideOpen by remember { mutableStateOf(false) }
+    var guideEntry by remember { mutableStateOf<GuideEntry?>(null) }
+    val guideOpen = guideEntry != null
     val shareCopy = remember(copy.language) { shareCopy(copy.language) }
     val blockingUiFlow = when {
         guideOpen -> "quick-guide"
@@ -991,6 +992,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
             || pendingPatchProfile.isNotEmpty() -> "patch"
         else -> ""
     }
+    val guideEnabled = blockingUiFlow.isEmpty() && !snapshot.hudCheck.running && !snapshot.shanghai.isBusy()
+        && !snapshot.mapProfileCalibration.running && !mapProfileShowRequested && snapshot.mapLive?.running != true
+    val latestGuideEnabled by rememberUpdatedState(guideEnabled)
 
     fun captureUiSession() {
         uiSession.select(selectedTab.name, selectedOptionsSectionKey)
@@ -1527,9 +1531,14 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
         if (!appInForeground) {
             return@LaunchedEffect
         }
+        var invitationPending = HudRuntimeUpgradeGuard.guideInvitationPending(activity)
         var lastBackgroundRequestAt = SystemClock.elapsedRealtime()
         while (true) {
             delay(1000L)
+            if (invitationPending && latestGuideEnabled && activity.composeTryStartGuideInvitation()) {
+                invitationPending = false
+                guideEntry = GuideEntry.Invitation
+            }
             val assetStateChanging = snapshot.navigatorAssets.any {
                     it.state == NavigatorAssetManager.DOWNLOADING
                             || it.state == NavigatorAssetManager.VERIFYING
@@ -1607,10 +1616,9 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                 onLanguage = { selected -> runAction { activity.composeSetUiLanguage(selected.code) } },
                 onTheme = { dark -> runAction { activity.composeSetDarkTheme(dark) } },
                 onSupportClick = { showSupportDialog = true },
-                guideEnabled = blockingUiFlow.isEmpty() && !snapshot.hudCheck.running && !snapshot.shanghai.isBusy()
-                    && !snapshot.mapProfileCalibration.running && !mapProfileShowRequested && snapshot.mapLive?.running != true,
+                guideEnabled = guideEnabled,
                 onGuideClick = {
-                    if (activity.composeTryStartBlockingUiFlow("quick-guide")) guideOpen = true
+                    if (activity.composeTryStartBlockingUiFlow("quick-guide")) guideEntry = GuideEntry.Picker
                 }
             )
 
@@ -2178,8 +2186,8 @@ private fun RuntimeApp(activity: MainActivity, uiSession: RuntimeUiSession.Sessi
                 onYes = { deleteMapProfile(source) }
             )
         }
-        if (guideOpen) {
-            GuideHost(copy, palette, onClose = { guideOpen = false }) { step ->
+        guideEntry?.let { entry ->
+            GuideHost(copy, palette, entry, onClose = { guideEntry = null }) { step ->
                 GuideScreen(step, copy, palette, activity)
             }
         }
