@@ -1905,7 +1905,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     }
 
     private InstrumentProxyContract.Operation setFeature(
-            int featureId, int intValue, byte[] bytes, boolean manualDistance) {
+            int featureId, int intValue, byte[] bytes, boolean fullFailure) {
         long startedAt = SystemClock.elapsedRealtime();
         String name = "instrument_fid:" + featureId;
         InstrumentApi current = instrument();
@@ -1919,13 +1919,13 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             } else {
                 current.writer.bytesField.set(eventValue, bytes);
             }
-            if (manualDistance) trafficLightOutput.dispatched(HudCheckTrafficLight.Output.DISTANCE);
+            trafficLightOutput.dispatchedInstrument(featureId);
             Object result = current.writer.set.invoke(
                     current.writer.device, new int[]{featureId}, eventValue);
             return operation(name, resultCode(result), startedAt,
                     success(result) ? "" : "call returned failure");
         } catch (Throwable error) {
-            return operation(name, -1, startedAt, manualDistance
+            return operation(name, -1, startedAt, fullFailure
                     ? FailureDiagnostics.format(error, name, "set") : describe(error));
         }
     }

@@ -164,6 +164,9 @@ final class HudCheckTrafficLight {
         void initialized(boolean success) { initialized = success; }
 
         // Mark at dispatch. A thrown call or a lost acknowledgement can leave a partial write.
+        void dispatchedInstrument(int featureId) {
+            if (featureId == DISTANCE_FID) dispatched(DISTANCE);
+        }
         void dispatched(int group) { pending |= 1 << group; }
         void cleared(int group) { pending &= ~(1 << group); }
     }

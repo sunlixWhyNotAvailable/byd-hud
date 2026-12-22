@@ -19,9 +19,11 @@ public final class ManeuverTrafficLightTest {
 
         HudCheckTrafficLight.Output output = new HudCheckTrafficLight.Output();
         output.initialized(false);
+        output.dispatchedInstrument(0x43E0003A); // NAV_STATUS
+        output.dispatchedInstrument(NaviautoLayout.SET_MODE);
         assertFalse(output.ownsManual());
         output.dispatched(1);
-        output.dispatched(HudCheckTrafficLight.Output.DISTANCE);
+        output.dispatchedInstrument(HudCheckTrafficLight.DISTANCE_FID);
         output.initialized(false);
         output.cleared(1);
         org.junit.Assert.assertTrue(output.needsClear(HudCheckTrafficLight.Output.DISTANCE));
