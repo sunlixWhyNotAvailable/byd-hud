@@ -85,52 +85,80 @@ final class HudCheckTrafficLight {
         return 0;
     }
 
-    /** App-side Binder uncertainty. An empty replacement proxy cannot clear a retired writer. */
+    /** A lost Binder reply leaves only the groups that the writer could have touched. */
     static final class Dispatches {
-        static final int MANEUVER = 0, CRUISE = 1, MANUAL = 2;
-        private final java.util.List<java.util.Set<Long>> owners = java.util.Arrays.asList(
-                new java.util.HashSet<>(), new java.util.HashSet<>(), new java.util.HashSet<>());
+        static final int MANEUVER = 1 << (Output.DISTANCE + 1);
+        static final int CRUISE = MANEUVER << 1;
+        static final int MANUAL = MANEUVER - 1;
+        static final int ALL = MANUAL | MANEUVER | CRUISE;
+        private final java.util.Map<Long, Integer> owners = new java.util.HashMap<>();
 
-        boolean begin(int mode, long generation) {
-            return owners.get(mode).add(generation);
+        int begin(int groups, long generation) {
+            int previous = owners.getOrDefault(generation, 0);
+            record(generation, previous | groups);
+            return previous;
         }
 
-        void rejected(int mode, long generation, boolean firstDispatch) {
-            if (firstDispatch) owners.get(mode).remove(generation);
+        void record(long generation, int groups) {
+            if (groups == 0) owners.remove(generation);
+            else owners.put(generation, groups);
         }
 
-        boolean anyLive() { return !owners.get(MANEUVER).isEmpty() || !owners.get(CRUISE).isEmpty(); }
+        boolean any() { return !owners.isEmpty(); }
+        boolean anyLive() {
+            for (int groups : owners.values()) if ((groups & (MANEUVER | CRUISE)) != 0) return true;
+            return false;
+        }
+
         boolean currentLive(long generation) {
-            return owners.get(MANEUVER).contains(generation) || owners.get(CRUISE).contains(generation);
+            return (owners.getOrDefault(generation, 0) & (MANEUVER | CRUISE)) != 0;
         }
 
-        void manualCleared(long generation) {
-            owners.get(MANUAL).remove(generation);
+        void cleared(long generation, int groups) {
+            record(generation, owners.getOrDefault(generation, 0) & ~groups);
         }
 
-        void cleared(long generation, boolean includeManual) {
-            owners.get(MANEUVER).remove(generation);
-            owners.get(CRUISE).remove(generation);
-            if (includeManual) manualCleared(generation);
+        int retired(long current) {
+            int groups = 0;
+            for (java.util.Map.Entry<Long, Integer> entry : owners.entrySet()) {
+                if (entry.getKey() != current) groups |= entry.getValue();
+            }
+            return groups;
+        }
+
+        // The active proxy has accepted the old groups under its output lock, including failed clears.
+        void transferred(long current, int remaining) throws java.io.IOException {
+            if ((remaining & ~ALL) != 0) {
+                throw new java.io.IOException("stage=suspend-before-gps missing traffic-light cleanup acknowledgement");
+            }
+            owners.clear();
+            record(current, remaining);
         }
 
         void requireClean() throws java.io.IOException {
-            for (int mode = 0; mode < owners.size(); mode++) {
-                if (owners.get(mode).isEmpty()) continue;
-                String group = mode == MANEUVER ? "maneuver" : mode == CRUISE ? "cruise" : "manual";
-                throw new java.io.IOException("stage=suspend-before-gps mode=" + group
-                        + " cleanup unconfirmed for retired proxy generation=" + owners.get(mode));
-            }
+            if (any()) throw new java.io.IOException(
+                    "stage=suspend-before-gps traffic-light cleanup unconfirmed generation/groups=" + owners);
         }
     }
 
-    /** Access under the proxy operation lock. Distance is the last, independent group. */
+    /** Access under the proxy operation lock. Manual groups are followed by two live modes. */
     static final class Output {
         static final int DISTANCE = INTERSECTION_COUNT;
         private int pending;
         private boolean initialized;
 
-        boolean isOwned() { return pending != 0; }
+        int pending() { return pending; }
+        boolean ownsManual() { return (pending & Dispatches.MANUAL) != 0; }
+        boolean ownsLive(int mode) { return (pending & mode) != 0; }
+        void dispatchedLive(int mode) { pending |= mode; }
+        void clearedLive(int mode) { pending &= ~mode; }
+
+        void inherit(int groups) {
+            if ((groups & ~Dispatches.ALL) != 0) throw new IllegalArgumentException("unknown light group");
+            pending |= groups;
+            // Maneuver and manual intersection 1 clear the very same Bodywork selectors.
+            if (ownsLive(Dispatches.MANEUVER)) cleared(0);
+        }
         boolean needsClear(int group) { return (pending & (1 << group)) != 0; }
         boolean needsSetup() { return !initialized; }
         void initialized(boolean success) { initialized = success; }

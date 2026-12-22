@@ -19,7 +19,7 @@ public final class ManeuverTrafficLightTest {
 
         HudCheckTrafficLight.Output output = new HudCheckTrafficLight.Output();
         output.initialized(false);
-        assertFalse(output.isOwned());
+        assertFalse(output.ownsManual());
         output.dispatched(1);
         output.dispatched(HudCheckTrafficLight.Output.DISTANCE);
         output.initialized(false);
@@ -27,23 +27,36 @@ public final class ManeuverTrafficLightTest {
         org.junit.Assert.assertTrue(output.needsClear(HudCheckTrafficLight.Output.DISTANCE));
         assertFalse(output.needsClear(0));
         output.cleared(HudCheckTrafficLight.Output.DISTANCE);
-        assertFalse(output.isOwned());
+        assertFalse(output.ownsManual());
     }
 
-    @Test public void replacementProxyCannotAcknowledgeAnEarlierUnconfirmedWrite() throws Exception {
+    @Test public void replacementRetriesOnlyUnclearedLightGroupsAfterPartialCleanup() throws Exception {
         HudCheckTrafficLight.Dispatches writes = new HudCheckTrafficLight.Dispatches();
-        int live = HudCheckTrafficLight.Dispatches.MANEUVER;
-        boolean first = writes.begin(live, 1);
-        writes.rejected(live, 1, first);
-        writes.requireClean();
-        writes.begin(live, 1);
-        first = writes.begin(live, 1);
-        writes.rejected(live, 1, first);
-        writes.begin(live, 2);
+        int maneuver = HudCheckTrafficLight.Dispatches.MANEUVER;
+        int cruise = HudCheckTrafficLight.Dispatches.CRUISE;
+        int distance = 1 << HudCheckTrafficLight.Output.DISTANCE;
+        writes.begin(maneuver, 1); // Lost response from the old proxy.
         writes.begin(HudCheckTrafficLight.Dispatches.MANUAL, 2);
-        writes.cleared(2, true);
+        writes.record(2, 1 | distance); // Only the primary intersection and distance were written.
+        writes.begin(cruise, 3);
+        writes.cleared(3, cruise);
+        assertEquals(maneuver | distance | 1, writes.retired(3));
+        org.junit.Assert.assertThrows(java.io.IOException.class, () -> writes.transferred(3, -1));
         org.junit.Assert.assertThrows(java.io.IOException.class, writes::requireClean);
-        writes.cleared(1, true);
+
+        HudCheckTrafficLight.Output next = new HudCheckTrafficLight.Output();
+        next.inherit(writes.retired(3));
+        assertEquals(maneuver | distance, next.pending()); // Shared primary selectors clear once.
+        next.clearedLive(maneuver);
+        writes.transferred(3, next.pending());
+        org.junit.Assert.assertThrows(java.io.IOException.class, writes::requireClean);
+        assertEquals(0, writes.retired(3));
+        assertEquals(distance, writes.retired(4));
+
+        HudCheckTrafficLight.Output retry = new HudCheckTrafficLight.Output();
+        retry.inherit(writes.retired(4));
+        retry.cleared(HudCheckTrafficLight.Output.DISTANCE);
+        writes.transferred(4, retry.pending());
         writes.requireClean();
     }
 

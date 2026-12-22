@@ -40,4 +40,5 @@ interface IInstrumentNavigationProxy {
     Bundle sendLiveManeuverLight(long generation, int state, int direction, int digits);
     Bundle sendLiveCruiseLights(long generation, in int[] values);
     Bundle readNavigationStatus(long generation);
+    Bundle suspendOutputWithLightCleanup(long generation, int retiredGroups);
 }

@@ -9,6 +9,8 @@ import java.util.List;
 /** Fixed IPC and diagnostic contract shared by the app and its shell helper. */
 final class InstrumentProxyContract {
     static final int PROTOCOL_VERSION = 16;
+    static final String KEY_MANUAL_LIGHT_GROUPS = "manual_light_groups";
+    static final String KEY_PENDING_LIGHT_GROUPS = "pending_light_groups";
     static final String KEY_NAV_STATUS = "navigation_status";
     static final int CAP_SYSTEM_CONTEXT = 1;
     static final int CAP_DIRECT_FID = 1 << 1;
