@@ -3,6 +3,7 @@ package com.bydhud.app
 import java.util.UUID
 
 internal const val MAIL_APP_ID = "byd-hud"
+internal val mailMessageId = Regex("[1-9][0-9]{0,17}")
 
 internal interface MailSql {
     fun exec(sql: String, vararg args: String)
@@ -12,7 +13,21 @@ internal interface MailSql {
 
 internal data class MailLetter(val id: String, val subject: String, val body: String, val date: Long,
     val sent: Boolean, val read: Boolean, val trash: Boolean, val announcement: Boolean, val delivery: String,
-    val appId: String, val appVersion: String)
+    val appId: String, val appVersion: String, val serverId: String? = null,
+    val replyToMessageId: String? = null, val threadId: String? = null, val threadsV1: Boolean = false) {
+    val canReply get() = !sent && !trash && !announcement && serverId?.matches(mailMessageId) == true
+}
+
+internal data class MailDraft(val mailboxId: String, val subject: String = "", val body: String = "",
+    val requestId: String = UUID.randomUUID().toString(), val replyToMessageId: String? = null) : java.io.Serializable {
+    companion object {
+        fun reply(mailboxId: String, letter: MailLetter): MailDraft {
+            require(letter.canReply)
+            return MailDraft(mailboxId, "Re: " + letter.subject.removePrefix("Re: "), replyToMessageId = letter.serverId)
+        }
+    }
+}
+
 internal data class MailServerState(val revision: Long, val active: Boolean, val news: Boolean, val blocked: Boolean)
 internal data class MailAccount(val id: String, val credential: String, val binding: String,
     val name: String, val description: String, val active: Boolean, val news: Boolean,
@@ -23,7 +38,8 @@ internal data class MailAccount(val id: String, val credential: String, val bind
 }
 internal data class MailControl(val sequence: String, val active: Boolean, val news: Boolean)
 internal data class MailFolderOp(val sequence: String, val localId: String, val serverId: String, val action: String)
-internal data class MailIncoming(val id: String, val date: Long, val subject: String, val body: String, val news: Boolean)
+internal data class MailIncoming(val id: String, val date: Long, val subject: String, val body: String, val news: Boolean,
+    val replyToMessageId: String? = null, val threadId: String? = null)
 
 private fun Boolean.bit() = if (this) "1" else "0"
 
@@ -49,7 +65,8 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
             db.exec("""CREATE TABLE IF NOT EXISTS letter (id TEXT PRIMARY KEY, serverId TEXT UNIQUE, subject TEXT,
                 body TEXT, stamp INTEGER, sent INTEGER, seen INTEGER, trash INTEGER DEFAULT 0, news INTEGER,
                 delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0,
-                readReceipt TEXT NOT NULL DEFAULT 'new', appId TEXT NOT NULL DEFAULT '', appVersion TEXT NOT NULL DEFAULT '')""")
+                readReceipt TEXT NOT NULL DEFAULT 'new', appId TEXT NOT NULL DEFAULT '', appVersion TEXT NOT NULL DEFAULT '',
+                replyToMessageId TEXT, threadId TEXT, threadsV1 INTEGER NOT NULL DEFAULT 0)""")
             val columns = db.rows("PRAGMA table_info(letter)").map { it[1] }
             if ("readReceipt" !in columns) {
                 db.exec("ALTER TABLE letter ADD COLUMN readReceipt TEXT NOT NULL DEFAULT 'new'")
@@ -59,6 +76,10 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
             // Letters already queued by a legacy build have no known creation version.
             if ("appId" !in columns) db.exec("ALTER TABLE letter ADD COLUMN appId TEXT NOT NULL DEFAULT ''")
             if ("appVersion" !in columns) db.exec("ALTER TABLE letter ADD COLUMN appVersion TEXT NOT NULL DEFAULT ''")
+            if ("replyToMessageId" !in columns) db.exec("ALTER TABLE letter ADD COLUMN replyToMessageId TEXT")
+            if ("threadId" !in columns) db.exec("ALTER TABLE letter ADD COLUMN threadId TEXT")
+            // Queued requests keep the original omission, even if the first attempt is still pending.
+            if ("threadsV1" !in columns) db.exec("ALTER TABLE letter ADD COLUMN threadsV1 INTEGER NOT NULL DEFAULT 0")
             db.exec("CREATE TABLE IF NOT EXISTS control (seq INTEGER PRIMARY KEY AUTOINCREMENT, active INTEGER, news INTEGER)")
             db.exec("CREATE TABLE IF NOT EXISTS folder (seq INTEGER PRIMARY KEY, id TEXT, action TEXT)")
         }
@@ -139,7 +160,7 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
     }
     private fun current(a: MailAccount): Boolean {
         val now = account() ?: return false
-        return now.active && now.revision>0 && !now.server.blocked && now.epoch==a.epoch &&
+        return now.id==a.id && now.active && now.revision>0 && !now.server.blocked && now.epoch==a.epoch &&
             now.revision==a.revision && firstControl()==null
     }
     @Synchronized fun valid(a: MailAccount) = current(a)
@@ -150,8 +171,9 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
         var count = 0
         for (m in messages) {
             if (db.rows("SELECT 1 FROM letter WHERE serverId=?", m.id).isNotEmpty()) continue
-            db.exec("""INSERT INTO letter(id,serverId,subject,body,stamp,sent,seen,news,delivery,ack,notify)
-                VALUES(?,?,?,?,?,0,0,?,'received',1,?)""", m.id,m.id,m.subject,m.body,m.date.toString(),m.news.bit(),notify)
+            db.exec("""INSERT INTO letter(id,serverId,subject,body,stamp,sent,seen,news,delivery,ack,notify,
+                replyToMessageId,threadId) VALUES(?,?,?,?,?,0,0,?,'received',1,?,NULLIF(?,''),NULLIF(?,''))""",
+                m.id,m.id,m.subject,m.body,m.date.toString(),m.news.bit(),notify,m.replyToMessageId.orEmpty(),m.threadId.orEmpty())
             count++
         }
         if (next != a.cursor) db.exec("UPDATE account SET cursor=?", next)
@@ -181,30 +203,47 @@ internal class MailStore(private val db: MailSql, val appVersion: String = Build
     @Synchronized fun bannerShown(ids: List<String>) = db.atomic {
         for (id in ids) db.exec("UPDATE letter SET notify=0 WHERE id=?",id)
     }
-    @Synchronized fun enqueue(subject: String, body: String, now: Long, requestId: String=UUID.randomUUID().toString()): Boolean {
-        val previous=db.rows("SELECT subject,body FROM letter WHERE id=? AND sent=1",requestId).firstOrNull()
-        if(previous!=null) return previous==listOf(subject.trim(),body.trim())
-        val a=account() ?: return false
-        if (!a.active || a.sendAfter>now || !validText(subject,200) || !validText(body,4000)) return false
-        db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery,appId,appVersion)
-            VALUES(?,?,?,?,1,1,0,'queued',?,?)""",requestId,subject.trim(),body.trim(),now.toString(),MAIL_APP_ID,appVersion)
-        return true
+    @Synchronized fun enqueue(draft: MailDraft, now: Long): Boolean = db.atomic {
+        val a=account() ?: return@atomic false
+        if (a.id != draft.mailboxId) return@atomic false
+        val parent = draft.replyToMessageId
+        val subject = draft.subject.trim()
+        val body = draft.body.trim()
+        val previous=db.rows("""SELECT subject,body,threadsV1,COALESCE(replyToMessageId,'')
+            FROM letter WHERE id=? AND sent=1""",draft.requestId).firstOrNull()
+        if (previous!=null) return@atomic previous==listOf(subject,body,"1",parent.orEmpty())
+        if (!a.active || a.sendAfter>now || !validText(draft.subject,200) || !validText(draft.body,4000)) return@atomic false
+        val root = parent?.let {
+            if (!it.matches(mailMessageId)) return@atomic false
+            db.rows("""SELECT COALESCE(threadId,serverId) FROM letter
+                WHERE serverId=? AND sent=0 AND news=0""",it).firstOrNull()?.first() ?: return@atomic false
+        }
+        db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery,appId,appVersion,
+            threadsV1,replyToMessageId,threadId) VALUES(?,?,?,?,1,1,0,'queued',?,?,1,NULLIF(?,''),NULLIF(?,''))""",
+            draft.requestId,subject,body,now.toString(),MAIL_APP_ID,appVersion,parent.orEmpty(),root.orEmpty())
+        true
     }
-    private fun letters(where: String) = db.rows("""SELECT id,subject,body,stamp,sent,seen,trash,news,delivery,appId,appVersion
+    private fun letters(where: String) = db.rows("""SELECT id,subject,body,stamp,sent,seen,trash,news,delivery,appId,appVersion,
+        COALESCE(serverId,''),COALESCE(replyToMessageId,''),COALESCE(threadId,''),threadsV1
         FROM letter WHERE $where ORDER BY stamp,rowid""").map {
-        MailLetter(it[0],it[1],it[2],it[3].toLong(),it[4]=="1",it[5]=="1",it[6]=="1",it[7]=="1",it[8],it[9],it[10])
+        MailLetter(it[0],it[1],it[2],it[3].toLong(),it[4]=="1",it[5]=="1",it[6]=="1",it[7]=="1",it[8],it[9],it[10],
+            it[11].ifEmpty { null },it[12].ifEmpty { null },it[13].ifEmpty { null },it[14]=="1")
     }
     @Synchronized fun visible() = letters("purged=0")
     @Synchronized fun outgoing() = letters("delivery='queued' AND trash=0 AND purged=0").firstOrNull()
     @Synchronized fun receipt(a: MailAccount, id: String, serverId: String, date: Long) = db.atomic {
         if (!current(a)) return@atomic
-        db.exec("UPDATE letter SET serverId=?,stamp=?,delivery='sent' WHERE id=?",serverId,date.toString(),id)
+        db.exec("""UPDATE letter SET serverId=?,stamp=?,delivery='sent',
+            threadId=CASE WHEN threadsV1=1 AND replyToMessageId IS NULL THEN ? ELSE threadId END
+            WHERE id=? AND sent=1""",serverId,date.toString(),serverId,id)
         val recent = db.rows("SELECT stamp FROM letter WHERE delivery='sent' AND stamp>? ORDER BY stamp DESC LIMIT 10",
             (date-86_400_000L).toString())
         val daily = if (recent.size==10) recent.last()[0].toLong()+86_400_000L else 0L
         cooldown(false,maxOf(date+30_000L,daily))
     }
-    @Synchronized fun reject(id: String) { db.exec("UPDATE letter SET delivery='held' WHERE id=?",id) }
+    @Synchronized fun reject(id: String, reason: String) {
+        db.exec("UPDATE letter SET delivery=? WHERE id=? AND sent=1",reason,id)
+    }
     @Synchronized fun cooldown(register: Boolean, until: Long) {
         db.exec(if (register) "UPDATE account SET registerAfter=?" else "UPDATE account SET sendAfter=?",until.toString())
     }

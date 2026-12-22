@@ -11,7 +11,18 @@ import java.util.UUID
 
 internal class MailFailure(val stage: String, val reason: String, val status: Int = 0,
     val request: String = "", val waitSeconds: Long = 0, cause: Throwable? = null, val detail: String = "") :
-    IOException("$stage: $reason (HTTP $status; request $request)", cause)
+    IOException("$stage: $reason (HTTP $status; request $request)", cause) {
+    val sendRejection: String? get() = if (stage != "send") null else when {
+        status == 400 && reason == "invalid_request" -> reason
+        status == 404 && reason == "message_not_available" -> reason
+        status == 409 && reason == "request_id_conflict" -> reason
+        else -> null
+    }
+
+    fun blocksAutomaticMail(events: Boolean) = sendRejection == null &&
+        ((!events && status in setOf(400,401,405,413,415)) ||
+            reason in setOf("invalid_credentials","mailbox_id_taken","vehicle_mismatch","app_mismatch","request_id_conflict"))
+}
 
 internal fun mailHttpFailure(input: java.io.InputStream?, header: (String)->String?, stage: String, request: String, code: Int): MailFailure {
     val raw = input?.bufferedReader(Charsets.UTF_8)?.use { reader ->
@@ -36,12 +47,41 @@ internal fun mailHttpFailure(input: java.io.InputStream?, header: (String)->Stri
         detail = "json=${json!=null} contentType=${headerValue("Content-Type")} cfRay=${headerValue("CF-Ray")}")
 }
 
+internal fun HttpURLConnection.setMailMethod(method: String) {
+    requestMethod = method
+    if (method == "GET" && url.path.endsWith("/messages")) setRequestProperty("X-Mail-Features","threads-v1")
+}
+
+private fun JSONObject.requireMessageId(key: String): String {
+    val id = get(key)
+    require(id is String && id.matches(mailMessageId)) { "Invalid $key" }
+    return id
+}
+
+internal fun JSONObject.incomingLetters(): List<MailIncoming> {
+    val messages=getJSONArray("messages")
+    require(messages.length()<=100) { "Invalid mail page size" }
+    return (0 until messages.length()).map { i ->
+        val m=messages.getJSONObject(i)
+        val id=m.requireMessageId("messageId")
+        require(m.has("replyToMessageId") == m.has("threadId")) { "Incomplete mail thread" }
+        val parent = if (m.isNull("replyToMessageId")) null else m.requireMessageId("replyToMessageId")
+        val root = if (m.isNull("threadId")) null else m.requireMessageId("threadId")
+        require(if (parent == null) root == null || root == id else root != null) { "Invalid mail thread" }
+        val subject=m.getString("subject")
+        val body=m.getString("body")
+        val kind=m.getString("kind")
+        require(MailStore.validText(subject,200) && MailStore.validText(body,4000) &&
+            kind in setOf("direct","announcement")) { "Invalid mail item" }
+        MailIncoming(id,Instant.parse(m.getString("createdAt")).toEpochMilli(),subject,body,kind=="announcement",parent,root)
+    }
+}
+
 internal class MailApi(private val base: URL, private val userAgent: String, private val decrypt: (String)->String,
     private val log: (String)->Unit = {}) {
     init {
         require(base.protocol == "https" || (base.protocol == "http" && base.host in setOf("127.0.0.1","localhost")))
     }
-    private val messageIdPattern=Regex("[1-9][0-9]{0,17}")
     private fun call(a: MailAccount, stage: String, method: String, suffix: String = "", revision: Boolean = false,
         data: JSONObject? = null): JSONObject {
         val request = UUID.randomUUID().toString()
@@ -56,7 +96,7 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
             connection.useCaches = false
             connection.connectTimeout = 6000
             connection.readTimeout = 8000
-            connection.requestMethod = method
+            connection.setMailMethod(method)
             connection.setRequestProperty("User-Agent",userAgent)
             connection.setRequestProperty("Accept","application/json")
             connection.setRequestProperty("X-Request-Id",request)
@@ -93,7 +133,10 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
                             json.getString("mailboxId")==a.id && json.getLong("revision")>0 &&
                             json.get("active") is Boolean && json.get("announcements") is Boolean && json.get("blocked") is Boolean)
                         "ack","read","folder" -> require(json.getBoolean("ok"))
-                        "send" -> require(json.getString("messageId").matches(messageIdPattern))
+                        "send" -> {
+                            require(code == 201 || code == 200)
+                            json.requireMessageId("messageId")
+                        }
                     }
                     log("stage=$stage/response request=$request http=$code durationMs=${MailEvents.monotonic()-began}")
                 }
@@ -128,6 +171,7 @@ internal class MailApi(private val base: URL, private val userAgent: String, pri
 internal fun MailLetter.submission() = JSONObject().put("requestId",id).put("subject",subject).put("body",body).also {
     // Preserve the exact legacy request for letters queued before version reporting.
     if (appId.isNotEmpty() || appVersion.isNotEmpty()) it.put("appId",appId).put("appVersion",appVersion)
+    if (threadsV1) it.put("replyToMessageId",replyToMessageId ?: JSONObject.NULL)
 }
 
 internal class MailExchange(private val store: MailStore,private val api: MailApi,
@@ -263,18 +307,7 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                 }
                 val page=api.fetch(a)
                 check(page.getLong("revision")==a.revision)
-                val messages=page.getJSONArray("messages")
-                require(messages.length()<=100) { "Invalid mail page size" }
-                val items=(0 until messages.length()).map { i ->
-                    val m=messages.getJSONObject(i)
-                    val id=m.getString("messageId")
-                    val subject=m.getString("subject")
-                    val body=m.getString("body")
-                    val kind=m.getString("kind")
-                    require(id.matches(Regex("[1-9][0-9]{0,17}")) && MailStore.validText(subject,200) &&
-                        MailStore.validText(body,4000) && kind in setOf("direct","announcement")) { "Invalid mail item" }
-                    MailIncoming(id,Instant.parse(m.getString("createdAt")).toEpochMilli(),subject,body,kind=="announcement")
-                }
+                val items=page.incomingLetters()
                 val next=page.getString("nextCursor")
                 val more=page.getBoolean("hasMore")
                 check(!more || (next!=a.cursor && items.isNotEmpty()))
@@ -293,15 +326,17 @@ internal class MailExchange(private val store: MailStore,private val api: MailAp
                         log("stage=send/stored outgoing=${out.id} message=${receipt.getString("messageId")}")
                         changed()
                     } catch(e: MailFailure) {
+                        val rejected = e.sendRejection
                         when {
+                            rejected!=null -> store.reject(out.id,rejected)
                             e.status==429 -> store.cooldown(false,System.currentTimeMillis()+maxOf(1,e.waitSeconds)*1000)
                             e.reason=="receiving_paused" -> store.cooldown(false,System.currentTimeMillis()+maxOf(60,e.waitSeconds)*1000)
-                            e.reason=="request_id_conflict" || e.status==400 || e.status==413 -> store.reject(out.id)
+                            e.reason=="request_id_conflict" || e.status==400 || e.status==413 -> store.reject(out.id,"held")
                             else -> throw e
                         }
                         changed()
                         warning(e)
-                        break
+                        if (rejected == null) break
                     }
                 }
                 while(mailAllowed() && store.valid(a)) {

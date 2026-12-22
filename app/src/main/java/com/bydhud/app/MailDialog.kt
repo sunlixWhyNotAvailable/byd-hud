@@ -86,6 +86,15 @@ private val mailTimestamp = DateTimeFormatter.ofPattern("dd.MM.yyyy HH:mm:ss", L
 private fun mailDate(value: Long): String =
     mailTimestamp.format(Instant.ofEpochMilli(value).atZone(ZoneId.systemDefault()))
 
+internal fun Language.mailRejection(reason: String): String? = when (reason) {
+    "invalid_request" -> choose("Сервер відхилив дані листа", "The server rejected the message data", "Сервер отклонил данные письма")
+    "message_not_available" -> choose("Лист, на який ви відповідаєте, недоступний",
+        "The message you replied to is unavailable", "Письмо, на которое вы отвечаете, недоступно")
+    "request_id_conflict" -> choose("З цим ідентифікатором уже надіслано інший лист",
+        "A different message already uses this request ID", "С этим идентификатором уже отправлено другое письмо")
+    else -> null
+}
+
 @Composable
 internal fun MailDialog(
     mail: DeveloperMailbox, language: Language, p: Palette, demo: Boolean = false,
@@ -102,10 +111,8 @@ internal fun MailDialog(
     var folder by rememberSaveable { mutableStateOf(MailFolder.Inbox) }
     var page by rememberSaveable(showSettings) { mutableStateOf(if (showSettings) MailPage.Settings else MailPage.List) }
     var selected by rememberSaveable { mutableStateOf("") }
-    var subject by rememberSaveable { mutableStateOf("") }
-    var body by rememberSaveable { mutableStateOf("") }
+    var draft by rememberSaveable { mutableStateOf(MailDraft(mail.id)) }
     var initialNews by rememberSaveable { mutableStateOf(true) }
-    var draftId by rememberSaveable { mutableStateOf("") }
     val letters = if (demo) remember(language) {
         listOf(
             MailLetter("guide-1", t("Ваші перші кроки", "Getting started", "Первые шаги"),
@@ -122,7 +129,7 @@ internal fun MailDialog(
     val letter = letters.find { it.id == selected }
     val ctx = LocalContext.current
     fun back() { if (page == MailPage.List) onClose() else page = MailPage.List }
-    fun draft(title: String) { draftId = java.util.UUID.randomUUID().toString(); subject = title; body = ""; page = MailPage.Compose }
+    fun composeLetter(newDraft: MailDraft) { draft = newDraft; page = MailPage.Compose }
 
     val panel: @Composable () -> Unit = {
         Column(Modifier.widthIn(max = 900.dp).fillMaxWidth(.94f).fillMaxHeight(.92f)
@@ -168,7 +175,7 @@ internal fun MailDialog(
                             p, false, Modifier.guideAnchor("mail-receive"), enabled = demo || mail.active && !mail.busy, icon = R.drawable.ic_mail_receive) {
                             if (!demo) mail.receive()
                         }
-                        if (folder != MailFolder.Trash) MailButton(compose, p, true, enabled = demo || mail.active) { draft("") }
+                        if (folder != MailFolder.Trash) MailButton(compose, p, true, enabled = demo || mail.active) { composeLetter(MailDraft(mail.id)) }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         val selection = when {
@@ -277,7 +284,7 @@ internal fun MailDialog(
                                         val status = when (item.delivery) {
                                             "queued" -> t("Очікує надсилання", "Queued", "Ожидает отправки")
                                             "held" -> t("Надсилання не підтверджено", "Sending unconfirmed", "Отправка не подтверждена")
-                                            else -> ""
+                                            else -> language.mailRejection(item.delivery).orEmpty()
                                         }
                                         Text(listOf(detail, status).filter { it.isNotEmpty() }.joinToString(" · "), fontSize = 13.sp, color = secondary, fontWeight = weight)
                                     }
@@ -296,8 +303,8 @@ internal fun MailDialog(
                         Text(letter.body, color = p.text, fontSize = 17.sp)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (!letter.sent && !letter.trash && !letter.announcement) MailButton(t("Відповісти", "Reply", "Ответить"),
-                            p, true, enabled = mail.active) { draft("Re: " + letter.subject.removePrefix("Re: ")) }
+                        if (letter.canReply) MailButton(t("Відповісти", "Reply", "Ответить"),
+                            p, true, enabled = mail.active) { composeLetter(MailDraft.reply(mail.id, letter)) }
                         MailButton(if (letter.trash) t("Відновити", "Restore", "Восстановить")
                             else t("У кошик", "Move to trash", "В корзину"), p, false) {
                             mail.trash(setOf(letter.id), !letter.trash); page = MailPage.List
@@ -305,6 +312,7 @@ internal fun MailDialog(
                     }
                 }
                 MailPage.Compose -> {
+                    val draftId = draft.requestId
                     val queued = mail.letters.any { it.sent && it.id == draftId }
                     LaunchedEffect(draftId, queued) {
                         if (queued) { page = MailPage.List; folder = MailFolder.Sent }
@@ -318,16 +326,18 @@ internal fun MailDialog(
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(t("Кому: ", "To: ", "Кому: ") + developer, color = p.muted)
-                        MailField(subject, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 200) subject = it }, t("Тема", "Subject", "Тема"), p, true)
-                        MailField(body, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 4000) body = it },
+                        MailField(draft.subject, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 200)
+                            draft = draft.copy(subject = it) }, t("Тема", "Subject", "Тема"), p, true)
+                        MailField(draft.body, { if (mail.pendingDraft != draftId && it.codePointCount(0, it.length) <= 4000)
+                            draft = draft.copy(body = it) },
                             t("Текст листа", "Message body", "Текст письма"), p, false)
                     }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                         MailButton(t("Надіслати", "Send", "Отправить"), p, true,
-                            enabled = mail.active && !queued && mail.pendingDraft == null && wait == 0L && subject.isNotBlank() && body.isNotBlank()) {
-                            mail.send(draftId, subject, body)
+                            enabled = mail.active && !queued && mail.pendingDraft == null && wait == 0L && draft.subject.isNotBlank() && draft.body.isNotBlank()) {
+                            mail.send(draft)
                         }
-                        Text("${body.codePointCount(0, body.length)} / 4000", color = p.muted)
+                        Text("${draft.body.codePointCount(0, draft.body.length)} / 4000", color = p.muted)
                         if (wait > 0) {
                             val seconds = (wait + 999) / 1000
                             Text(t("Наступний лист через $seconds с", "Send again in $seconds s", "Следующее письмо через $seconds с"), color = p.muted)

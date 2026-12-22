@@ -194,7 +194,7 @@ class MailStoreTest {
                 s.consent(true,choice)
                 s.firstControl()?.let { s.completeControl(it,MailServerState(2,true,choice,false)) }
                 s.consent(false)
-                assertFalse(s.enqueue("subject","body",100))
+                assertFalse(s.enqueue(MailDraft(s.account()!!.id,"subject","body"),100))
             }
             JdbcMailSql(file).use { db ->
                 val s=MailStore(db)
@@ -230,7 +230,7 @@ class MailStoreTest {
                 MailIncoming("1",100,"Unread","First",false),
                 MailIncoming("2",200,"Read","Second",false)),"page")
             s.setRead(setOf("2"),true)
-            assertTrue(s.enqueue("Outgoing","Third",300))
+            assertTrue(s.enqueue(MailDraft(s.account()!!.id,"Outgoing","Third"),300))
             val before=s.visible()
             s.folder(before.map { it.id }.toSet(),"trash")
             assertTrue(s.visible().all { it.trash })
@@ -246,14 +246,15 @@ class MailStoreTest {
         val file=temp.newFile()
         val request=JdbcMailSql(file).use { db ->
             val s=MailStore(db,"3.7.2-beta.5"); newBox(s)
-            assertTrue(s.enqueue("subject","body",100))
+            assertTrue(s.enqueue(MailDraft(s.account()!!.id,"subject","body"),100))
             s.outgoing()!!
         }
         JdbcMailSql(file).use { db ->
             val s=MailStore(db,"3.7.2-beta.6")
             assertEquals(request,s.outgoing())
-            assertTrue(s.enqueue("subject","body",101,request.id))
-            assertFalse(s.enqueue("other","body",102,request.id))
+            val draft=MailDraft(s.account()!!.id,"subject","body",request.id)
+            assertTrue(s.enqueue(draft,101))
+            assertFalse(s.enqueue(draft.copy(subject="other"),102))
             val payload=s.outgoing()!!.submission()
             assertEquals("byd-hud",payload.getString("appId"))
             assertEquals("3.7.2-beta.5",payload.getString("appVersion"))
@@ -312,6 +313,133 @@ class MailStoreTest {
             assertEquals(id,a.id)
             assertEquals("page",a.cursor)
             assertEquals("7",s.visible().single().id)
+        }
+    }
+
+    @Test fun upgradePreservesLegacyQueueBeforeAndAfterAttempt() {
+        val file=temp.newFile()
+        val accountId=UUID.randomUUID().toString()
+        val attempted=UUID.randomUUID().toString()
+        val waiting=UUID.randomUUID().toString()
+        // On-disk input from the pre-threads schema. An interrupted POST leaves the same queued row.
+        JdbcMailSql(file).use { db ->
+            db.exec("""CREATE TABLE letter (id TEXT PRIMARY KEY, serverId TEXT UNIQUE, subject TEXT,
+                body TEXT, stamp INTEGER, sent INTEGER, seen INTEGER, trash INTEGER DEFAULT 0, news INTEGER,
+                delivery TEXT, ack INTEGER DEFAULT 0, notify INTEGER DEFAULT 0, purged INTEGER DEFAULT 0,
+                readReceipt TEXT NOT NULL DEFAULT 'new', appId TEXT NOT NULL DEFAULT '', appVersion TEXT NOT NULL DEFAULT '')""")
+            db.exec("""INSERT INTO letter(id,subject,body,stamp,sent,seen,news,delivery,appId,appVersion)
+                VALUES(?, 'Subject','First',1,1,1,0,'queued','byd-hud','3.8.1'),
+                      (?, 'Subject','Second',2,1,1,0,'queued','','')""",attempted,waiting)
+            db.exec("""INSERT INTO letter(id,serverId,subject,body,stamp,sent,seen,news,delivery,ack,notify,readReceipt)
+                VALUES('31','31','News','Body',3,0,0,0,'received',1,1,'new'),
+                      ('32','32','Read','Body',4,0,1,0,'received',0,0,'pending')""")
+            db.exec("""CREATE TABLE account (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+                uuid TEXT UNIQUE, credential TEXT, binding TEXT, name TEXT, description TEXT, active INTEGER,
+                news INTEGER, banner INTEGER, rev INTEGER, epoch INTEGER, cursor TEXT, sendAfter INTEGER,
+                registerAfter INTEGER,registerAttempted INTEGER,lastReportedVersion TEXT,initialNews INTEGER,
+                serverActive INTEGER, serverNews INTEGER, blocked INTEGER)""")
+            db.exec("""INSERT INTO account VALUES(1,?,'sealed-token','sealed-binding','driver','car',
+                1,0,1,7,2,'saved',0,0,1,'3.8.1',0,1,0,0)""",accountId)
+            db.exec("CREATE TABLE folder (seq INTEGER PRIMARY KEY, id TEXT, action TEXT)")
+            db.exec("INSERT INTO folder VALUES(1,'32','restore')")
+        }
+        val beforeRetry=JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"3.9.0")
+            val a=s.account()!!
+            assertEquals(accountId,a.id)
+            assertEquals("sealed-token",a.credential)
+            assertEquals("sealed-binding",a.binding)
+            assertEquals("3.8.1",a.lastReportedVersion)
+            assertEquals("saved",a.cursor)
+            assertTrue(a.active && !a.news && a.banner)
+            assertEquals(MailServerState(7,true,false,false),a.server)
+            assertEquals(listOf("31"),s.ackIds())
+            assertEquals("31",s.pendingBanner().single().serverId)
+            assertEquals(listOf("32"),s.pendingReads())
+            assertEquals(MailFolderOp("1","32","32","restore"),s.folderBatch().single())
+            val first=s.outgoing()!!
+            assertEquals(attempted,first.id)
+            assertFalse(first.submission().has("replyToMessageId"))
+            assertEquals("3.8.1",first.submission().getString("appVersion"))
+            assertFalse(s.enqueue(MailDraft(a.id,first.subject,first.body,first.id),10))
+            first.submission().toString()
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"3.9.1")
+            assertEquals(beforeRetry,s.outgoing()!!.submission().toString())
+            s.receipt(s.account()!!,attempted,"50",30)
+            assertNull(s.visible().single { it.id==attempted }.threadId)
+            val next=s.outgoing()!!
+            assertEquals(waiting,next.id)
+            assertEquals(setOf("requestId","subject","body"),next.submission().keySet())
+        }
+    }
+
+    @Test fun replyKeepsTheDirectParentAndOriginalRootThroughEditsAndRestart() {
+        val file=temp.newFile()
+        val queued=JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"3.9.0"); newBox(s); s.banner(true)
+            val a=s.account()!!
+            val page=listOf(MailIncoming("103",1,"GPS","Body",false,"102","100"))
+            assertEquals(0,s.acceptPage(a.copy(id=UUID.randomUUID().toString()),page,"wrong"))
+            assertEquals(1,s.acceptPage(a,page,"page"))
+            val received=s.visible().single()
+            assertEquals("102",received.replyToMessageId)
+            assertEquals("100",received.threadId)
+            val draft=MailDraft.reply(a.id,received).copy(subject="Result",body="Done")
+            assertFalse(s.enqueue(draft.copy(mailboxId=UUID.randomUUID().toString()),2))
+            assertFalse(s.enqueue(draft.copy(replyToMessageId="102"),2))
+            assertTrue(s.enqueue(draft,2))
+            assertFalse(s.enqueue(draft.copy(replyToMessageId=null),3))
+            val request=s.outgoing()!!
+            val json=request.submission()
+            assertEquals("Result",json.getString("subject"))
+            assertEquals("103",json.get("replyToMessageId"))
+            assertFalse(json.has("threadId"))
+            assertEquals(draft.requestId,json.getString("requestId"))
+            s.bannerShown(listOf(received.id))
+            request
+        }
+        JdbcMailSql(file).use { db ->
+            val s=MailStore(db,"3.9.1")
+            val a=s.account()!!
+            assertEquals("page",a.cursor)
+            assertEquals(listOf("103"),s.ackIds())
+            assertEquals(queued.submission().toString(),s.outgoing()!!.submission().toString())
+            assertEquals(0,s.acceptPage(a,listOf(MailIncoming("103",1,"GPS","Body",false,"102","100")),"page"))
+            assertTrue(s.pendingBanner().isEmpty())
+            s.acknowledged(s.ackIds())
+            s.receipt(a,queued.id,"104",3)
+            val sent=s.visible().single { it.sent }
+            assertEquals("104",sent.serverId)
+            assertEquals("103",sent.replyToMessageId)
+            assertEquals("100",sent.threadId)
+            assertTrue(s.ackIds().isEmpty())
+            assertNull(s.outgoing())
+        }
+    }
+
+    @Test fun legacyParentBecomesRootAndIdenticalNewLettersStayIndependent() {
+        JdbcMailSql(temp.newFile()).use { db ->
+            val s=MailStore(db); newBox(s)
+            val a=s.account()!!
+            s.acceptPage(a,listOf(MailIncoming("51",1,"GPS","Question",false)),"page")
+            val reply=MailDraft.reply(a.id,s.visible().single()).copy(body="Answer")
+            val root=MailDraft(a.id,reply.subject,reply.body)
+            assertTrue(s.enqueue(reply,2))
+            assertTrue(s.enqueue(root,3))
+            assertTrue(s.enqueue(MailDraft(a.id,root.subject,root.body),4))
+            s.receipt(a,reply.requestId,"52",5)
+            assertEquals("51",s.visible().single { it.id==reply.requestId }.threadId)
+            for (serverId in listOf("53","54")) {
+                val item=s.outgoing()!!
+                val json=item.submission()
+                assertSame(org.json.JSONObject.NULL,json.get("replyToMessageId"))
+                assertFalse(json.has("threadId"))
+                s.receipt(a,item.id,serverId,6)
+                assertEquals(serverId,s.visible().single { it.id==item.id }.threadId)
+            }
+            assertNull(s.outgoing())
         }
     }
 }

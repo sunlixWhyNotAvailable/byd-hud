@@ -470,13 +470,13 @@ internal object DeveloperMailbox {
     var pendingDraft by mutableStateOf<String?>(null)
         private set
 
-    fun send(id: String,subject: String,body: String) {
+    fun send(draft: MailDraft) {
         if(pendingDraft!=null) return
-        pendingDraft=id
+        pendingDraft=draft.requestId
         local.execute {
             try {
                 val now=System.currentTimeMillis()
-                val queued=store.enqueue(subject,body,now,id)
+                val queued=store.enqueue(draft,now)
                 publish()
                 if(queued) {
                     log("stage=send/queued")
@@ -487,7 +487,7 @@ internal object DeveloperMailbox {
                         account?.active!=true -> MailFailure("queue-send","consent_inactive")
                         account.sendAfter>now -> MailFailure("queue-send","send_quota",
                             waitSeconds=(account.sendAfter-now+999)/1000)
-                        !MailStore.validText(subject,200) || !MailStore.validText(body,4000) ->
+                        !MailStore.validText(draft.subject,200) || !MailStore.validText(draft.body,4000) ->
                             MailFailure("queue-send","invalid_draft")
                         else -> MailFailure("queue-send","draft_conflict")
                     }
@@ -504,9 +504,11 @@ internal object DeveloperMailbox {
         val stack=mailFailureDetails(e)
         log("stage=${f?.stage ?: stage} reason=${f?.reason ?: "local_error"} http=${f?.status ?: 0} request=${f?.request.orEmpty()} waitSeconds=${f?.waitSeconds ?: 0} ${f?.detail.orEmpty()} causes=$stack")
         val l=language()
-        val message=when(f?.reason) {
+        val message=f?.sendRejection?.let { l.mailRejection(it) } ?: when(f?.reason) {
             "invalid_draft" -> l.choose("Перевірте тему й текст листа","Check the subject and message","Проверьте тему и текст письма")
-            "draft_conflict" -> l.choose("Чернетка з іншим текстом уже в черзі","This draft was queued with different text","Этот черновик уже в очереди с другим текстом")
+            "draft_conflict" -> l.choose("Чернетка не відповідає скриньці або збереженому листу",
+                "The draft does not match this mailbox or the saved message",
+                "Черновик не соответствует этому ящику или сохранённому письму")
             "dilink_empty" -> l.choose("Авто повернуло порожній DiLink ID","The vehicle returned an empty DiLink ID","Автомобиль вернул пустой DiLink ID")
             "dilink_denied" -> l.choose("Немає доступу до DiLink ID","Access to DiLink ID was denied","Нет доступа к DiLink ID")
             "dilink_unavailable" -> l.choose("Не вдалося прочитати DiLink ID","DiLink ID could not be read","Не удалось прочитать DiLink ID")
@@ -521,8 +523,7 @@ internal object DeveloperMailbox {
                 (f?.status?.takeIf { it>0 }?.let { " (HTTP $it)" }.orEmpty())
         }
         main.post {
-            if ((!stage.startsWith("events") && f?.status in setOf(400,401,405,413,415)) || f?.reason in setOf("invalid_credentials","mailbox_id_taken","vehicle_mismatch","app_mismatch","request_id_conflict"))
-                automaticBlocked=true
+            if (f?.blocksAutomaticMail(stage.startsWith("events")) == true) automaticBlocked=true
             status=message
         }
     }
