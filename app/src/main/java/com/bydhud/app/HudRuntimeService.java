@@ -536,10 +536,7 @@ public final class HudRuntimeService extends Service {
             }
             if (!runtimeStartInitialized && ShellRuntimeSession.takeServiceRestore()) {
                 NavHudLiveSender.get(this).restoreOutputSession();
-                NavAppDisplayController displays = NavAppDisplayController.get(this);
-                String projected = displays.persistedDashboardPackage();
-                if (!projected.isEmpty()) ClusterProjectionService.startProjection(this, projected,
-                        displays.persistedDashboardMode(), "shell-session-recovery");
+                NavAppDisplayController.get(this).restoreDashboardProjection("shell-session-recovery");
                 if (ShellRuntimeSession.restoreCaptureServices() && NavPermissionStatus.check(this).captureGranted()) {
                     NavRuntimePermissionRepair.checkAndRepairAsync(this, "shell-session-recovery", true,
                             LocalAdbBridge.AuthorizationPromptMode.NEVER);

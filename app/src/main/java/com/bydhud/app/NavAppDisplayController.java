@@ -391,6 +391,47 @@ final class NavAppDisplayController {
         }
     }
 
+    //Restores the saved dashboard app only while it is running; its window is created after this check.
+    void restoreDashboardProjection(String reason) {
+        String packageName = persistedDashboardPackage();
+        if (packageName.isEmpty()) {
+            log("", "dashboard_restore skipped package=missing reason=" + safe(reason));
+            return;
+        }
+        int dashboardMode = persistedDashboardMode();
+        long generation = projectionGenerationForPackage(packageName);
+        Thread worker = new Thread(() -> {
+            try {
+                LocalAdbBridge.ShellResult result = runCommand(packageName,
+                        "dumpsys activity activities", "dashboard_restore_check reason=" + safe(reason));
+                if (HudPrefs.isUserShutdownActive(context)
+                        || !packageName.equals(persistedDashboardPackage())
+                        || generation != projectionGenerationForPackage(packageName)) {
+                    log(packageName, "dashboard_restore skipped request changed reason=" + safe(reason));
+                } else if (!result.success()) {
+                    // An ADB error cannot establish absence, so the saved intent stays.
+                    log(packageName, "dashboard_restore skipped check failed: " + result.shortDetail()
+                            + " reason=" + safe(reason));
+                } else if (!hasRestorableTask(packageName, result.output, usesSurfaceTarget(packageName))) {
+                    log(packageName, "dashboard_restore dropped task missing reason=" + safe(reason));
+                    clearReturnedProjectionIntent(packageName, generation, "restore-task-missing:" + safe(reason));
+                } else {
+                    ClusterProjectionService.startProjection(context, packageName, dashboardMode, reason);
+                }
+            } catch (IOException | RuntimeException error) {
+                failureDetail(packageName, "dashboard-restore", error);
+            }
+        }, "BydHudDashboardRestore");
+        worker.setDaemon(true);
+        worker.start();
+    }
+
+    //The Surface window dies with this process, but a running Waze can recreate it.
+    static boolean hasRestorableTask(String packageName, String dumpsys, boolean surfaceTarget) {
+        return parseTask(packageName, dumpsys, false) != null
+                || (surfaceTarget && parseTask(packageName, dumpsys, true) != null);
+    }
+
     private NavAppDisplayState recoverSurfaceForMove(String packageName,
             NavAppDisplayState state, int targetDisplay, String reason,
             BooleanSupplier requestCurrent) {

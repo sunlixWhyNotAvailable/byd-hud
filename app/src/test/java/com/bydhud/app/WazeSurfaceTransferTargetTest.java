@@ -90,6 +90,18 @@ public class WazeSurfaceTransferTargetTest {
         assertEquals(41, NavAppDisplayController.parseTask("com.waze", returned, false).taskId);
     }
 
+    @Test public void restoresTheDashboardOnlyWhileItsAppIsRunning() {
+        assertFalse(NavAppDisplayController.hasRestorableTask("com.spotify.music", TASKS, false));
+        assertTrue(NavAppDisplayController.hasRestorableTask("com.waze", TASKS, false));
+        // After process loss only Waze remains; its Surface window can be recreated.
+        String surfaceLost = TASKS.substring(0, TASKS.indexOf("Display #27"));
+        assertTrue(NavAppDisplayController.hasRestorableTask("com.waze", surfaceLost, true));
+        String wazeClosed = TASKS.substring(TASKS.indexOf("Display #27"));
+        assertTrue(NavAppDisplayController.hasRestorableTask("com.waze", wazeClosed, true));
+        assertFalse(NavAppDisplayController.hasRestorableTask("com.waze", wazeClosed, false));
+        assertFalse(NavAppDisplayController.hasRestorableTask("com.waze", "Display #0\n", true));
+    }
+
     @Test public void rejectsMissingOrReusedSurfaceTaskWithoutSelectingWazeOrSettings() {
         assertNull(NavAppDisplayController.parseTaskId("com.waze", 41, TASKS, true));
         assertNull(NavAppDisplayController.parseTaskId("com.waze", 42, TASKS, true));

@@ -464,7 +464,8 @@ public final class ClusterProjectionService extends Service
         long transferToken = intent == null ? 0L
                 : intent.getLongExtra(EXTRA_TRANSFER_TOKEN, 0L);
         if (action.isEmpty()) {
-            restorePersistedProjection("sticky-restart-empty-action");
+            NavAppDisplayController.get(this)
+                    .restoreDashboardProjection("restore:sticky-restart-empty-action");
             return START_STICKY;
         }
         if (ACTION_RETURN.equals(action)) {
@@ -486,18 +487,6 @@ public final class ClusterProjectionService extends Service
         }
         log("unknown action=" + action + " reason=" + reason);
         return START_NOT_STICKY;
-    }
-
-    //restores app-owned dashboard projection after Android restarts this sticky service without extras.
-    private void restorePersistedProjection(String reason) {
-        String packageName = NavAppDisplayController.get(this).persistedDashboardPackage();
-        if (packageName.isEmpty()) {
-            log("sticky restore skipped empty package reason=" + safe(reason));
-            return;
-        }
-        int dashboardMode = NavAppDisplayController.get(this).persistedDashboardMode();
-        log("sticky restore package=" + packageName + " reason=" + safe(reason));
-        requestProjection(packageName, dashboardMode, "restore:" + safe(reason));
     }
 
     @Override
