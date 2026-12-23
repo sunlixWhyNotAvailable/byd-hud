@@ -23,7 +23,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -36,18 +35,24 @@ final class LogShareZip {
     private static final int BUFFER_BYTES = 64 * 1024;
     private static final long WRITER_CHECKPOINT_TIMEOUT_MS = 2_000L;
     private static final AtomicBoolean CLEANUP_STARTED = new AtomicBoolean(false);
-    private static final ThreadLocal<Consumer<Phase>> PROGRESS_LISTENER = new ThreadLocal<>();
+    private static final ThreadLocal<ProgressListener> PROGRESS_LISTENER = new ThreadLocal<>();
 
     private LogShareZip() {
     }
 
     enum Phase {
+        PREPARING,
         WAITING_FOR_WRITES,
+        WAITING_FOR_WORKER,
         COPYING,
         ARCHIVING
     }
 
-    static void attachProgressListener(Consumer<Phase> listener) {
+    interface ProgressListener { void update(Phase phase, int completedFiles, int totalFiles); }
+
+    interface FileProgress { void update(int completed, int total) throws IOException; }
+
+    static void attachProgressListener(ProgressListener listener) {
         if (listener == null) {
             PROGRESS_LISTENER.remove();
         } else {
@@ -141,9 +146,8 @@ final class LogShareZip {
             NavigatorPatchReportStore.CachedSummary reports =
                     NavigatorPatchReportStore.cachedSummary();
             List<SnapshotFile> files;
-            NavigationLogStorage.lockTopologyRead();
-            try { files = snapshotFiles(roots, days, reports.days); }
-            finally { NavigationLogStorage.unlockTopologyRead(); }
+            // Retention and rotation already honor the day pin; enumeration must not block writers.
+            files = snapshotFiles(roots, days, reports.days);
             addIncidentSources(files, incidents);
             long bytes = 0L;
             for (SnapshotFile file : files) {
@@ -185,10 +189,14 @@ final class LogShareZip {
             }
             if (!hasRequest) {
                 checkedDays(days);
+                phase(Phase.PREPARING, 0);
                 List<JSONObject> reportList = NavigatorPatchReportStore.snapshotAll(context);
+                phase(Phase.WAITING_FOR_WRITES, 0);
+                boolean checkpoint = WazeCaptureDebugWriter.get().awaitCheckpoint(WRITER_CHECKPOINT_TIMEOUT_MS);
+                checkCancelled();
+                phase(Phase.PREPARING, 0);
                 Map<String, Long> reportDays = NavigatorPatchReportStore.reportDays(reportList);
                 JSONObject reports = NavigatorPatchReportStore.exportSnapshot(reportList);
-                boolean checkpoint = WazeCaptureDebugWriter.get().awaitCheckpoint(WRITER_CHECKPOINT_TIMEOUT_MS);
                 org.json.JSONArray sources = new org.json.JSONArray();
                 List<String> omissions = new ArrayList<>();
                 List<NavigationLogStorage.StorageRoot> roots = NavigationLogStorage.accessibleRoots(context);
@@ -197,12 +205,12 @@ final class LogShareZip {
                     NavigationLogStorage.pinExportDays(days);
                     pinned = true;
                 } finally { NavigationLogStorage.unlockTopologyWrite(); }
-                // Pins prevent removal/rotation; the read gate permits ordinary journal appends.
-                List<SnapshotFile> files;
-                NavigationLogStorage.lockTopologyRead();
-                try { files = snapshotFiles(roots, days, reportDays); }
-                finally { NavigationLogStorage.unlockTopologyRead(); }
+                // Day pins prevent managed retention and rotation without holding the topology gate.
+                List<SnapshotFile> files = snapshotFiles(roots, days, reportDays);
+                int prepared = 0;
+                phase(Phase.PREPARING, 0, files.size());
                 for (SnapshotFile file : files) {
+                    checkCancelled();
                     JSONObject source = new JSONObject().put("path", file.file.getCanonicalPath())
                             .put("entry", file.entryName).put("length", file.length);
                     if (file.file.getName().endsWith(".json")) {
@@ -219,6 +227,8 @@ final class LogShareZip {
                         source.put("path", frozen.getPath()).put("length", frozen.length());
                     }
                     sources.put(source);
+                    if (++prepared % 32 == 0 || prepared == files.size())
+                        phase(Phase.PREPARING, prepared, files.size());
                 }
                 JSONObject health = freezeIncidentSources(context, days, job, sources, omissions);
                 if (mailbox != null) mailbox.writeTo(health);
@@ -227,8 +237,11 @@ final class LogShareZip {
                         .put("checkpoint", checkpoint).put("days", new org.json.JSONArray(days))
                         .put("omissions", new org.json.JSONArray(omissions))
                         .put("uploadId", uploadId);
+                phase(Phase.WAITING_FOR_WORKER, 0);
                 try {
-                    ShellWorkClient.prepare(context, "log", operationId, input);
+                    ShellWorkClient.prepare(context, "log", operationId, input,
+                            (done, total) -> phase(Phase.COPYING, done, total));
+                    phase(Phase.WAITING_FOR_WORKER, 0);
                 } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {
                     if (Thread.currentThread().isInterrupted()) throw unknown;
                     prepareRetryable = unknown;
@@ -237,6 +250,7 @@ final class LogShareZip {
                     prepareRetryable = busy;
                 }
             } else {
+                phase(Phase.WAITING_FOR_WORKER, 0);
                 if (!pinned) {
                     NavigationLogStorage.withWriteLock(
                             () -> NavigationLogStorage.pinExportDays(days));
@@ -288,9 +302,10 @@ final class LogShareZip {
 
     private static JSONObject awaitExport(Context context, File job, String operationId) throws Exception {
         return ShellWorkClient.await(context, job, current -> {
-            String stage = current.optString("phase");
-            if ("COPYING".equals(stage) || "ARCHIVING".equals(stage)) phase(Phase.valueOf(stage), 0);
-        });
+            String stage = current == null ? "" : current.optString("phase");
+            if ("PREPARING".equals(stage) || "COPYING".equals(stage) || "ARCHIVING".equals(stage))
+                phase(Phase.valueOf(stage), current.optInt("completedFiles"), current.optInt("totalFiles"));
+        }, (done, total) -> phase(Phase.COPYING, done, total));
     }
 
     static JSONObject runInShell(Context context, JSONObject input) throws Exception {
@@ -319,8 +334,9 @@ final class LogShareZip {
         }
         try {
             ShellWorkFiles.directory(staging);
-            ShellWorkEntryPoint.progress(new JSONObject().put("phase", "COPYING"));
-            List<SnapshotFile> files = copySnapshotToStaging(staging, sources, omissions, corruptions);
+            // Registration has already frozen the selected bytes; do not copy the whole day again.
+            List<SnapshotFile> files = inspectSnapshotSources(sources, omissions, corruptions,
+                    (done, total) -> workerProgress(Phase.PREPARING, done, total));
             JSONObject reports = input.getJSONObject("reports");
             if (files.isEmpty() && !reportsCoverSelectedDay(reports, input.optJSONArray("days"))) {
                 throw new IOException("No recording files or selected-day patch reports copied: " + omissions);
@@ -328,8 +344,8 @@ final class LogShareZip {
             boolean incomplete = addWriterStatus(staging, files, ShellWorkEntryPoint.strings(input.getJSONArray("days")),
                     input.getBoolean("checkpoint"), true, reports, omissions, corruptions,
                     input.getJSONObject("health"));
-            ShellWorkEntryPoint.progress(new JSONObject().put("phase", "ARCHIVING"));
-            NavigatorPatchReportStore.ExportResult exported = writeZip(part, files, context, reports);
+            NavigatorPatchReportStore.ExportResult exported = writeZip(part, files, context, reports,
+                    (done, total) -> workerProgress(Phase.ARCHIVING, done, total));
             checkCancelled();
             if (!part.renameTo(output)) throw new IOException("Final archive rename failed");
             return new JSONObject().put("file", output.getPath()).put("outcome", incomplete ? "PARTIAL" : "FULL")
@@ -396,7 +412,7 @@ final class LogShareZip {
         List<byte[]> incidents = new ArrayList<>();
         for (SnapshotFile file : files) {
             if (file.entryName.endsWith("/diagnostics/" + RuntimeIncidentRecorder.FILE_NAME)) {
-                incidents.add(Files.readAllBytes(file.file.toPath()));
+                incidents.add(readSnapshotBytes(file));
             }
         }
         try { return RuntimeIncidentRecorder.summarize(incidents); }
@@ -475,7 +491,7 @@ final class LogShareZip {
                     || !file.entryName.endsWith("/status.json")) continue;
             try {
                 records.add(new JSONObject(new String(
-                        Files.readAllBytes(file.file.toPath()), StandardCharsets.UTF_8)));
+                        readSnapshotBytes(file), StandardCharsets.UTF_8)));
             } catch (IOException | JSONException error) {
                 records.add(new JSONObject().put("status", "unreadable"));
                 unreadable.put(new JSONObject().put("file", file.entryName)
@@ -595,6 +611,7 @@ final class LogShareZip {
         List<File> pending = new ArrayList<>();
         pending.add(dayRoot);
         while (!pending.isEmpty()) {
+            checkCancelled();
             File current = pending.remove(pending.size() - 1);
             String relative = requireSafeRelative(dayRoot, current, false);
             if (current.isDirectory()) {
@@ -605,11 +622,12 @@ final class LogShareZip {
                 Collections.addAll(pending, children);
                 continue;
             }
+            // A transient recording artifact may be renamed before we reach it.
+            if (current.getName().startsWith(".") || current.getName().endsWith(".tmp")
+                    || (current.getName().endsWith(".part") && !current.getName().equals("logcat.log.part"))) continue;
             if (!current.isFile()) {
                 throw new IOException("non-regular file");
             }
-            if (current.getName().startsWith(".") || current.getName().endsWith(".tmp")
-                    || (current.getName().endsWith(".part") && !current.getName().equals("logcat.log.part"))) continue;
             String canonical = current.getCanonicalPath();
             if (!canonicalFiles.add(canonical)) {
                 throw new IOException("duplicate source file");
@@ -675,60 +693,77 @@ final class LogShareZip {
         }
     }
 
-    static List<SnapshotFile> copySnapshotToStaging(File staging, List<SnapshotFile> sources,
-            List<String> omissions, List<String> corruptions) throws IOException {
-        List<SnapshotFile> copied = new ArrayList<>(sources.size());
+    // The registered input files are immutable private snapshots. Read text only to
+    // determine integrity and the last complete record; leave all source bytes intact.
+    static List<SnapshotFile> inspectSnapshotSources(List<SnapshotFile> sources,
+            List<String> omissions, List<String> corruptions, FileProgress progress) throws IOException {
+        List<SnapshotFile> usable = new ArrayList<>(sources.size());
+        byte[] buffer = new byte[BUFFER_BYTES];
+        int done = 0;
+        if (progress != null) progress.update(0, sources.size());
         for (SnapshotFile source : sources) {
             checkCancelled();
-            File target = new File(staging,
-                    source.entryName.replace('/', File.separatorChar));
-            File parent = target.getParentFile();
-            if (parent == null || (!parent.isDirectory() && !parent.mkdirs())) {
-                throw new IOException("cannot create staging path");
-            }
             try {
-                String corruption = copyFile(source, target);
-                if (corruption != null) corruptions.add(source.entryName + ": " + corruption);
-                else if (appendLog(source.file)) trimIncompleteLine(target, source.entryName, omissions);
-                target.setLastModified(source.file.lastModified());
-                copied.add(new SnapshotFile(target, source.entryName, target.length()));
+                long length = source.captured == null ? source.length : source.captured.length;
+                if (length < 0L || (source.captured == null &&
+                        (!source.file.isFile() || source.file.length() < length))) {
+                    throw new EOFException("source truncated or missing: " + source.entryName);
+                }
+                long firstNul = -1L, nulBytes = 0L, lastLine = 0L;
+                if (appendLog(new File(source.entryName))) {
+                    try (InputStream input = snapshotInput(source)) {
+                        long offset = 0L;
+                        while (offset < length) {
+                            checkCancelled();
+                            int read = input.read(buffer, 0, (int) Math.min(buffer.length, length - offset));
+                            if (read < 0) throw new EOFException("source truncated: " + source.entryName);
+                            if (read == 0) continue;
+                            for (int i = 0; i < read; i++) {
+                                if (buffer[i] == 0) {
+                                    if (firstNul < 0L) firstNul = offset + i;
+                                    nulBytes++;
+                                }
+                                if (buffer[i] == '\n') lastLine = offset + i + 1;
+                            }
+                            offset += read;
+                        }
+                    }
+                    if (nulBytes > 0L) {
+                        corruptions.add(source.entryName + ": NUL bytes=" + nulBytes
+                                + " firstByteOffset=" + firstNul + "; original snapshot bytes preserved");
+                    } else if (lastLine != length) {
+                        omissions.add(source.entryName + (lastLine == 0L
+                                ? ": no complete record at snapshot boundary"
+                                : ": incomplete trailing record omitted"));
+                        length = lastLine;
+                    }
+                } else if (source.captured == null) {
+                    // Confirm readability without another full binary-file pass.
+                    try (InputStream ignored = snapshotInput(source)) { }
+                }
+                SnapshotFile selected = new SnapshotFile(source.file, source.entryName, length);
+                selected.captured = source.captured;
+                usable.add(selected);
             } catch (InterruptedIOException cancelled) { throw cancelled; }
-            catch (IOException failed) {
-                deleteArtifact(target);
-                omissions.add(source.entryName + ": " + failed.getMessage());
-            }
+            catch (IOException failed) { omissions.add(source.entryName + ": " + failed.getMessage()); }
+            if (progress != null && (++done % 32 == 0 || done == sources.size()))
+                progress.update(done, sources.size());
         }
-        return copied;
+        return usable;
     }
 
-    private static String copyFile(SnapshotFile source, File target) throws IOException {
-        byte[] buffer = new byte[BUFFER_BYTES];
-        boolean textLog = appendLog(source.file);
-        long offset = 0L, firstNul = -1L, nulBytes = 0L;
-        try (InputStream input = source.captured == null ? openSnapshotSource(source.file)
-                     : new ByteArrayInputStream(source.captured);
-             FileOutputStream output = new FileOutputStream(target, false)) {
-            long remaining = source.captured == null ? source.length : source.captured.length;
-            while (remaining > 0L) {
-                checkCancelled();
-                int read = input.read(buffer, 0,
-                        (int) Math.min((long) buffer.length, remaining));
-                if (read < 0) {
-                    throw new EOFException("source truncated: " + source.entryName);
-                }
-                output.write(buffer, 0, read);
-                if (textLog) {
-                    for (int i = 0; i < read; i++) if (buffer[i] == 0) {
-                        if (firstNul < 0L) firstNul = offset + i;
-                        nulBytes++;
-                    }
-                }
-                offset += read;
-                remaining -= read;
-            }
+    private static InputStream snapshotInput(SnapshotFile source) throws IOException {
+        return source.captured == null ? openSnapshotSource(source.file)
+                : new ByteArrayInputStream(source.captured);
+    }
+
+    private static byte[] readSnapshotBytes(SnapshotFile source) throws IOException {
+        if (source.length > Integer.MAX_VALUE) throw new IOException("Metadata too large: " + source.entryName);
+        byte[] bytes = new byte[(int) source.length];
+        try (java.io.DataInputStream input = new java.io.DataInputStream(snapshotInput(source))) {
+            input.readFully(bytes);
         }
-        return nulBytes == 0L ? null : "NUL bytes=" + nulBytes + " firstByteOffset=" + firstNul
-                + "; original snapshot bytes preserved";
+        return bytes;
     }
 
     private static FileInputStream openSnapshotSource(File file) throws IOException {
@@ -744,29 +779,18 @@ final class LogShareZip {
         return file.getName().matches("(?i).+\\.(log|jsonl)(\\.\\d+|\\.part-\\d+)?")
                 || file.getName().equals("logcat.log.part") || file.getName().equals("logcat.txt");
     }
-    private static void trimIncompleteLine(File file, String name, List<String> omissions) throws IOException {
-        try (java.io.RandomAccessFile input = new java.io.RandomAccessFile(file, "rw")) {
-            long length = input.length(), position = length;
-            if (length == 0) return;
-            byte[] tail = new byte[BUFFER_BYTES];
-            while (position > 0) {
-                checkCancelled();
-                int count = (int) Math.min(position, tail.length);
-                position -= count; input.seek(position); input.readFully(tail, 0, count);
-                for (int i = count - 1; i >= 0; i--) if (tail[i] == '\n') {
-                    long complete = position + i + 1;
-                    if (complete != length) { input.setLength(complete); omissions.add(name + ": incomplete trailing record omitted"); }
-                    return;
-                }
-            }
-            input.setLength(0); omissions.add(name + ": no complete record at snapshot boundary");
-        }
-    }
-
     static NavigatorPatchReportStore.ExportResult writeZip(
             File part, List<SnapshotFile> files, Context context, JSONObject reportSnapshot)
             throws IOException {
+        return writeZip(part, files, context, reportSnapshot, null);
+    }
+
+    static NavigatorPatchReportStore.ExportResult writeZip(
+            File part, List<SnapshotFile> files, Context context, JSONObject reportSnapshot,
+            FileProgress progress) throws IOException {
         byte[] buffer = new byte[BUFFER_BYTES];
+        int done = 0;
+        if (progress != null) progress.update(0, files.size());
         try (FileOutputStream fileOut = new FileOutputStream(part, false);
              ZipOutputStream zip = new ZipOutputStream(fileOut)) {
             for (SnapshotFile source : files) {
@@ -774,7 +798,7 @@ final class LogShareZip {
                 ZipEntry entry = new ZipEntry(source.entryName);
                 entry.setTime(source.file.lastModified());
                 zip.putNextEntry(entry);
-                try (FileInputStream input = new FileInputStream(source.file)) {
+                try (InputStream input = snapshotInput(source)) {
                     long remaining = source.length;
                     while (remaining > 0L) {
                         checkCancelled();
@@ -788,17 +812,30 @@ final class LogShareZip {
                     }
                 }
                 zip.closeEntry();
+                if (progress != null && (++done % 32 == 0 || done == files.size()))
+                    progress.update(done, files.size());
             }
             return NavigatorPatchReportStore.writeReports(context, zip, reportSnapshot);
         }
     }
 
+    private static void workerProgress(Phase phase, int done, int total) throws IOException {
+        try {
+            ShellWorkEntryPoint.progress(new JSONObject().put("phase", phase.name())
+                    .put("completedFiles", done).put("totalFiles", total));
+        } catch (JSONException error) { throw new IOException("Cannot encode export progress", error); }
+    }
+
     private static void phase(Phase phase, int pendingTasks) {
         Log.i(TAG, "share_phase phase=" + phase + " pending=" + pendingTasks);
-        Consumer<Phase> listener = PROGRESS_LISTENER.get();
+        phase(phase, 0, 0);
+    }
+
+    private static void phase(Phase phase, int done, int total) {
+        ProgressListener listener = PROGRESS_LISTENER.get();
         if (listener == null) return;
         try {
-            listener.accept(phase);
+            listener.update(phase, done, total);
         } catch (RuntimeException error) {
             Log.w(TAG, "share progress callback failed", error);
         }

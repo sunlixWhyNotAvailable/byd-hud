@@ -339,6 +339,11 @@ final class ShellWorkClient {
     }
 
     static File prepare(Context context, String type, String id, JSONObject input) throws Exception {
+        return prepare(context, type, id, input, null);
+    }
+
+    static File prepare(Context context, String type, String id, JSONObject input,
+            java.util.function.BiConsumer<Integer, Integer> registrationProgress) throws Exception {
         requireAttached(context, id, null);
         File artifact = job(context, type, id);
         File expectationFile = expectationFile(context, type, id);
@@ -376,6 +381,8 @@ final class ShellWorkClient {
                         0, new ParcelFileDescriptor[0], false, boot);
             }
             int next = registered.getInt("next_snapshot", -1);
+            if (registrationProgress != null && next >= 0 && next <= files.length())
+                registrationProgress.accept(next, files.length());
             while ("REGISTERING".equals(registered.getString("state"))) {
                 if (Thread.currentThread().isInterrupted()) throw new java.io.InterruptedIOException("Shell registration cancelled");
                 if (next < 0 || next > files.length()) throw new IOException("Invalid shell input cursor");
@@ -394,6 +401,7 @@ final class ShellWorkClient {
                 int accepted = registered.getInt("next_snapshot", -1);
                 if (accepted != next + count) throw new IOException("Shell input batch was not accepted completely");
                 next = accepted;
+                if (registrationProgress != null) registrationProgress.accept(next, files.length());
             }
             String stage = registered.getString("state", "");
             if (!("REGISTERED".equals(stage) || "RUNNING".equals(stage) || "SUCCEEDED".equals(stage)))
@@ -571,6 +579,11 @@ final class ShellWorkClient {
     }
 
     static JSONObject await(Context context, File artifact, Consumer<JSONObject> progress) throws Exception {
+        return await(context, artifact, progress, null);
+    }
+
+    static JSONObject await(Context context, File artifact, Consumer<JSONObject> progress,
+            java.util.function.BiConsumer<Integer, Integer> registrationProgress) throws Exception {
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
             throw new IOException("Shell job cannot wait on UI thread");
         JSONObject expected = expected(context, artifact);
@@ -588,7 +601,7 @@ final class ShellWorkClient {
                 try {
                     reconciliation.beforeCall();
                     prepare(context, expected.getString("type"), expected.getString("id"),
-                            expected.getJSONObject("input"));
+                            expected.getJSONObject("input"), registrationProgress);
                     reconciliation.healthy();
                     break;
                 } catch (InstrumentProxyManager.ShellWorkOutcomeUnknownException unknown) {

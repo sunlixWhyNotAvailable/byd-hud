@@ -5517,7 +5517,10 @@ private fun OperationProgressStack(
                 }
             }
             val phase = when (state.phase) {
+                StorageLogSharePhase.PREPARING -> language.choose("Підготовка архіву", "Preparing archive", "Подготовка архива")
                 StorageLogSharePhase.WAITING_FOR_WRITES -> shareCopy.waitingForWrites
+                StorageLogSharePhase.WAITING_FOR_WORKER -> language.choose(
+                    "Очікування запуску архівування", "Waiting for archive worker", "Ожидание запуска архивации")
                 StorageLogSharePhase.COPYING -> shareCopy.copying
                 StorageLogSharePhase.ARCHIVING -> shareCopy.archiving
                 StorageLogSharePhase.WAITING_FOR_SHARE -> language.choose("Очікування Android Share", "Waiting for Android share", "Ожидание Android Share")
@@ -5544,6 +5547,8 @@ private fun OperationProgressStack(
                     else -> language.choose("Не вдалося зберегти", "Save failed", "Не удалось сохранить")
                 }
             }
+            val preparingFiles = state.progressFilesTotal > 0 && state.phase in setOf(
+                StorageLogSharePhase.PREPARING, StorageLogSharePhase.COPYING, StorageLogSharePhase.ARCHIVING)
             val summary = if (state.destination == ArchiveExportDestination.SAVE_AS &&
                 state.phase in setOf(
                     StorageLogSharePhase.WAITING_FOR_DESTINATION,
@@ -5555,7 +5560,8 @@ private fun OperationProgressStack(
                     "Журнали зібрано частково · ", "Logs collected partially · ", "Журналы собраны частично · "))
                 if (state.patchReportsIncomplete) append(language.choose(
                     "Є незавершені звіти патчера · ", "Patch reports pending · ", "Есть незавершённые отчёты патчера · "))
-                if (state.foundFiles > 0) append("${state.foundFiles} ${language.choose("файлів", "files", "файлов")}")
+                if (preparingFiles) append("${state.progressFilesDone}/${state.progressFilesTotal} ${language.choose("файлів", "files", "файлов")}")
+                else if (state.foundFiles > 0) append("${state.foundFiles} ${language.choose("файлів", "files", "файлов")}")
                 if (state.knownBytes > 0) {
                     if (isNotEmpty()) append(" · ")
                     append(formatBytes(state.knownBytes, copy))
@@ -5598,7 +5604,9 @@ private fun OperationProgressStack(
                     (state.phase == StorageLogSharePhase.SENT || state.phase == StorageLogSharePhase.READY),
                 progressPercent = if (state.phase == StorageLogSharePhase.SAVING_DOCUMENT &&
                     state.saveTotalBytes > 0L
-                ) (state.savedBytes * 100L / state.saveTotalBytes).toInt().coerceIn(0, 100) else null,
+                ) (state.savedBytes * 100L / state.saveTotalBytes).toInt().coerceIn(0, 100)
+                else if (preparingFiles) (state.progressFilesDone * 100L / state.progressFilesTotal).toInt()
+                else null,
                 stopActionText = if (state.destination == ArchiveExportDestination.SAVE_AS) {
                     language.choose("Скасувати", "Cancel", "Отмена")
                 } else "",
@@ -5862,7 +5870,8 @@ private fun OperationProgressCard(
 }
 
 private fun storageLogShareBusy(phase: StorageLogSharePhase): Boolean = when (phase) {
-    StorageLogSharePhase.WAITING_FOR_WRITES, StorageLogSharePhase.COPYING,
+    StorageLogSharePhase.PREPARING, StorageLogSharePhase.WAITING_FOR_WRITES,
+    StorageLogSharePhase.WAITING_FOR_WORKER, StorageLogSharePhase.COPYING,
     StorageLogSharePhase.ARCHIVING, StorageLogSharePhase.UPLOADING,
     StorageLogSharePhase.CANCELLING, StorageLogSharePhase.WAITING_FOR_DESTINATION,
     StorageLogSharePhase.SAVING_DOCUMENT -> true
@@ -5872,7 +5881,8 @@ private fun storageLogShareBusy(phase: StorageLogSharePhase): Boolean = when (ph
 }
 
 private fun storageLogSharePreparationBusy(phase: StorageLogSharePhase): Boolean = when (phase) {
-    StorageLogSharePhase.WAITING_FOR_WRITES, StorageLogSharePhase.COPYING,
+    StorageLogSharePhase.PREPARING, StorageLogSharePhase.WAITING_FOR_WRITES,
+    StorageLogSharePhase.WAITING_FOR_WORKER, StorageLogSharePhase.COPYING,
     StorageLogSharePhase.ARCHIVING, StorageLogSharePhase.CANCELLING,
     StorageLogSharePhase.WAITING_FOR_DESTINATION, StorageLogSharePhase.SAVING_DOCUMENT,
     StorageLogSharePhase.OVERSIZED -> true

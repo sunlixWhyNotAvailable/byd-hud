@@ -11,7 +11,7 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 enum class StorageLogSharePhase {
-    WAITING_FOR_WRITES, COPYING, ARCHIVING, OVERSIZED, WAITING_FOR_SHARE, READY,
+    PREPARING, WAITING_FOR_WRITES, WAITING_FOR_WORKER, COPYING, ARCHIVING, OVERSIZED, WAITING_FOR_SHARE, READY,
     UPLOADING, SENT, FAILED, DELIVERY_UNCONFIRMED, CANCELLING, CANCELLED, OUTCOME_UNKNOWN, ARCHIVE_READY,
     WAITING_FOR_DESTINATION, SAVING_DOCUMENT, SAVE_RESULT
 }
@@ -45,7 +45,9 @@ data class StorageLogShareSnapshot(
     val saveSucceeded: Boolean? = null,
     val saveCancelled: Boolean = false,
     val lastPhase: String = "",
-    val mailbox: LogMailboxSnapshot? = null
+    val mailbox: LogMailboxSnapshot? = null,
+    val progressFilesDone: Int = 0,
+    val progressFilesTotal: Int = 0
 )
 
 internal fun storageLogShareElapsedSeconds(
@@ -170,7 +172,7 @@ object StorageLogShareWorkflow {
             operationId = operationId,
             // Restoring an older operation must never attach today's profile.
             mailbox = if (restored == null) DeveloperMailbox.logExportSnapshot() else LogMailboxSnapshot.readFrom(restored),
-            phase = restored?.optString("phase")?.let { StorageLogSharePhase.valueOf(it) } ?: StorageLogSharePhase.WAITING_FOR_WRITES,
+            phase = restored?.optString("phase")?.let { StorageLogSharePhase.valueOf(it) } ?: StorageLogSharePhase.PREPARING,
             startedAtEpochMs = restored?.optLong("started") ?: System.currentTimeMillis(),
             startedAtElapsedMs = restored?.optLong("elapsed") ?: SystemClock.elapsedRealtime(),
             foundFiles = selectedFileCount.coerceAtLeast(0),
@@ -216,12 +218,14 @@ object StorageLogShareWorkflow {
         var reconcilingRestoredCancellation = false
         try {
             if (activePreparation !== control) return
-            LogShareZip.attachProgressListener { phase ->
-                transition(control, when (phase) {
+            LogShareZip.attachProgressListener { phase, done, total ->
+                preparationProgress(control, when (phase) {
+                    LogShareZip.Phase.PREPARING -> StorageLogSharePhase.PREPARING
                     LogShareZip.Phase.WAITING_FOR_WRITES -> StorageLogSharePhase.WAITING_FOR_WRITES
+                    LogShareZip.Phase.WAITING_FOR_WORKER -> StorageLogSharePhase.WAITING_FOR_WORKER
                     LogShareZip.Phase.COPYING -> StorageLogSharePhase.COPYING
                     LogShareZip.Phase.ARCHIVING -> StorageLogSharePhase.ARCHIVING
-                })
+                }, done, total)
             }
             val restored = find(control.operationId) ?: return
             if (activePreparation !== control || HudPrefs.isUserShutdownActive(app)) return
@@ -499,7 +503,9 @@ object StorageLogShareWorkflow {
             return eventContext?.let { ArchiveDocumentSave.cancel(it, operationId) } == true
         }
         if (current.phase !in setOf(
+                StorageLogSharePhase.PREPARING,
                 StorageLogSharePhase.WAITING_FOR_WRITES,
+                StorageLogSharePhase.WAITING_FOR_WORKER,
                 StorageLogSharePhase.COPYING,
                 StorageLogSharePhase.ARCHIVING,
                 StorageLogSharePhase.OVERSIZED
@@ -684,7 +690,9 @@ object StorageLogShareWorkflow {
     fun dismiss(operationId: String): Boolean {
         val current = find(operationId) ?: return false
         if (current.phase in setOf(
+                StorageLogSharePhase.PREPARING,
                 StorageLogSharePhase.WAITING_FOR_WRITES,
+                StorageLogSharePhase.WAITING_FOR_WORKER,
                 StorageLogSharePhase.COPYING,
                 StorageLogSharePhase.ARCHIVING,
                 StorageLogSharePhase.CANCELLING,
@@ -771,6 +779,22 @@ object StorageLogShareWorkflow {
     }
 
     @Synchronized
+    private fun preparationProgress(control: StorageLogShareControl,
+                                    phase: StorageLogSharePhase, done: Int, total: Int) {
+        if (activePreparation !== control || control.cancelled) return
+        val current = find(control.operationId) ?: return
+        val changedPhase = current.phase != phase
+        val boundedTotal = total.coerceAtLeast(0)
+        val boundedDone = done.coerceIn(0, boundedTotal)
+        if (!changedPhase && current.progressFilesDone == boundedDone &&
+            current.progressFilesTotal == boundedTotal) return
+        update(control.operationId, persistChange = changedPhase) {
+            it.copy(phase = phase, progressFilesDone = boundedDone, progressFilesTotal = boundedTotal)
+        }
+        if (changedPhase) log(control.operationId, "phase=$phase archive_bytes=${current.archiveBytes}")
+    }
+
+    @Synchronized
     private fun transition(
         control: StorageLogShareControl,
         phase: StorageLogSharePhase,
@@ -782,6 +806,8 @@ object StorageLogShareWorkflow {
         val changed = update(control.operationId) {
             it.copy(
                 phase = phase,
+                progressFilesDone = 0,
+                progressFilesTotal = 0,
                 detail = detail,
                 currentFile = currentFile.ifEmpty { it.currentFile },
                 archiveBytes = if (archiveBytes > 0L) archiveBytes else it.archiveBytes
@@ -962,7 +988,9 @@ object StorageLogShareWorkflow {
             snapshot.toDeveloper || snapshot.phase in setOf(
                 StorageLogSharePhase.OUTCOME_UNKNOWN, StorageLogSharePhase.ARCHIVE_READY,
                 StorageLogSharePhase.CANCELLING,
+                StorageLogSharePhase.PREPARING,
                 StorageLogSharePhase.WAITING_FOR_WRITES,
+                StorageLogSharePhase.WAITING_FOR_WORKER,
                 StorageLogSharePhase.COPYING,
                 StorageLogSharePhase.ARCHIVING,
                 StorageLogSharePhase.WAITING_FOR_SHARE,
@@ -998,7 +1026,8 @@ object StorageLogShareWorkflow {
                 runCatching { ArchiveExportDestination.valueOf(it) }.getOrNull()
             } ?: if (developer) ArchiveExportDestination.DEVELOPER else ArchiveExportDestination.SHARE
             val report = if (developer) SentryLogReport(value.optString("comment"), value.optString("title")) else null
-            if (phase in setOf(StorageLogSharePhase.WAITING_FOR_WRITES, StorageLogSharePhase.COPYING,
+            if (phase in setOf(StorageLogSharePhase.PREPARING, StorageLogSharePhase.WAITING_FOR_WRITES,
+                    StorageLogSharePhase.WAITING_FOR_WORKER, StorageLogSharePhase.COPYING,
                     StorageLogSharePhase.ARCHIVING, StorageLogSharePhase.CANCELLING,
                     StorageLogSharePhase.OVERSIZED, StorageLogSharePhase.WAITING_FOR_SHARE)) {
                 if (report != null) reports[id] = report

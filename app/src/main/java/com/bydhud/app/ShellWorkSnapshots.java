@@ -150,9 +150,14 @@ final class ShellWorkSnapshots {
             }
             Files.move(part.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE,
                     StandardCopyOption.REPLACE_EXISTING);
-            StringBuilder sha = new StringBuilder(64);
-            for (byte value : digest.digest()) sha.append(String.format(Locale.ROOT, "%02x", value & 255));
-            return new JSONObject().put("length", length).put("sha256", sha.toString());
+            // Preserve the same SHA-256 receipt without constructing a formatter per byte.
+            byte[] hash = digest.digest();
+            char[] sha = new char[hash.length * 2];
+            for (int i = 0; i < hash.length; i++) {
+                sha[i * 2] = Character.forDigit((hash[i] & 0xff) >>> 4, 16);
+                sha[i * 2 + 1] = Character.forDigit(hash[i] & 0xf, 16);
+            }
+            return new JSONObject().put("length", length).put("sha256", new String(sha));
         } finally { Files.deleteIfExists(part.toPath()); }
     }
 
