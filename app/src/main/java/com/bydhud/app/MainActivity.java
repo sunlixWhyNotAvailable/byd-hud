@@ -136,6 +136,7 @@ public final class MainActivity extends ComponentActivity {
             AdbAuthorizationUiPolicy.AutoState.IDLE;
     private boolean mainUiReady;
     private boolean activityResumed;
+    private boolean channelsHandledOnStart;
     private boolean activityWindowFocused;
     private boolean dashboardMoveInProgress;
     private String composeBlockingUiFlow = "compose-starting";
@@ -209,7 +210,6 @@ public final class MainActivity extends ComponentActivity {
         HudGraphicPayload.setContext(this);
         LogShareZip.cleanupStaleArtifactsAsync(this);
         NavigationLogStorage.cleanupRetiredStorageDaysAsync(this);
-        HudRuntimeSupervisor.ensureStartedAsync(this, "activity-create");
         hudOutput = HudOutputCoordinator.get(this);
         NavAppDisplayController displayController = NavAppDisplayController.get(this);
         dashboardMoveInProgress = displayController.setListener(moveInProgress -> runOnUiThread(() -> {
@@ -239,7 +239,7 @@ public final class MainActivity extends ComponentActivity {
     protected void onStart() {
         super.onStart();
         DashboardWidgetController.onAppOpened(this);
-        HudRuntimeSupervisor.ensureStartedAsync(this, "activity-start");
+        if (!exitRequested) channelsHandledOnStart = HudRuntimeService.onActivityStarted(this);
         maybeStartPendingAdbAuthorization();
     }
 
@@ -250,7 +250,8 @@ public final class MainActivity extends ComponentActivity {
         mainDisplayGuard.check(this, "resume");
         ShanghaiTestController.get(this).recoverOwned("activity-open");
         if (!exitRequested) {
-            NavHudLiveSender.get(this).resumeUserRuntime("activity-resume");
+            if (!channelsHandledOnStart) HudRuntimeService.onActivityResumed(this);
+            channelsHandledOnStart = false;
             AppUpdateManager.onSessionEntry(this);
         }
         activityResumed = true;

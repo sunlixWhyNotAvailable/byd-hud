@@ -278,14 +278,15 @@ final class NavHudLiveSender {
         });
     }
 
-    void resumeUserRuntime(String reason) {
-        if (!activateUserRuntime(context)) return;
+    void reconcileRuntimeChannels(String reason) {
         handler.post(() -> {
-            if (!isRuntimeEnabled()) return;
+            if (!isRuntimeEnabled() || HudRuntimeUpgradeGuard.hasPendingHardReset(context)) return;
+            // A wait-route or observer request on this same handler also satisfies the refresh.
+            lastWazeRouteStateRequestMs = 0L;
             String selected = NavCapturePrefs.getHudPackage(context);
-            if (NavCapturePrefs.isHudEnabled(context, selected)) startOnMain(selected, reason);
+            if (!selected.isEmpty()) startOnMain(selected, reason);
             refreshTbtObserversOnMain();
-            requestWazeRouteStateSnapshot(reason, true);
+            if (lastWazeRouteStateRequestMs == 0L) requestWazeRouteStateSnapshot(reason, true);
         });
     }
 

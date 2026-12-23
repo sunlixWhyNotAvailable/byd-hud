@@ -248,6 +248,45 @@ public final class HudRuntimeService extends Service {
         });
     }
 
+    // Activity callbacks and completeRuntimeStart run on the main thread. onCreate
+    // publishes service presence before the route receiver and channels are ready.
+    private static boolean channelsInitialized() {
+        HudRuntimeService service = activeService;
+        return service != null && !service.runtimeDestroyed && service.runtimeStartInitialized
+                && HudRuntimeState.isServicePresent();
+    }
+
+    // A cold start covers the following onResume even if the service finishes in between.
+    static boolean onActivityStarted(Context context) {
+        if (channelsInitialized()) {
+            HudRuntimeSupervisor.ensureStartedAsync(context, "activity-start");
+            return false;
+        }
+        long request = UserRuntimeSession.PROCESS.awaitChannelStart();
+        if (request == 0) return true;
+        Context app = context.getApplicationContext();
+        startGateHandler().postDelayed(() -> recoverChannels(app, request, "start-timeout"),
+                START_REQUEST_TIMEOUT_MS);
+        HudRuntimeSupervisor.ensureStartedAsync(app, "activity-start");
+        return true;
+    }
+
+    static void onActivityResumed(Context context) {
+        if (!channelsInitialized()) {
+            onActivityStarted(context);
+        } else {
+            NavHudLiveSender.get(context).reconcileRuntimeChannels("activity-resume");
+        }
+    }
+
+    private static void recoverChannels(Context app, long request, String reason) {
+        if (!UserRuntimeSession.PROCESS.takeChannelFallback(request) || channelsInitialized()
+                || !UserRuntimeSession.allowsRuntime(app)
+                || HudRuntimeUpgradeGuard.hasPendingHardReset(app)) return;
+        AppEventLogger.event(app, "runtime channel_fallback reason=" + reason);
+        NavHudLiveSender.get(app).reconcileRuntimeChannels(reason);
+    }
+
     //starts or schedules work here so lifecycle recovery follows one controlled path.
     static void startPersistent(Context context, String reason) {
         Context appContext = context.getApplicationContext();
@@ -306,6 +345,7 @@ public final class HudRuntimeService extends Service {
         Intent intent = new Intent(appContext, HudRuntimeService.class);
         intent.setAction(ACTION_START_PERSISTENT);
         intent.putExtra(EXTRA_REASON, safeReason);
+        long channelRequest = UserRuntimeSession.PROCESS.pendingChannelStart();
         try {
             appContext.startForegroundService(intent);
             AppEventLogger.event(appContext,
@@ -315,6 +355,13 @@ public final class HudRuntimeService extends Service {
             START_IN_FLIGHT.set(false);
             AppEventLogger.event(appContext, FailureDiagnostics.format(
                     error, "runtime-start:" + safeReason, "start-foreground-service"));
+            if (channelRequest != 0) {
+                startGateHandler().post(() -> {
+                    if (!START_IN_FLIGHT.get() && !HudRuntimeState.isServicePresent()) {
+                        recoverChannels(appContext, channelRequest, "start-failed");
+                    }
+                });
+            }
             throw error;
         }
     }
@@ -467,8 +514,8 @@ public final class HudRuntimeService extends Service {
     }
 
     private void completeRuntimeStart(String reason) {
-        if (runtimeDestroyed
-                || !UserRuntimeSession.allowsRuntime(this)) return;
+        if (runtimeDestroyed || !UserRuntimeSession.allowsRuntime(this)
+                || HudRuntimeUpgradeGuard.hasPendingHardReset(this)) return;
         NavigatorRouteReceiver.start(this);
         ShellRuntimeSession.armAsync(this);
         AppUpdateManager.onSessionEntry(this);
@@ -479,17 +526,13 @@ public final class HudRuntimeService extends Service {
         reconcileVehiclePosition();
         DashboardWidgetController.onRuntimeStart(this);
         boolean activeWork = HudRuntimeSupervisor.hasActiveRuntimeWork(this);
-        if (!runtimeStartInitialized || activeWork != runtimeActiveWork) {
+        boolean activityWaiting = UserRuntimeSession.PROCESS.consumeChannelStart();
+        if (!runtimeStartInitialized || activeWork != runtimeActiveWork || activityWaiting) {
             if (!runtimeStartInitialized) requestInitialUiRefresh("runtime-create");
             InstrumentProxyManager.get(this).ensureStarted("runtime-service:" + reason);
             updateNotification(activeWork ? "Runtime active" : "Runtime idle");
-            String hudPackage = NavCapturePrefs.getHudPackage(this);
-            if (activeWork && !hudPackage.isEmpty()
-                    && NavCapturePrefs.isHudEnabled(this, hudPackage)) {
-                NavHudLiveSender.get(this).start(hudPackage, "runtime-service:" + reason);
-            }
-            if (activeWork && HudPrefs.isTbtWithoutHudOutputEnabled(this)) {
-                NavHudLiveSender.get(this).refreshTbtObservers();
+            if (activeWork || activityWaiting) {
+                NavHudLiveSender.get(this).reconcileRuntimeChannels("runtime-service:" + reason);
             }
             if (!runtimeStartInitialized && ShellRuntimeSession.takeServiceRestore()) {
                 NavHudLiveSender.get(this).restoreOutputSession();

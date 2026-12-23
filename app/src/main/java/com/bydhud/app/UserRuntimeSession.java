@@ -8,6 +8,8 @@ final class UserRuntimeSession {
 
     private volatile boolean active;
     private long generation;
+    private long nextChannelRequest;
+    private long pendingChannelRequest;
 
     synchronized void activate() {
         if (!active) generation++;
@@ -17,6 +19,28 @@ final class UserRuntimeSession {
     synchronized void shutdown() {
         generation++;
         active = false;
+        pendingChannelRequest = 0;
+    }
+
+    // Activity start and resume can both arrive before the service initializes.
+    synchronized long awaitChannelStart() {
+        if (!active || pendingChannelRequest != 0) return 0;
+        pendingChannelRequest = ++nextChannelRequest;
+        return pendingChannelRequest;
+    }
+
+    synchronized long pendingChannelStart() {
+        return pendingChannelRequest;
+    }
+
+    synchronized boolean consumeChannelStart() {
+        if (pendingChannelRequest == 0) return false;
+        pendingChannelRequest = 0;
+        return true;
+    }
+
+    synchronized boolean takeChannelFallback(long request) {
+        return request == pendingChannelRequest && consumeChannelStart();
     }
 
     synchronized long shutdownToken() {
