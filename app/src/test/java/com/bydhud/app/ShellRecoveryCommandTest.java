@@ -17,15 +17,24 @@ public final class ShellRecoveryCommandTest {
     @Test public void onlyConsecutiveMinuteFailuresExtendRecoveryUntilWakeOrChange() {
         ShellRecoveryCommand.RetrySchedule schedule = new ShellRecoveryCommand.RetrySchedule();
         for (long delay : new long[]{2000, 5000, 10000, 30000, 60000, 60000, 60000, 300000}) {
-            org.junit.Assert.assertEquals(delay, schedule.nextDelay("Failed transaction (2147483646)"));
+            org.junit.Assert.assertEquals(delay, schedule.nextDelay("Failed transaction (2147483646)", true));
         }
-        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
-        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
-        org.junit.Assert.assertEquals(60000, schedule.nextDelay(""));
-        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout"));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout", true));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout", true));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("", true));
+        org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout", true));
         schedule.reset();
         assertTrue(schedule.immediate());
-        org.junit.Assert.assertEquals(2000, schedule.nextDelay("timeout"));
+        org.junit.Assert.assertEquals(2000, schedule.nextDelay("timeout", true));
+    }
+
+    @Test public void unobservableWakeKeepsMinuteRecovery() {
+        ShellRecoveryCommand.RetrySchedule schedule = new ShellRecoveryCommand.RetrySchedule();
+        for (int attempt = 0; attempt < 4; attempt++) schedule.nextDelay("timeout", false);
+        for (int attempt = 0; attempt < 6; attempt++) {
+            org.junit.Assert.assertEquals(60000, schedule.nextDelay("timeout", false));
+        }
+        org.junit.Assert.assertEquals(300000, schedule.nextDelay("timeout", true));
     }
 
     @Test public void realCommandExitIsLoggedAndAdmitsTheNextCommand() throws Exception {

@@ -141,11 +141,11 @@ final class NavCaptureStore {
             String fileName,
             String line) {
         if (WazeCaptureDebugWriter.captureNavigationText(context, targetDay, fileName, line)) return;
-        writeBatch(context, targetDay, fileName, Collections.singletonList(line + '\n'));
+        writeBatch(context, targetDay, fileName, Collections.singletonList(line + '\n'), false);
     }
 
     static boolean writeBatch(
-            Context context, String targetDay, String fileName, List<String> lines) {
+            Context context, String targetDay, String fileName, List<String> lines, boolean durable) {
         if (context == null || fileName == null || lines == null || lines.isEmpty()) return false;
         int index = 0;
         boolean allWritten = true;
@@ -174,7 +174,7 @@ final class NavCaptureStore {
                             projectedLength += JournalTextBatch.byteCount(line);
                             if (projectedLength > MAX_LOG_BYTES) break;
                         }
-                        JournalTextBatch.append(target, chunk);
+                        JournalTextBatch.append(target, chunk, durable);
                         return new BatchAppend(target, next, true);
                     } catch (IOException | RuntimeException error) {
                         NavigationLogStorage.invalidatePublicRootCache();
@@ -278,10 +278,11 @@ final class NavCaptureStore {
     }
 
     private static boolean rotateLocked(File file) {
-        if (NavigationLogStorage.deferExportRotation(file, () -> rotate(file))) return false;
-        if (file == null || !file.exists() || file.getParentFile() == null) {
+        // A caller that waited for the lock may find the file already rotated and empty.
+        if (file == null || file.length() == 0L || file.getParentFile() == null) {
             return false;
         }
+        if (NavigationLogStorage.deferExportRotation(file, () -> rotate(file))) return false;
         final long highestSuffix;
         try {
             highestSuffix = highestRotatedSuffix(file);

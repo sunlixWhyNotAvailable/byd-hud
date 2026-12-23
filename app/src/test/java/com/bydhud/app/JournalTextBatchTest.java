@@ -2,6 +2,7 @@ package com.bydhud.app;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.File;
@@ -81,6 +82,9 @@ public final class JournalTextBatchTest {
                 Files.readAllBytes(legacyThree.toPath()));
         assertTrue(file.isFile());
         assertEquals(0L, file.length());
+        // A second rotation queued behind the first must not move the new empty file.
+        assertFalse(NavCaptureStore.rotate(file));
+        assertFalse(new File(directory, file.getName() + ".part-9").exists());
     }
 
     @Test public void exportCollectorKeepsNumericAndPartJsonlShards() throws Exception {

@@ -22,6 +22,7 @@ import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Executors;
@@ -76,6 +77,7 @@ final class LocalAdbBridge {
     private static final long POST_SETTINGS_POLL_TIMEOUT_MS = 3000L;
     private static final long POST_GRANT_POLL_TIMEOUT_MS = 30000L;
     private static final long POST_GRANT_POLL_INTERVAL_MS = 250L;
+    private static final long ACCESSIBILITY_SELF_BIND_WAIT_MS = 5_000L;
     private static final long ACCESSIBILITY_REBIND_STEP_DELAY_MS = 300L;
     private static final int MAX_DIAGNOSTIC_OUTPUT_BYTES = 4 * 1024 * 1024;
     private static final int DIAGNOSTIC_OUTPUT_TAIL_BYTES = 64;
@@ -1586,7 +1588,7 @@ final class LocalAdbBridge {
             }
             stage = "rebind_accessibility_service";
             Result accessibilityRebindResult = rebindAccessibilityRuntimeIfNeeded(
-                    connection, appContext, normalizedPackage, accessibility.output);
+                    connection, appContext, normalizedPackage);
             if (accessibilityRebindResult != null) {
                 return accessibilityRebindResult;
             }
@@ -2325,8 +2327,14 @@ final class LocalAdbBridge {
     private static Result rebindAccessibilityRuntimeIfNeeded(
             Connection connection,
             Context appContext,
-            String packageName,
-            String currentAccessibilityServices) throws IOException, InterruptedException {
+            String packageName) throws IOException, InterruptedException {
+        // After wake Android may still be binding an enabled service. Removing it from the shared
+        // list too early lets another app save the list without it.
+        long selfBindDeadline = android.os.SystemClock.elapsedRealtime() + ACCESSIBILITY_SELF_BIND_WAIT_MS;
+        while (!NavAccessibilityService.isConnectedForRuntimeCheck()
+                && android.os.SystemClock.elapsedRealtime() < selfBindDeadline) {
+            Thread.sleep(POST_GRANT_POLL_INTERVAL_MS);
+        }
         if (NavAccessibilityService.isConnectedForRuntimeCheck()) {
             return null;
         }
@@ -2340,8 +2348,7 @@ final class LocalAdbBridge {
         if (bindingState == NavPermissionRuntimeProbe.BindingState.BOUND) {
             return null;
         }
-        List<String> commands = NavPermissionGrantPlan.accessibilityRuntimeRebindCommands(
-                appContext, packageName, currentAccessibilityServices);
+        List<String> commands = freshAccessibilityRebindCommands(connection, appContext, packageName);
         if (commands.isEmpty()) {
             return Result.failed("Accessibility runtime rebind plan rejected");
         }
@@ -2351,7 +2358,13 @@ final class LocalAdbBridge {
         }
         AppEventLogger.event(appContext, "adb_bridge accessibility_runtime_rebind start"
                 + " bound=false source=accessibility-manager");
-        for (String command : commands) {
+        for (int step = 0; step < commands.size(); step++) {
+            if (step == 1) {
+                // Keep entries changed while ours was absent; a failed read must still restore ours.
+                List<String> fresh = freshAccessibilityRebindCommands(connection, appContext, packageName);
+                if (!fresh.isEmpty()) commands = fresh;
+            }
+            String command = commands.get(step);
             ShellResult result = connection.shellWithExit(command);
             if (!result.success()) {
                 return Result.partial("Accessibility runtime rebind command failed: "
@@ -2360,6 +2373,19 @@ final class LocalAdbBridge {
             Thread.sleep(ACCESSIBILITY_REBIND_STEP_DELAY_MS);
         }
         return null;
+    }
+
+    private static List<String> freshAccessibilityRebindCommands(
+            Connection connection, Context appContext, String packageName) throws IOException {
+        ShellResult services = connection.shellWithExit(
+                "settings get secure " + NavPermissionGrantPlan.ACCESSIBILITY_SERVICES);
+        if (!services.success()) {
+            AppEventLogger.event(appContext, "adb_bridge accessibility_runtime_rebind read_failed "
+                    + services.shortDetail());
+            return Collections.emptyList();
+        }
+        return NavPermissionGrantPlan.accessibilityRuntimeRebindCommands(
+                appContext, packageName, services.output);
     }
 
     //keeps this predicate explicit so safety checks can be audited without tracing callers.

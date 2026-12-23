@@ -2,6 +2,7 @@ package com.bydhud.app;
 
 import org.junit.Test;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -37,6 +38,19 @@ public final class BackgroundAdbRepairTest {
                         assertTrue(LocalAdbBridge.backgroundRepairNeedsAdb(mode, granted, connected, binding));
                     }
                 }
+            }
+        }
+    }
+
+    @Test public void onlyLostAccessibilityEntryGetsBoundedRetries() {
+        long[] expected = {3_000L, 10_000L, 30_000L, -1L};
+        for (LocalAdbBridge.Result.Code code : LocalAdbBridge.Result.Code.values()) {
+            boolean retried = code == LocalAdbBridge.Result.Code.PARTIAL
+                    || code == LocalAdbBridge.Result.Code.FAILED;
+            for (int retry = 0; retry < expected.length; retry++) {
+                assertEquals(retried ? expected[retry] : -1L,
+                        NavRuntimePermissionRepair.accessibilityRetryDelay(code, false, retry));
+                assertEquals(-1L, NavRuntimePermissionRepair.accessibilityRetryDelay(code, true, retry));
             }
         }
     }

@@ -201,6 +201,8 @@ final class VehicleConfigurationDiagnostics {
                 .put("wazeAlerts", HudPrefs.isWazeAlertsEnabled(context))
                 .put("wazeAlertField", HudPrefs.wazeAlertField(context))
                 .put("wazeSurface", HudPrefs.isWazeCustomSurfaceEnabled(context))
+                .put("maneuverCompatibilityProfile", HudPrefs.maneuverCompatibilityProfile(context)
+                        == ManeuverCompatibilityProfile.BAIDU ? "baidu" : "amap")
                 .put("etaOutputMode", HudPrefs.etaOutputMode(context))
                 .put("routeMetricsMode", metrics)
                 .put("etaOutputField", HudPrefs.etaOutputField(context))

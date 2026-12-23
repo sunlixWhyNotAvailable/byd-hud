@@ -13,6 +13,7 @@ final class NavRuntimePermissionRepair {
     private static final long MIN_REPAIR_INTERVAL_MS = 60_000L;
     private static final long REBIND_SETTLE_MS = 1_000L;
     private static final long FORCE_WAIT_FOR_ACTIVE_REPAIR_MS = 70_000L;
+    private static final long[] ACCESSIBILITY_RETRY_DELAYS_MS = {3_000L, 10_000L, 30_000L};
     private static boolean running;
     private static long lastStartedMs;
 
@@ -60,12 +61,31 @@ final class NavRuntimePermissionRepair {
         return AsyncRepairAdmission.START;
     }
 
+    /** An attempt can end without our entry in the shared list; -1 leaves recovery to the watchdog. */
+    static long accessibilityRetryDelay(LocalAdbBridge.Result.Code code,
+            boolean accessibilityListed, int completedRetries) {
+        boolean transportReached = code == LocalAdbBridge.Result.Code.PARTIAL
+                || code == LocalAdbBridge.Result.Code.FAILED;
+        return !transportReached || accessibilityListed
+                || completedRetries >= ACCESSIBILITY_RETRY_DELAYS_MS.length
+                ? -1L : ACCESSIBILITY_RETRY_DELAYS_MS[completedRetries];
+    }
+
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     static void checkAndRepairAsync(
             Context context,
             String reason,
             boolean allowAdb,
             LocalAdbBridge.AuthorizationPromptMode promptMode) {
+        checkAndRepairAsync(context, reason, allowAdb, promptMode, 0);
+    }
+
+    private static void checkAndRepairAsync(
+            Context context,
+            String reason,
+            boolean allowAdb,
+            LocalAdbBridge.AuthorizationPromptMode promptMode,
+            int accessibilityRetry) {
         Context appContext = context.getApplicationContext();
         if (HudPrefs.isUserShutdownActive(appContext)) {
             AppEventLogger.event(appContext, "nav_permission_repair skipped shutdown_active reason="
@@ -85,8 +105,10 @@ final class NavRuntimePermissionRepair {
         }
         synchronized (LOCK) {
             long now = android.os.SystemClock.elapsedRealtime();
-            boolean force = safeMode == LocalAdbBridge.AuthorizationPromptMode.FORCE;
-            AsyncRepairAdmission admission = asyncRepairAdmission(running, now, lastStartedMs, force);
+            boolean skipCooldown = safeMode == LocalAdbBridge.AuthorizationPromptMode.FORCE
+                    || accessibilityRetry > 0;
+            AsyncRepairAdmission admission =
+                    asyncRepairAdmission(running, now, lastStartedMs, skipCooldown);
             if (admission == AsyncRepairAdmission.RUNNING) {
                 AppEventLogger.event(appContext, "nav_permission_repair skipped running=true reason="
                         + safe(reason) + " nowElapsedMs=" + now
@@ -106,14 +128,29 @@ final class NavRuntimePermissionRepair {
         }
         long authorizationGeneration = LocalAdbBridge.authorizationCancellationGeneration();
         Thread worker = new Thread(() -> {
+            LocalAdbBridge.Result result;
             try {
-                checkAndRepairBlockingOwned(
+                result = checkAndRepairBlockingOwned(
                         appContext, reason, allowAdb, safeMode, authorizationGeneration);
             } finally {
                 finishRepair(appContext);
             }
+            if (allowAdb) scheduleAccessibilityRetry(appContext, reason, result.code, accessibilityRetry);
         }, "BydHudNavPermissionRepair");
         worker.start();
+    }
+
+    private static void scheduleAccessibilityRetry(Context appContext, String reason,
+            LocalAdbBridge.Result.Code code, int completedRetries) {
+        long delayMs = accessibilityRetryDelay(code,
+                NavPermissionStatus.check(appContext).accessibilityServiceEnabled, completedRetries);
+        if (delayMs < 0L) return;
+        int retry = completedRetries + 1;
+        AppEventLogger.event(appContext, "nav_permission_repair accessibility_retry scheduled reason="
+                + safe(reason) + " attempt=" + retry + " delayMs=" + delayMs);
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                () -> checkAndRepairAsync(appContext, reason, true,
+                        LocalAdbBridge.AuthorizationPromptMode.NEVER, retry), delayMs);
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.

@@ -521,9 +521,12 @@ final class WazeCaptureDebugWriter {
 
     boolean userSettings(Context context, String day, String line) {
         Context app = context == null ? null : context.getApplicationContext();
-        return app != null && day != null && line != null
-                && postText("user_settings", new TextWrite(TextKind.NAV_CAPTURE,
-                app, day, null, UserSettingsDiagnostics.FILE_NAME, line + '\n'), null, false);
+        if (app == null || day == null || line == null) return false;
+        TextWrite text = new TextWrite(TextKind.NAV_CAPTURE,
+                app, day, null, UserSettingsDiagnostics.FILE_NAME, line + '\n');
+        // Rare record that explains a whole session; an abrupt reboot must not drop it.
+        text.durable = true;
+        return postText("user_settings", text, null, false);
     }
 
     boolean writeEventSynchronously(Context context, String line, long wallClockMs,
@@ -945,20 +948,21 @@ final class WazeCaptureDebugWriter {
 
     private boolean appendTextGroup(TextGroupKey key, List<TextWrite> writes) {
         List<String> lines = new ArrayList<>(writes.size());
-        for (TextWrite write : writes) lines.add(write.line);
+        boolean durable = false;
+        for (TextWrite write : writes) {
+            lines.add(write.line);
+            durable |= write.durable;
+        }
         switch (key.kind) {
             case APP_EVENT:
                 // Batch writers split at the first record that crosses the existing file limit.
                 boolean requestRetention = false;
-                boolean durable = false;
-                for (TextWrite write : writes) {
-                    requestRetention |= write.requestRetention;
-                    durable |= write.durable;
-                }
+                for (TextWrite write : writes) requestRetention |= write.requestRetention;
                 return AppEventLogger.writeBatch(
                         key.context, key.day, lines, requestRetention, durable);
             case NAV_CAPTURE:
-                return NavCaptureStore.writeBatch(key.context, key.day, key.fileName, lines);
+                return NavCaptureStore.writeBatch(
+                        key.context, key.day, key.fileName, lines, durable);
             case DIRECT:
                 boolean appended = NavigationLogStorage.withReadLock(() -> {
                     try {

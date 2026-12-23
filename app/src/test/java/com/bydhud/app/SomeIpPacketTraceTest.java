@@ -45,6 +45,7 @@ public final class SomeIpPacketTraceTest {
         byte[] packet = {10, 22, 16, 1, 48, 11, 48, 0, 58, 2, 11, 10, 66, 1, 9,
                 (byte) 250, 1, 0, 82, 4, '/', '9', 'j', '/'};
         SomeIpPacketTrace.Record snapshot = capture(trace, packet, 100, SomeIpHudClient.HUD_ROAD_INFO_TOPIC);
+        byte[] original = packet.clone();
         JSONObject second = record(trace, packet, 300, SomeIpHudClient.HUD_ROAD_INFO_TOPIC);
         packet[3] = 2;
         JSONObject third = record(trace, packet, 500, SomeIpHudClient.HUD_ROAD_INFO_TOPIC);
@@ -55,14 +56,44 @@ public final class SomeIpPacketTraceTest {
         assertEquals(100, first.getLong("startedT"));
         assertEquals(303, second.getLong("t"));
         assertEquals(3, third.getLong("durationMs"));
-        assertEquals(first.getString("payloadSha256"), second.getString("payloadSha256"));
-        assertNotEquals(second.getString("payloadSha256"), third.getString("payloadSha256"));
+        for (JSONObject repeat : new JSONObject[]{second, third}) {
+            assertEquals("send", repeat.getString("event"));
+            assertEquals(1, repeat.getLong("sameAsSequence"));
+            assertFalse(repeat.has("packet"));
+        }
+        assertEquals(1, second.getLong("counter"));
+        assertEquals(2, third.getLong("counter"));
+        // The later mutation of the caller's array must not reach the saved record.
         byte[] saved = restore(first.getJSONObject("packet"), null);
-        assertEquals(1, saved[3]);
-        assertArrayEquals(packet, restore(third.getJSONObject("packet"), null));
+        assertArrayEquals(original, saved);
+        saved[3] = (byte) third.getLong("counter");
+        assertArrayEquals(packet, saved);
         assertEquals(first.getString("journalSession"), third.getString("journalSession"));
         assertNotEquals(first.getString("journalSession"), record(new SomeIpPacketTrace(), packet,
                 100, SomeIpHudClient.HUD_ROAD_INFO_TOPIC).getString("journalSession"));
+    }
+
+    @Test public void onlyCounterOnlyRepeatsReferToTheLatestFullRecord() throws Exception {
+        SomeIpPacketTrace trace = new SomeIpPacketTrace();
+        long topic = SomeIpHudClient.HUD_ROAD_INFO_TOPIC;
+        byte[] before = {10, 4, 16, 127, 48, 11};
+        byte[] wrapped = {10, 5, 16, (byte) 128, 1, 48, 11};
+        byte[] changed = {10, 5, 16, (byte) 129, 1, 48, 12};
+        assertTrue(record(trace, before, 0, topic).has("packet"));
+        JSONObject repeat = record(trace, wrapped, 100, topic);
+        assertEquals(1, repeat.getLong("sameAsSequence"));
+        assertEquals(128, repeat.getLong("counter"));
+        JSONObject full = record(trace, changed, 200, topic);
+        assertArrayEquals(changed, restore(full.getJSONObject("packet"), null));
+        assertEquals(3, record(trace, changed, 300, topic).getLong("sameAsSequence"));
+        // Another topic neither repeats nor replaces the RoadInfo reference.
+        assertTrue(record(trace, changed, 400, SomeIpHudClient.HUD_TOPIC_8002).has("packet"));
+        assertEquals(3, record(trace, changed, 500, topic).getLong("sameAsSequence"));
+        assertTrue(new JSONObject(trace.capture("send", "direct", "waze_direct", topic, "payload", "tick",
+                changed, -1, "rejected", 600, 603, 1_000_600, "com.waze", 7).toJson()).has("packet"));
+        assertTrue(record(trace, changed, 700, topic).has("packet"));
+        assertTrue(record(trace, changed, 10_699, topic).has("sameAsSequence"));
+        assertTrue(record(trace, changed, 10_700, topic).has("packet"));
     }
 
     @Test public void nativeMapOmitsEncodedImageButPreservesEmptyClear() throws Exception {

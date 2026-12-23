@@ -3,7 +3,7 @@ package com.bydhud.app;
 import android.content.Context;
 import android.os.SystemClock;
 
-/** Detailed-mode journal of every payload handed to the SOME/IP service, without images. */
+/** Detailed-mode journal of every send to the SOME/IP service, without images. */
 final class SomeIpTxLog {
     private static SomeIpTxLog instance;
 

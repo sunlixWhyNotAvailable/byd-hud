@@ -40,13 +40,14 @@ final class ShellRecoveryCommand implements AutoCloseable {
 
         boolean immediate() { return step == 0; }
 
-        long nextDelay(String failure) {
+        /** Slows down only while a wake can still restart recovery immediately. */
+        long nextDelay(String failure, boolean watchingWake) {
             if (step < DELAYS.length) return DELAYS[step++];
             if (!previous.equals(failure)) minuteFailures = 0;
             previous = failure;
             if (failure.isEmpty()) minuteFailures = 0;
             else minuteFailures++;
-            return minuteFailures >= 3 ? 300_000L : 60_000L;
+            return minuteFailures >= 3 && watchingWake ? 300_000L : 60_000L;
         }
     }
 

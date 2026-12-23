@@ -69,7 +69,9 @@ final class NavHudLiveSender {
         target.handler.post(() -> {
             if (!target.isRuntimeEnabled()) return;
             if (!target.cruiseLights.accept(event)) {
-                target.lightDiagnostic("cruise_rejected:stale_or_capacity");
+                if (HudPrefs.cruiseLightUiSettings(target.context).mode != ManeuverTrafficLight.OFF) {
+                    target.lightDiagnostic("cruise_rejected:stale_or_capacity");
+                }
                 return;
             }
             if (!target.maneuverLightTickPending || "active".equals(event.routeState) || "end".equals(event.kind)) {

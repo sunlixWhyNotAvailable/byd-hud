@@ -140,28 +140,52 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
     private int busyAttempts;
     private String lastRequestFailure = "";
     private int requestFailures;
-    private boolean listeningForWake;
-    private final android.content.BroadcastReceiver recoveryWake = new android.content.BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) {
-            if (Intent.ACTION_SCREEN_ON.equals(intent.getAction())) restartRecovery();
-        }
-    };
+    // registerReceiver needs an attached ApplicationThread, which app_process lacks: poll wake instead.
+    private static final long WAKE_POLL_MS = 3_000L;
+    private boolean watchingWake;
+    private boolean interactive;
+    private long suspendedMs;
+    private final Runnable wakePoll = this::pollWake;
 
     // Registration, wake and all retry timers run on the recovery handler.
     private void restartRecovery() {
         if (stopped || connected || !recoveryEnabled) return;
         recoveryHandler.removeCallbacks(recoverClient);
+        recoveryHandler.removeCallbacks(wakePoll);
         recoveryEpoch++;
         recoverySchedule.reset();
         lastRequestFailure = "";
         requestFailures = 0;
-        if (!listeningForWake) {
-            try {
-                systemContext.registerReceiver(recoveryWake, new android.content.IntentFilter(Intent.ACTION_SCREEN_ON));
-                listeningForWake = true;
-            } catch (RuntimeException error) { Log.w(TAG, "Recovery wake listener", error); }
-        }
+        watchingWake = readInteractive();
+        if (watchingWake) recoveryHandler.postDelayed(wakePoll, WAKE_POLL_MS);
         recoveryHandler.post(recoverClient);
+    }
+
+    private void pollWake() {
+        if (stopped || connected || !recoveryEnabled) return;
+        boolean wasInteractive = interactive;
+        long wasSuspendedMs = suspendedMs;
+        watchingWake = readInteractive();
+        if (!watchingWake) return;
+        // Deep sleep can start before a poll sees the screen off.
+        boolean slept = suspendedMs - wasSuspendedMs >= 1_000L;
+        if (interactive && (!wasInteractive || slept)) {
+            logRecovery("wake_observed");
+            restartRecovery();
+        } else {
+            recoveryHandler.postDelayed(wakePoll, WAKE_POLL_MS);
+        }
+    }
+
+    private boolean readInteractive() {
+        try {
+            interactive = systemContext.getSystemService(android.os.PowerManager.class).isInteractive();
+            suspendedMs = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+            return true;
+        } catch (RuntimeException error) {
+            logRecovery("wake_state_unavailable " + FailureDiagnostics.format(error, "shell-recovery", "wake-state"));
+            return false;
+        }
     }
 
     private void stopRecoveryTimer() {
@@ -171,10 +195,8 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
             recoveryEpoch++;
             recoverySchedule.reset();
             busyAttempts = 0;
-            if (!listeningForWake) return;
-            try { systemContext.unregisterReceiver(recoveryWake); }
-            catch (RuntimeException error) { Log.w(TAG, "Recovery wake cleanup", error); }
-            listeningForWake = false;
+            recoveryHandler.removeCallbacks(wakePoll);
+            watchingWake = false;
         });
     }
     private final ShellLogcatCapture logcatCapture = new ShellLogcatCapture();
@@ -2123,7 +2145,7 @@ final class InstrumentNavigationProxyService extends IInstrumentNavigationProxy.
         synchronized (operationLock) {
             if (epoch != recoveryEpoch || stopped || connected || !recoveryEnabled) return;
             recoveryHandler.removeCallbacks(recoverClient);
-            long delay = failure == null ? 2_000L : recoverySchedule.nextDelay(failure);
+            long delay = failure == null ? 2_000L : recoverySchedule.nextDelay(failure, watchingWake);
             recoveryHandler.postDelayed(recoverClient, delay);
         }
     }
