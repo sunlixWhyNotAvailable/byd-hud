@@ -566,9 +566,9 @@ internal data class Copy(
 
     val vehiclePositionHint: String
         get() = when (language) {
-            Language.Ua -> "Використовує місцезнаходження та напрямок руху автомобіля для прив’язки стрілки HUD до маршруту.\nДля HUD із підтримкою відображення руху автомобіля."
-            Language.Ru -> "Использует местоположение и направление движения автомобиля для привязки стрелки HUD к маршруту.\nДля HUD с поддержкой отображения движения автомобиля."
-            Language.En -> "Uses the vehicle’s location and direction of travel to align the HUD arrow with the route.\nFor HUDs that support displaying vehicle movement."
+            Language.Ua -> "Використовує місцезнаходження та напрямок руху автомобіля для прив’язки стрілки HUD до маршруту.\nДля HUD із підтримкою відображення руху автомобіля.\nДоступ до геопозиції «Завжди» працює без запуску застосунку, «Під час використання» або разовий — лише після ручного відкриття BYD HUD."
+            Language.Ru -> "Использует местоположение и направление движения автомобиля для привязки стрелки HUD к маршруту.\nДля HUD с поддержкой отображения движения автомобиля.\nДоступ к геопозиции «Всегда» работает без запуска приложения, «Во время использования» или разовый — только после ручного открытия BYD HUD."
+            Language.En -> "Uses the vehicle’s location and direction of travel to align the HUD arrow with the route.\nFor HUDs that support displaying vehicle movement.\n“Always” location access works without launching the app; “While using the app” or one-time access works only after you open BYD HUD manually."
         }
 }
 
