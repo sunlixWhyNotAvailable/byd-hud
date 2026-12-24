@@ -5188,48 +5188,8 @@ private fun MarkdownTextLine(
 }
 
 //parse only the inline subset used by BYD HUD release notes: bold and code.
-private fun markdownInline(text: String, palette: Palette): AnnotatedString = buildAnnotatedString {
-    var index = 0
-    while (index < text.length) {
-        val bold = text.indexOf("**", index)
-        val code = text.indexOf("`", index)
-        val next = listOf(bold, code).filter { it >= 0 }.minOrNull() ?: -1
-        if (next < 0) {
-            append(text.substring(index))
-            break
-        }
-        if (next > index) {
-            append(text.substring(index, next))
-        }
-        if (next == bold) {
-            val end = text.indexOf("**", next + 2)
-            if (end < 0) {
-                append(text.substring(next))
-                break
-            }
-            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                append(text.substring(next + 2, end))
-            }
-            index = end + 2
-        } else {
-            val end = text.indexOf("`", next + 1)
-            if (end < 0) {
-                append(text.substring(next))
-                break
-            }
-            withStyle(
-                SpanStyle(
-                    fontFamily = FontFamily.Monospace,
-                    background = palette.disabled,
-                    color = palette.text
-                )
-            ) {
-                append(text.substring(next + 1, end))
-            }
-            index = end + 1
-        }
-    }
-}
+private fun markdownInline(text: String, palette: Palette): AnnotatedString =
+    buildAnnotatedString { appendMarkdown(text, palette) }
 
 @Composable
 //updates shared state here so freshness and lifecycle checks use the same evidence.

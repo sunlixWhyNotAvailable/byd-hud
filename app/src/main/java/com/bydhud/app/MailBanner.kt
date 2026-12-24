@@ -20,6 +20,7 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.LinkAnnotation
 import kotlin.math.roundToInt
 
 internal object MailBanner {
@@ -83,7 +84,7 @@ internal object MailBanner {
         }
         val title = if (messages.size == 1) messages.single().subject else language.choose(
             "Нових листів: ${messages.size}", "New messages: ${messages.size}", "Новых писем: ${messages.size}")
-        val body = if (messages.size == 1) messages.single().body else messages.joinToString(" · ") { it.subject }
+        val body = if (messages.size == 1) mailMarkdown(messages.single().body, p) { LinkAnnotation.Url(it) }.text else messages.joinToString(" · ") { it.subject }
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(12), dp(16), dp(14))

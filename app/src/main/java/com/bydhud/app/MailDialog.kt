@@ -1,8 +1,13 @@
 package com.bydhud.app
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -17,6 +22,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.text.selection.TextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -34,7 +42,11 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.state.ToggleableState
+import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -300,7 +312,7 @@ internal fun MailDialog(
                     Text((if (letter.sent) t("Кому: ", "To: ", "Кому: ") else t("Від: ", "From: ", "От: ")) + developer + "   ·   " + mailDate(letter.date),
                         color = p.muted, fontSize = 14.sp)
                     Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                        Text(letter.body, color = p.text, fontSize = 17.sp)
+                        MailBody(letter, language, p)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (letter.canReply) MailButton(t("Відповісти", "Reply", "Ответить"),
@@ -436,6 +448,33 @@ internal fun MailDialog(
             }
             panel()
         }
+    }
+}
+
+@Composable
+private fun MailBody(letter: MailLetter, language: Language, p: Palette) {
+    val context = LocalContext.current
+    val body = remember(letter.body, language, p) {
+        val style = TextLinkStyles(SpanStyle(color = if (p.dark) Color(0xFF2F86F6) else Color(0xFF1565C0),
+            textDecoration = TextDecoration.Underline))
+        mailMarkdown(letter.body, p) { url ->
+            LinkAnnotation.Url(url, style) { openMailLink(context, language, url) }
+        }
+    }
+    CompositionLocalProvider(LocalTextSelectionColors provides TextSelectionColors(p.accent, p.accent.copy(alpha = .4f))) {
+        key(letter.id) { SelectionContainer { Text(body, color = p.text, fontSize = 17.sp) } }
+    }
+}
+
+/** A head unit may have no browser, so a link that cannot open is copied instead. */
+private fun openMailLink(context: Context, language: Language, url: String) {
+    try {
+        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (error: RuntimeException) {
+        AppEventLogger.event(context, "developer-mail stage=link/open " + Log.getStackTraceString(error))
+        context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("BYD HUD", url))
+        Toast.makeText(context, language.choose("Не вдалося відкрити посилання. Його скопійовано",
+            "Could not open the link. It has been copied", "Не удалось открыть ссылку. Она скопирована"), Toast.LENGTH_LONG).show()
     }
 }
 
