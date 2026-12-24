@@ -4,6 +4,7 @@ package com.bydhud.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -1456,7 +1457,7 @@ final class NavAppDisplayController {
                 current = measured;
             }
             android.graphics.Rect targetBounds = boundsForMove(normalized, current, targetDisplay);
-            String command = "cmd activity display move-stack " + current.taskId + " " + targetDisplay;
+            int movedTask = current.taskId;
             BooleanSupplier currentGate = taskOwnerGate(normalized, requestCurrent);
             TaskMoveSequencer.Result sequence = TaskMoveSequencer.execute(
                     current,
@@ -1472,7 +1473,7 @@ final class NavAppDisplayController {
                         public TaskMoveSequencer.CommandResult move(String stage) throws IOException {
                             LocalAdbBridge.ShellResult result = runMutationCommandOnce(
                                     normalized,
-                                    command,
+                                    moveCommand(normalized, movedTask, targetDisplay),
                                     label + "-" + stage + " target=" + targetDisplay
                                             + " reason=" + safe(reason));
                             return new TaskMoveSequencer.CommandResult(
@@ -1619,7 +1620,6 @@ final class NavAppDisplayController {
                         NavAppDisplayState.DISPLAY_UNKNOWN, false, label + " failed: " + outputFailure);
             }
             android.graphics.Rect targetBounds = boundsForMove(normalized, current, targetDisplay);
-            String command = "cmd activity display move-stack " + taskId + " " + targetDisplay;
             TaskMoveSequencer.Result sequence = TaskMoveSequencer.execute(
                     current, targetDisplay, currentGate, new TaskMoveSequencer.Io() {
                         @Override
@@ -1635,7 +1635,8 @@ final class NavAppDisplayController {
                                 return new TaskMoveSequencer.CommandResult(false, "Surface task changed before command");
                             }
                             LocalAdbBridge.ShellResult result = runMutationCommandOnce(
-                                    normalized, command, label + "-" + stage
+                                    normalized, moveCommand(normalized, taskId, targetDisplay),
+                                    label + "-" + stage
                                             + " target=" + targetDisplay
                                             + " reason=" + safe(reason));
                             return new TaskMoveSequencer.CommandResult(
@@ -1762,7 +1763,7 @@ final class NavAppDisplayController {
                     }
                     @Override public boolean move(int display) throws IOException {
                         if (!current.getAsBoolean() || !runMutationCommandOnce(packageName,
-                                "cmd activity display move-stack " + before.taskId + " " + display,
+                                moveCommand(packageName, before.taskId, display),
                                 reason + "-geometry-rollback").success()) return false;
                         long deadline = SystemClock.elapsedRealtime() + DISPLAY_CONFIRM_TIMEOUT_MS;
                         do {
@@ -1789,6 +1790,18 @@ final class NavAppDisplayController {
             if (!result.isEmpty()) return result;
             return "";
         } catch (IOException error) { return "Profile task resize failed: " + error; }
+    }
+
+    /** Android 10 moves a stack, and its number differs from the task number. Later both are the same. */
+    private String moveCommand(String packageName, int taskId, int display) throws IOException {
+        int target = taskId;
+        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
+            LocalAdbBridge.ShellResult result = runCommand(
+                    packageName, "dumpsys activity activities", "stack_of_task task=" + taskId);
+            target = result.success() ? NavAppTaskScanner.stackId(result.output, taskId) : -1;
+            if (target < 0) throw new IOException("Stack of task " + taskId + " not found");
+        }
+        return "cmd activity display move-stack " + target + " " + display;
     }
 
     private NavAppDisplayState checkTaskId(

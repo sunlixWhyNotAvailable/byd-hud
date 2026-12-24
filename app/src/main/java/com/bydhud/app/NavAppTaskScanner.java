@@ -38,6 +38,11 @@ final class NavAppTaskScanner {
             Pattern.compile("\\s*(?:\\*\\s*)?Task\\{[^#]*#([0-9]+).*displayId=([0-9]+).*");
     private static final Pattern TASK_HASH_NO_DISPLAY_PATTERN =
             Pattern.compile("\\s*(?:\\*\\s*)?Task\\{[^#]*#([0-9]+).*");
+    // Android 10. The same line without the asterisk repeats a task and says nothing about its visibility.
+    private static final Pattern LEGACY_TASK_PATTERN =
+            Pattern.compile("\\s*\\*\\s*TaskRecord\\{[^#]*#([0-9]+).*\\sStackId=([0-9]+).*");
+    private static final Pattern LEGACY_HEADER_PATTERN =
+            Pattern.compile("\\s*(?:Stack #[0-9]+:|Task id #[0-9]+).*");
     private static final Pattern GLOBAL_TASK_SUMMARY_PATTERN = Pattern.compile(
             "\\s*(?:topDisplayFocusedRootTask|mFocusedRootTask)\\s*=.*");
     private static final Pattern SUPERVISOR_SECTION_PATTERN =
@@ -367,7 +372,35 @@ final class NavAppTaskScanner {
         // The supervisor section repeats tasks and historical references without activity-tree scope.
         Matcher summary = SUPERVISOR_SECTION_PATTERN.matcher(value);
         if (summary.find()) value = value.substring(0, summary.start());
-        return value.split("\\r?\\n");
+        String[] lines = value.split("\\r?\\n");
+        return value.contains("* TaskRecord{") ? legacyTaskLines(lines) : lines;
+    }
+
+    /** Android 10 prints headers with empty bounds between two tasks; they belong to neither. */
+    private static String[] legacyTaskLines(String[] lines) {
+        List<String> kept = new ArrayList<>();
+        boolean insideTask = false;
+        for (String line : lines) {
+            if (LEGACY_HEADER_PATTERN.matcher(line).matches()) {
+                insideTask = false;
+            } else if (DISPLAY_SECTION_PATTERN.matcher(line).matches()) {
+                insideTask = false;
+                kept.add(line);
+            } else {
+                insideTask |= LEGACY_TASK_PATTERN.matcher(line).matches();
+                if (insideTask) kept.add(line);
+            }
+        }
+        return kept.toArray(new String[0]);
+    }
+
+    /** The Android 10 stack that holds the task, or -1. Newer versions have no separate stack number. */
+    static int stackId(String dumpsys, int taskId) {
+        for (String line : activityTaskLines(dumpsys)) {
+            Matcher task = LEGACY_TASK_PATTERN.matcher(line);
+            if (task.matches() && parseInt(task.group(1), -1) == taskId) return parseInt(task.group(2), -1);
+        }
+        return -1;
     }
 
     static int[] parseTaskBounds(String block) {
@@ -421,6 +454,9 @@ final class NavAppTaskScanner {
             };
         }
         root = TASK_HASH_NO_DISPLAY_PATTERN.matcher(line);
+        if (!root.matches()) {
+            root = LEGACY_TASK_PATTERN.matcher(line);
+        }
         if (!root.matches()) {
             return null;
         }

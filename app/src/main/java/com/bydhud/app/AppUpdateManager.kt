@@ -41,7 +41,23 @@ import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Locale
+
+/** Decides whether a downloaded update is signed like the installed app. */
+internal object UpdateApkSignature {
+    /** Android 10 reads the certificates of an APK file only for GET_SIGNATURES. */
+    @Suppress("DEPRECATION")
+    const val ARCHIVE_FLAGS = PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_SIGNATURES
+
+    /** Null when both are signed by the same certificates. */
+    fun error(installed: Set<String>, archive: Set<String>): String? = when {
+        installed.isEmpty() -> "Installed app signature could not be read"
+        archive.isEmpty() -> "Downloaded APK signature could not be read"
+        installed != archive -> "Downloaded APK signature mismatch"
+        else -> null
+    }
+}
 
 //defines AppUpdateManager UI/state support so Compose code can keep rendering intent explicit.
 object AppUpdateManager {
@@ -1011,11 +1027,10 @@ object AppUpdateManager {
     }
 
     //keeps update I/O here so network, file, and installer failures are handled in one path.
-    @Suppress("DEPRECATION")
     private fun validateDownloadedApk(context: Context, file: File): Long {
         val info = context.packageManager.getPackageArchiveInfo(
             file.absolutePath,
-            PackageManager.GET_SIGNING_CERTIFICATES
+            UpdateApkSignature.ARCHIVE_FLAGS
         ) ?: throw IllegalStateException("Downloaded APK cannot be inspected")
         if (info.packageName != EXPECTED_PACKAGE_NAME) {
             throw IllegalStateException("Downloaded APK package mismatch: ${info.packageName}")
@@ -1023,30 +1038,26 @@ object AppUpdateManager {
         if (info.longVersionCode <= BuildConfig.VERSION_CODE.toLong()) {
             throw IllegalStateException("Downloaded APK is not newer")
         }
-        if (!hasSameSigningCertificate(context, info)) {
-            throw IllegalStateException("Downloaded APK signature mismatch")
+        //guard app updates so only APKs signed like the installed app are installable.
+        val installed = signerFingerprints(context.packageManager.getPackageInfo(
+            EXPECTED_PACKAGE_NAME,
+            PackageManager.GET_SIGNING_CERTIFICATES
+        ))
+        val archive = signerFingerprints(info)
+        UpdateApkSignature.error(installed, archive)?.let { error ->
+            AppEventLogger.event(context, "app_update signer_rejected sdk=${Build.VERSION.SDK_INT}" +
+                " version=${info.longVersionCode} installed=$installed archive=$archive error=$error")
+            throw IllegalStateException(error)
         }
         return info.longVersionCode
     }
 
-    //guard app updates so only APKs signed like the installed app are installable.
-    @Suppress("DEPRECATION")
-    private fun hasSameSigningCertificate(context: Context, archiveInfo: PackageInfo): Boolean {
-        val installedInfo = context.packageManager.getPackageInfo(
-            EXPECTED_PACKAGE_NAME,
-            PackageManager.GET_SIGNING_CERTIFICATES
-        )
-        val installedSigners = signingCertificateSet(installedInfo)
-        val archiveSigners = signingCertificateSet(archiveInfo)
-        return installedSigners.isNotEmpty() && installedSigners == archiveSigners
-    }
-
-    //normalize signer bytes so PackageManager Signature instances compare by content.
-    private fun signingCertificateSet(info: PackageInfo): Set<List<Byte>> {
+    private fun signerFingerprints(info: PackageInfo): Set<String> {
         val signingInfo = info.signingInfo ?: return emptySet()
-        return signingInfo.apkContentsSigners
-            .map { signature -> signature.toByteArray().toList() }
-            .toSet()
+        return signingInfo.apkContentsSigners.map { signature ->
+            MessageDigest.getInstance("SHA-256").digest(signature.toByteArray())
+                .joinToString("") { "%02x".format(it) }
+        }.toSet()
     }
 
     private fun parseGitTag(value: String): SemanticVersion {
