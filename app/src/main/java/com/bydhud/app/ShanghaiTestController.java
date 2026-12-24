@@ -765,6 +765,9 @@ final class ShanghaiTestController {
             if (run.outputSuspended) {
                 ShanghaiOutputGate.resume();
                 try {
+                    if (!HudPrefs.isUserShutdownActive(context)) {
+                        DashboardModeController.get(context).resumeAfterShanghai();
+                    }
                     if (run.restoreOutput && !HudPrefs.isUserShutdownActive(context)) {
                         NavHudLiveSender.get(context).resumeAfterShanghai();
                     }

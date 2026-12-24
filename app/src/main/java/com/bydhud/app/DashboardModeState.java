@@ -1,0 +1,393 @@
+package com.bydhud.app;
+
+import java.util.Arrays;
+
+/**
+ * What the HUD needs on the dashboard, what it already holds there and what BYD Extend is showing.
+ * Every method returns the commands to run now, in order: 1-4 for 30011, 16-18 for AutoContainer.
+ */
+final class DashboardModeState {
+    static final int NONE = 0, OFF = 1, TBT = 2, PARTIAL = 3, FULL = 4;
+    static final int METHOD_NONE = 0, METHOD_LAUNCHER = 1, METHOD_CONTAINER = 2;
+    static final int ACT = 1, WAIT = 2, ALREADY_FULL = 3, TAKEN = 4;
+
+    private static final int PERMANENT = 2;
+    private static final int RESULT_OK = 1, RESULT_UNTOUCHED = 2, RESULT_UNKNOWN = 4, RESULT_POWER_OFF = 5;
+    private static final int CONTAINER_FULL = DashboardLayoutPolicy.AUTOCONTAINER_FULL;
+    private static final int CONTAINER_MINI = DashboardLayoutPolicy.AUTOCONTAINER_MINI;
+    private static final int CONTAINER_RELEASE = DashboardLayoutPolicy.AUTOCONTAINER_RELEASE;
+    private static final long SLEEP_MS = 1_000L;
+    private static final int[] NOTHING = {};
+
+    static final class Need {
+        final int kind, method;
+        /** The app or navigator behind the need; empty for a widget button without an app. */
+        final String owner;
+
+        Need(int kind, int method, String owner) {
+            this.kind = kind;
+            this.method = method;
+            this.owner = owner == null ? "" : owner;
+        }
+    }
+
+    /** The commands the vehicle accepted from the HUD. Uncertain after sleep or a failed release. */
+    static final class Held {
+        final int container, nativeMode;
+        final boolean certain;
+
+        Held(int container, int nativeMode, boolean certain) {
+            this.container = container;
+            this.nativeMode = nativeMode;
+            this.certain = certain;
+        }
+    }
+
+    private static final Need EMPTY = new Need(NONE, METHOD_NONE, "");
+
+    private long seq;
+    private Need need = EMPTY;
+    private boolean awaitingDecision;
+    private boolean waiting;
+    /** The current need ran to its last command and nothing has replaced it since. */
+    private boolean applied = true;
+    /** After a show or an AutoContainer release a single TBT command may draw no card. */
+    private boolean cardNeedsBoth;
+    private int[] series = NOTHING;
+    private int position;
+    private boolean followUp;
+
+    private int container, nativeMode;
+    private boolean certain = true;
+    /** The projection was left by Extend and the HUD has not replaced it yet. */
+    private boolean adopted;
+
+    private boolean windowPresent, appHidden;
+    private long sleptMs;
+
+    private boolean showing, showHidden, showManaged;
+    private long session, releasedSession;
+    private int showKind, showCommand;
+    /** The need was fully applied before this show and has not changed during it. */
+    private boolean comparable;
+
+    /** Rebuilds the record of an earlier process. Another boot means nothing is left of it. */
+    static DashboardModeState restore(boolean sameBoot, int container, int nativeMode,
+            boolean certain, boolean appHidden, long sleptMs) {
+        DashboardModeState state = new DashboardModeState();
+        if (!sameBoot) return state;
+        state.hold(container, certain);
+        state.nativeMode = nativeMode;
+        state.appHidden = appHidden;
+        state.sleptMs = sleptMs;
+        return state;
+    }
+
+    synchronized long setNeed(Need next) {
+        if (next.kind == PARTIAL || next.kind == FULL) appHidden = false;
+        else if (windowPresent && (next.kind == TBT || next.kind == OFF)) appHidden = true;
+        boolean nothingToSend = next.method == METHOD_NONE
+                || (next.kind == OFF && container != 0);
+        need = nothingToSend ? EMPTY : next;
+        awaitingDecision = true;
+        waiting = false;
+        applied = false;
+        comparable = false;
+        series = NOTHING;
+        return ++seq;
+    }
+
+    /** Runs the same need again without announcing a new one. */
+    synchronized int[] repeatNeed() {
+        if (awaitingDecision || (need.kind == NONE && applied)) return NOTHING;
+        comparable = false;
+        return runOrWait();
+    }
+
+    synchronized int[] onDecision(long decisionSeq, int decision, int command) {
+        if (decisionSeq != seq || !awaitingDecision) return NOTHING;
+        awaitingDecision = false;
+        switch (decision) {
+            case WAIT:
+                waiting = true;
+                return NOTHING;
+            case ALREADY_FULL:
+                if (command == CONTAINER_FULL) hold(CONTAINER_FULL, true);
+                else nativeMode = command;
+                return finish();
+            case TAKEN:
+                hold(0, true);
+                return finish();
+            default:
+                return start();
+        }
+    }
+
+    synchronized int[] onNoDecision(long decisionSeq) {
+        if (decisionSeq != seq || !awaitingDecision) return NOTHING;
+        awaitingDecision = false;
+        return runOrWait();
+    }
+
+    /** Also resumes a hidden session. Returns the waiting need once nothing blocks it any more. */
+    synchronized int[] onShown(long shownSession, int kind, boolean managed, int command) {
+        if (shownSession <= releasedSession || shownSession < session) return NOTHING;
+        if (!showing || shownSession != session) {
+            comparable = applied && need.method == METHOD_LAUNCHER;
+        }
+        session = shownSession;
+        showing = true;
+        showHidden = false;
+        showKind = kind;
+        showManaged = managed;
+        showCommand = command;
+        if (isProjection(command) && (container == CONTAINER_MINI || !certain)) hold(0, true);
+        if (blocked()) {
+            if (series.length != 0) waiting = true;
+            series = NOTHING;
+            return NOTHING;
+        }
+        if (!waiting || kind != PERMANENT || managed) return NOTHING;
+        cardNeedsBoth = true;
+        return start();
+    }
+
+    synchronized void onHidden(long hiddenSession) {
+        if (showing && hiddenSession == session) showHidden = true;
+    }
+
+    synchronized int[] onReleased(long doneSession, int initialMode, int remaining, int result) {
+        if (doneSession <= releasedSession || doneSession < session) return NOTHING;
+        return release(doneSession, initialMode, remaining, result);
+    }
+
+    /** No RELEASED arrived in time. Does nothing while the show is still visible. */
+    synchronized int[] onReleaseTimeout(long lateSession) {
+        if (showing ? lateSession != session || !showHidden : !waiting) return NOTHING;
+        return release(showing ? session : releasedSession, 0, 0, RESULT_UNKNOWN);
+    }
+
+    /** The link broke or Extend stopped. A new connection starts its numbers again. */
+    synchronized int[] onPeerLost() {
+        boolean leftBehind = showing && showCommand != 0;
+        if (showing && isProjection(showCommand)) hold(showCommand, false);
+        boolean resume = leftBehind || waiting || awaitingDecision;
+        if (showing) cardNeedsBoth = true;
+        showing = false;
+        session = releasedSession = 0;
+        awaitingDecision = false;
+        if (!resume) return NOTHING;
+        if (!leftBehind) cardNeedsBoth = true;
+        return start();
+    }
+
+    /** Asked before every command. False once a show blocks it or a newer need replaced the series. */
+    synchronized boolean mayContinue(int operation) {
+        return !blocked() && position < series.length && series[position] == operation;
+    }
+
+    /** Records the outcome. A returned command replaces the rest of the series. */
+    synchronized int[] onOperation(int operation, boolean accepted) {
+        boolean mine = position < series.length && series[position] == operation;
+        if (!accepted) {
+            boolean releaseOnce = mine && adopted && operation == CONTAINER_MINI;
+            adopted = false;
+            return begin(releaseOnce ? new int[]{CONTAINER_RELEASE} : NOTHING);
+        }
+        if (isProjection(operation)) hold(operation, true);
+        else if (operation == CONTAINER_RELEASE) {
+            hold(0, true);
+            cardNeedsBoth = true;
+        } else {
+            nativeMode = operation;
+            if (operation == TBT) cardNeedsBoth = false;
+        }
+        if (mine && ++position == series.length) {
+            if (followUp) begin(NOTHING);
+            else finish();
+        }
+        return NOTHING;
+    }
+
+    /** Sleep, dashboard off or a restart: the vehicle may have dropped every mode. */
+    synchronized void onStateLost() {
+        certain = container == 0;
+        nativeMode = 0;
+        applied = need.kind == NONE;
+        comparable = false;
+    }
+
+    /** {@code totalMs} is the time the device has slept since boot, so it also covers a dead process. */
+    synchronized void noticeSleep(long totalMs) {
+        if (totalMs - sleptMs < SLEEP_MS) return;
+        sleptMs = totalMs;
+        onStateLost();
+    }
+
+    synchronized boolean appHidden() {
+        return appHidden;
+    }
+
+    /** A restored window keeps the visibility it had before the HUD restarted. */
+    synchronized void onAppWindow(boolean present, boolean restored) {
+        windowPresent = present;
+        if (present && !restored) appHidden = false;
+    }
+
+    /** False once a widget button replaced the app with TBT or nothing, even if its window stays. */
+    synchronized boolean appVisible() {
+        return windowPresent && !appHidden;
+    }
+
+    /**
+     * The app was returned or closed. {@code routeNeed} is null without a route that wants TBT.
+     * Returns 0 when the need stays as it is.
+     */
+    synchronized long endApp(String owner, Need routeNeed) {
+        boolean visible = appVisible();
+        windowPresent = false;
+        if (visible && routeNeed != null) return setNeed(routeNeed);
+        boolean ownsNeed = (need.kind == PARTIAL || need.kind == FULL) && need.owner.equals(owner);
+        boolean leftover = need.kind == NONE && container != 0;
+        return ownsNeed || leftover ? setNeed(EMPTY) : 0L;
+    }
+
+    /**
+     * Drops a route's TBT without a command of its own. A card chosen by a button stays.
+     * A projection the HUD was about to release for that card is still released.
+     */
+    synchronized boolean endRoute() {
+        if (need.kind != TBT || need.owner.isEmpty()) return false;
+        need = EMPTY;
+        comparable = false;
+        if (container == 0) {
+            awaitingDecision = false;
+            waiting = false;
+            finish();
+        } else if (series.length != 0) {
+            series = new int[]{CONTAINER_RELEASE};
+            position = 0;
+        }
+        return true;
+    }
+
+    synchronized Need need() {
+        return need;
+    }
+
+    synchronized Held held() {
+        return new Held(container, nativeMode, certain);
+    }
+
+    private int[] release(long doneSession, int initialMode, int remaining, int result) {
+        int command = showing ? showCommand : 0;
+        boolean driverChose = comparable && initialMode != 0 && initialMode != need.kind;
+        showing = false;
+        comparable = false;
+        session = releasedSession = doneSession;
+        if (result == RESULT_POWER_OFF) {
+            waiting = false;
+            return NOTHING;
+        }
+        boolean known = result == RESULT_OK || result == RESULT_UNTOUCHED;
+        if (!known && isProjection(command)) hold(command, false);
+        else if (remaining == CONTAINER_FULL) {
+            hold(CONTAINER_FULL, true);
+            adopted = true;
+        } else if (remaining == 0 && result == RESULT_OK) hold(0, true);
+
+        if (known && driverChose) {
+            need = EMPTY;
+            waiting = false;
+            finish();
+            return begin(remaining == FULL && initialMode != FULL
+                    ? new int[]{initialMode} : NOTHING);
+        }
+        if (applied && result == RESULT_UNTOUCHED && remaining == 0) return NOTHING;
+        cardNeedsBoth = true;
+        // The decision for a newer need is still on its way and starts the series itself.
+        if (awaitingDecision) return NOTHING;
+        if (need.kind == FULL && (remaining == FULL || container == CONTAINER_FULL && certain)) {
+            if (remaining == FULL) nativeMode = FULL;
+            waiting = false;
+            return finish();
+        }
+        int[] operations = start();
+        // Extend already failed to release its own projection, so a second attempt is pointless now.
+        return !known && isProjection(command) && operations.length > 0
+                && operations[0] == CONTAINER_RELEASE ? skipRelease() : operations;
+    }
+
+    private int[] skipRelease() {
+        if (series.length == 1) return finish();
+        position = 1;
+        return Arrays.copyOfRange(series, 1, series.length);
+    }
+
+    /** Commands that do not decide whether the need holds. */
+    private int[] begin(int[] operations) {
+        followUp = true;
+        position = 0;
+        series = operations;
+        return operations;
+    }
+
+    private int[] runOrWait() {
+        if (!blocked() && !waiting) return start();
+        waiting = true;
+        applied = false;
+        return NOTHING;
+    }
+
+    private int[] start() {
+        waiting = false;
+        applied = false;
+        followUp = false;
+        position = 0;
+        series = commands();
+        return series.length == 0 ? finish() : series.clone();
+    }
+
+    /** The current need holds. "Navigation off" is done once and then no longer needed. */
+    private int[] finish() {
+        applied = true;
+        series = NOTHING;
+        position = 0;
+        if (need.kind == OFF) need = EMPTY;
+        return NOTHING;
+    }
+
+    private int[] commands() {
+        switch (need.kind) {
+            case OFF:
+                return new int[]{OFF};
+            case TBT:
+                if (container != 0) return new int[]{CONTAINER_RELEASE, OFF, TBT};
+                return cardNeedsBoth || need.owner.isEmpty() ? new int[]{OFF, TBT} : new int[]{TBT};
+            case PARTIAL:
+            case FULL:
+                if (need.method == METHOD_CONTAINER) {
+                    return new int[]{need.kind == FULL ? CONTAINER_FULL : CONTAINER_MINI};
+                }
+                return container != 0
+                        ? new int[]{CONTAINER_RELEASE, need.kind} : new int[]{need.kind};
+            default:
+                return container != 0 ? new int[]{CONTAINER_RELEASE} : NOTHING;
+        }
+    }
+
+    private boolean blocked() {
+        boolean ownsLayout = container != 0 || nativeMode == PARTIAL || nativeMode == FULL;
+        return showing && (showManaged || (showKind != PERMANENT && ownsLayout));
+    }
+
+    private void hold(int value, boolean known) {
+        container = value;
+        certain = known;
+        adopted = false;
+    }
+
+    private static boolean isProjection(int command) {
+        return command == CONTAINER_FULL || command == CONTAINER_MINI;
+    }
+}

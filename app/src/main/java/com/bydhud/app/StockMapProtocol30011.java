@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.IBinder;
 import android.os.Parcel;
+import android.os.SystemClock;
 
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -23,103 +24,142 @@ final class StockMapProtocol30011 {
     private static final int TRANSACTION_SET_PROTOCOL_MODEL = 1;
     private static final int PROTOCOL_INSTRUMENT_NAVIGATION_TYPE = 30011;
     private static final int ACTION_SET = 1;
-    private static final long TIMEOUT_MS = 3000L;
+    // A cold LauncherMap needed 11.2 s on the vehicle. The command itself stays short.
+    private static final long CONNECT_TIMEOUT_MS = 15_000L;
+    private static final long COMMAND_TIMEOUT_MS = 3_000L;
+    private static final long POLL_MS = 100L;
     private static final AtomicBoolean TRANSACTION_IN_FLIGHT = new AtomicBoolean(false);
 
     private StockMapProtocol30011() {
     }
 
-    // Returns an empty string on success and a short failure detail otherwise.
-    static String dispatch(Context context, boolean fullscreen) {
-        return dispatch(context, fullscreen ? 4 : 3);
-    }
-
-    // Sends the verified navigation layout operation without changing the existing 3/4 API.
-    static String dispatch(Context context, int operation) {
-        return dispatch(context, operation, () -> true);
-    }
-
-    static String dispatch(Context context, int operation, BooleanSupplier stillCurrent) {
-        if (!isSupportedOperation(operation)) {
-            return "unsupported operation=" + operation;
-        }
-        if (!isCurrent(stillCurrent)) return "cancelled stale operation";
-        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(TIMEOUT_MS);
-        CountDownLatch connected = new CountDownLatch(1);
-        AtomicReference<IBinder> binder = new AtomicReference<>();
-        ServiceConnection connection = new ServiceConnection() {
-            @Override
-            public void onServiceConnected(ComponentName name, IBinder service) {
-                binder.set(service);
-                connected.countDown();
+    /** One binding for a whole command series. Worker threads only. */
+    static final class Connection implements AutoCloseable {
+        private final Context context;
+        private final Object lock = new Object();
+        private boolean bound;
+        private IBinder service;
+        private String failure = "";
+        private final ServiceConnection callbacks = new ServiceConnection() {
+            @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+                update(binder, "");
             }
-
-            @Override
-            public void onServiceDisconnected(ComponentName name) {
-                binder.set(null);
-                connected.countDown();
-            }
+            // The system reconnects by itself while the binding is kept.
+            @Override public void onServiceDisconnected(ComponentName name) { update(null, ""); }
+            @Override public void onBindingDied(ComponentName name) { update(null, "binding died"); }
+            @Override public void onNullBinding(ComponentName name) { update(null, "null binding"); }
         };
-        boolean bound = false;
-        try {
-            Intent intent = new Intent(SERVICE_ACTION).setComponent(SERVICE);
-            bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
-            if (!bound) {
-                return "bind rejected";
-            }
-            if (!await(connected, deadlineNanos)) {
-                return "bind timeout after " + TIMEOUT_MS + "ms";
-            }
-            IBinder service = binder.get();
-            if (service == null) {
-                return "service disconnected";
-            }
-            if (!TRANSACTION_IN_FLIGHT.compareAndSet(false, true)) {
-                return "previous transaction still in flight";
-            }
-            CountDownLatch transacted = new CountDownLatch(1);
-            AtomicReference<String> result = new AtomicReference<>("transaction failed");
+
+        Connection(Context context) {
+            this.context = context;
+        }
+
+        /** Empty once the service is ready, otherwise the failure. */
+        String connect(BooleanSupplier stillCurrent) {
             try {
-                new Thread(() -> {
-                    try {
-                        if (!isCurrent(stillCurrent)) {
-                            result.set("cancelled stale operation");
-                        } else if (!ShanghaiOutputGate.enterWrite()) {
-                            result.set("stock Shanghai test owns navigation output");
-                        } else {
-                            try {
-                                result.set(transact(
-                                        service, context.getPackageName(), operation));
-                            } finally {
-                                ShanghaiOutputGate.leaveWrite();
-                            }
-                        }
-                    } finally {
-                        TRANSACTION_IN_FLIGHT.set(false);
-                        transacted.countDown();
-                    }
-                }, "BydHudProtocol30011").start();
-            } catch (RuntimeException e) {
-                TRANSACTION_IN_FLIGHT.set(false);
-                throw e;
+                return awaitService(stillCurrent) == null ? failureText() : "";
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return "interrupted";
+            } catch (RuntimeException error) {
+                return error.getClass().getSimpleName() + ": " + safe(error.getMessage());
             }
-            if (!await(transacted, deadlineNanos)) {
-                return "transaction outcome indeterminate after " + TIMEOUT_MS + "ms";
+        }
+
+        String send(int operation, BooleanSupplier stillCurrent) {
+            if (!isSupportedOperation(operation)) return "unsupported operation=" + operation;
+            try {
+                IBinder binder = awaitService(stillCurrent);
+                return binder == null ? failureText()
+                        : dispatch(context, binder, operation, stillCurrent);
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                return "interrupted";
+            } catch (RuntimeException error) {
+                return error.getClass().getSimpleName() + ": " + safe(error.getMessage());
             }
-            return result.get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return "interrupted";
-        } catch (RuntimeException e) {
-            return e.getClass().getSimpleName() + ": " + safe(e.getMessage());
-        } finally {
-            if (bound) {
-                try {
-                    context.unbindService(connection);
-                } catch (RuntimeException ignored) {
+        }
+
+        @Override public void close() {
+            if (!bound) return;
+            bound = false;
+            try {
+                context.unbindService(callbacks);
+            } catch (RuntimeException ignored) {
+            }
+        }
+
+        private IBinder awaitService(BooleanSupplier stillCurrent) throws InterruptedException {
+            if (!bound) {
+                Intent intent = new Intent(SERVICE_ACTION).setComponent(SERVICE);
+                bound = context.bindService(intent, callbacks, Context.BIND_AUTO_CREATE);
+                if (!bound) {
+                    update(null, "bind rejected");
+                    return null;
                 }
             }
+            long deadline = SystemClock.elapsedRealtime() + CONNECT_TIMEOUT_MS;
+            synchronized (lock) {
+                while (service == null && failure.isEmpty()) {
+                    if (!isCurrent(stillCurrent)) {
+                        failure = "cancelled stale operation";
+                    } else if (SystemClock.elapsedRealtime() >= deadline) {
+                        failure = "bind timeout after " + CONNECT_TIMEOUT_MS + "ms";
+                    } else {
+                        lock.wait(POLL_MS);
+                    }
+                }
+                return service;
+            }
         }
+
+        private void update(IBinder binder, String detail) {
+            synchronized (lock) {
+                service = binder;
+                failure = detail;
+                lock.notifyAll();
+            }
+        }
+
+        private String failureText() {
+            synchronized (lock) {
+                return failure;
+            }
+        }
+    }
+
+    private static String dispatch(Context context, IBinder service, int operation,
+            BooleanSupplier stillCurrent) throws InterruptedException {
+        if (!TRANSACTION_IN_FLIGHT.compareAndSet(false, true)) {
+            return "previous transaction still in flight";
+        }
+        CountDownLatch transacted = new CountDownLatch(1);
+        AtomicReference<String> result = new AtomicReference<>("transaction failed");
+        try {
+            new Thread(() -> {
+                try {
+                    if (!isCurrent(stillCurrent)) {
+                        result.set("cancelled stale operation");
+                    } else if (!ShanghaiOutputGate.enterWrite()) {
+                        result.set("stock Shanghai test owns navigation output");
+                    } else {
+                        try {
+                            result.set(transact(service, context.getPackageName(), operation));
+                        } finally {
+                            ShanghaiOutputGate.leaveWrite();
+                        }
+                    }
+                } finally {
+                    TRANSACTION_IN_FLIGHT.set(false);
+                    transacted.countDown();
+                }
+            }, "BydHudProtocol30011").start();
+        } catch (RuntimeException e) {
+            TRANSACTION_IN_FLIGHT.set(false);
+            throw e;
+        }
+        return transacted.await(COMMAND_TIMEOUT_MS, TimeUnit.MILLISECONDS) ? result.get()
+                : "transaction outcome indeterminate after " + COMMAND_TIMEOUT_MS + "ms";
     }
 
     static boolean isSupportedOperation(int operation) {
@@ -132,12 +172,6 @@ final class StockMapProtocol30011 {
         } catch (RuntimeException ignored) {
             return false;
         }
-    }
-
-    private static boolean await(CountDownLatch latch, long deadlineNanos)
-            throws InterruptedException {
-        long remaining = deadlineNanos - System.nanoTime();
-        return remaining > 0 && latch.await(remaining, TimeUnit.NANOSECONDS);
     }
 
     private static String transact(IBinder binder, String packageName, int operation) {

@@ -31,6 +31,10 @@ public final class BootReceiver extends BroadcastReceiver {
     }
 
     private static void completeReceive(Context context, String action) {
+        // Quick boot keeps BOOT_COUNT, so the saved dashboard mode needs its own warning.
+        if (ACTION_QUICKBOOT_POWERON.equals(action)) {
+            DashboardModeController.get(context).loseState("quickboot");
+        }
         AppEventLogger.event(context, "boot_receiver action=" + action
                 + " boot=" + HudPrefs.isBootEnabled(context)
                 + " runtimeRunning=" + HudPrefs.isRuntimeServiceRunning(context)

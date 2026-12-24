@@ -40,12 +40,6 @@ final class NavAppDisplayController {
     private static final String KEY_ACTIVE_REASON = "active_reason";
     private static final String KEY_ACTIVE_UPDATED_MS = "active_updated_ms";
     private static final String KEY_PROJECTION_GENERATION = "projection_generation";
-    private static final String KEY_AUTOCONTAINER_LEASE_PACKAGE =
-            "autocontainer_lease_package";
-    private static final String KEY_AUTOCONTAINER_LEASE_GENERATION =
-            "autocontainer_lease_generation";
-    private static final String KEY_WIDGET_AUTOCONTAINER_VALUE =
-            "widget_autocontainer_value";
     private static final int MAIN_DISPLAY_ID = 0;
     private static final int FALLBACK_DASHBOARD_DISPLAY_ID = 2;
     static final int WIDGET_MODE_IPC_OFF = 0;
@@ -147,38 +141,23 @@ final class NavAppDisplayController {
     }
 
     private final Context context;
+    private final DashboardModeController modes;
     private final Object lock = new Object();
     private final Map<String, NavAppDisplayState> states = new HashMap<>();
     private boolean moveInProgress;
     private String activeDashboardPackage = "";
-    private String pendingAutoContainerLeaseTransferFrom = "";
-    private long pendingAutoContainerLeaseTransferGeneration;
     private String pendingShutdownReturnPackage = "";
     private String pendingShutdownReturnReason = "";
     private boolean projectionShutdownRequested;
     private long widgetOperationToken;
     private boolean widgetOperationActive;
     private boolean widgetOperationCancelled;
-    private long automaticTbtToken;
-    private PendingAutomaticTbt pendingAutomaticTbt;
     private Listener listener;
-
-    private static final class PendingAutomaticTbt {
-        final long token;
-        final BooleanSupplier stillCurrent;
-        final Consumer<String> completion;
-
-        PendingAutomaticTbt(
-                long token, BooleanSupplier stillCurrent, Consumer<String> completion) {
-            this.token = token;
-            this.stillCurrent = stillCurrent;
-            this.completion = completion;
-        }
-    }
 
     //initializes owned dependencies here so later runtime work can avoid repeated setup.
     private NavAppDisplayController(Context context) {
         this.context = context.getApplicationContext();
+        modes = DashboardModeController.get(this.context);
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -212,6 +191,16 @@ final class NavAppDisplayController {
         return !current.isEmpty() && ClusterProjectionService.isProjectedPackageCurrent(current)
                 ? current
                 : "";
+    }
+
+    /** Worker threads only. A failed check proves nothing, so the app then counts as present. */
+    boolean isDashboardAppGone() {
+        if (isMoveInProgress()) return false;
+        String current = confirmedDashboardPackage();
+        if (current.isEmpty()) return true;
+        NavAppDisplayState observed = checkDisplay(current, "automatic-tbt");
+        return observed.isConfirmedMissingTask()
+                || (observed.taskId >= 0 && observed.displayId == MAIN_DISPLAY_ID);
     }
 
     //exposes the exact live display id used to classify observed task state.
@@ -276,6 +265,7 @@ final class NavAppDisplayController {
         }
         String failure = ClusterProjectionService.finishSurfaceProjection("com.waze");
         clearReturnedProjectionIntent("com.waze", generation, "surface-finished");
+        modes.endOwnerNeedAsync("com.waze", "surface-finished");
         remember(new NavAppDisplayState("com.waze", -1, NavAppDisplayState.DISPLAY_UNKNOWN,
                 false, failure.isEmpty() ? "Surface closed" : "Surface closed; " + failure));
     }
@@ -400,13 +390,16 @@ final class NavAppDisplayController {
         }
         int dashboardMode = persistedDashboardMode();
         long generation = projectionGenerationForPackage(packageName);
+        BooleanSupplier current = () -> !HudPrefs.isUserShutdownActive(context)
+                && packageName.equals(persistedDashboardPackage())
+                && generation == projectionGenerationForPackage(packageName);
+        modes.beginRestore();
         Thread worker = new Thread(() -> {
+            DashboardModeState.Need need = null;
             try {
                 LocalAdbBridge.ShellResult result = runCommand(packageName,
                         "dumpsys activity activities", "dashboard_restore_check reason=" + safe(reason));
-                if (HudPrefs.isUserShutdownActive(context)
-                        || !packageName.equals(persistedDashboardPackage())
-                        || generation != projectionGenerationForPackage(packageName)) {
+                if (!current.getAsBoolean()) {
                     log(packageName, "dashboard_restore skipped request changed reason=" + safe(reason));
                 } else if (!result.success()) {
                     // An ADB error cannot establish absence, so the saved intent stays.
@@ -415,15 +408,41 @@ final class NavAppDisplayController {
                 } else if (!hasRestorableTask(packageName, result.output, usesSurfaceTarget(packageName))) {
                     log(packageName, "dashboard_restore dropped task missing reason=" + safe(reason));
                     clearReturnedProjectionIntent(packageName, generation, "restore-task-missing:" + safe(reason));
+                    modes.endOwnerNeed(packageName, "restore-task-missing");
                 } else {
                     ClusterProjectionService.startProjection(context, packageName, dashboardMode, reason);
+                    if (awaitRestoredWindow(packageName, current)) {
+                        need = DashboardLayoutPolicy.layoutNeed(dashboardMode,
+                                HudPrefs.dashboardFormatMethod(context, dashboardMode), packageName);
+                    } else {
+                        log(packageName, "dashboard_restore window not confirmed reason=" + safe(reason));
+                    }
                 }
             } catch (IOException | RuntimeException error) {
                 failureDetail(packageName, "dashboard-restore", error);
+            } finally {
+                String failure = modes.finishRestore(need, current, "dashboard-restore");
+                if (!failure.isEmpty()) log(packageName, "dashboard_restore " + failure);
             }
         }, "BydHudDashboardRestore");
         worker.setDaemon(true);
-        worker.start();
+        try {
+            worker.start();
+        } catch (RuntimeException error) {
+            failureDetail(packageName, "dashboard-restore-worker", error);
+            modes.endRestore();
+        }
+    }
+
+    private boolean awaitRestoredWindow(String packageName, BooleanSupplier current) {
+        long deadline = SystemClock.elapsedRealtime() + PROJECTED_DISPLAY_CONFIRM_TIMEOUT_MS;
+        while (current.getAsBoolean() && SystemClock.elapsedRealtime() < deadline) {
+            NavAppDisplayState state = lastState(packageName);
+            if (state.taskId >= 0 && state.visible
+                    && isConfirmedProjectedDashboardDisplay(packageName, state)) return true;
+            sleepDisplayConfirmInterval();
+        }
+        return false;
     }
 
     //The Surface window dies with this process, but a running Waze can recreate it.
@@ -523,8 +542,6 @@ final class NavAppDisplayController {
             String reason, BooleanSupplier requestCurrent, boolean steering) {
         final String normalized = normalizePackage(packageName);
         final String source = steering ? "steering" : "ui";
-        invalidatePendingAutomaticTbt(steering
-                ? "explicit steering move" : "explicit ui move");
         //Reserve the common gate before dispatching any background work; busy keys never queue.
         if (!beginMove(normalized, source + "-toggle-precheck reason=" + safe(reason))) {
             log(normalized, source + "_transfer_ignored busy");
@@ -604,7 +621,6 @@ final class NavAppDisplayController {
         long shutdownToken = isShutdownReturnReason(reason)
                 ? UserRuntimeSession.PROCESS.shutdownToken() : 0L;
         if (isShutdownReturnReason(reason) && shutdownToken <= 0L) return;
-        invalidatePendingAutomaticTbt("explicit display move");
         if (!beginMove(normalized, label + " mode=" + normalizedDashboardMode
                 + " method=" + formatMethod + " reason=" + safe(reason),
                 isShutdownReturnReason(reason) ? reason : "")) {
@@ -639,7 +655,6 @@ final class NavAppDisplayController {
             notifyWidgetCompletionAsync(completion, "unsupported widget mode=" + mode);
             return;
         }
-        invalidatePendingAutomaticTbt("explicit widget command");
         final int dashboardMode = dashboardModeForWidgetForTest(mode);
         final int formatMethod = HudPrefs.dashboardFormatMethod(context, dashboardMode);
         final long token;
@@ -656,121 +671,6 @@ final class NavAppDisplayController {
         Thread worker = new Thread(() -> runWidgetMode(
                 token, mode, dashboardMode, formatMethod, applyProfile, completion),
                 "BydHudWidgetModeCommand");
-        worker.setDaemon(true);
-        worker.start();
-    }
-
-    //Queues only the newest route-bound automatic TBT request behind the shared layout gate.
-    void requestAutomaticTbt(BooleanSupplier stillCurrent, Consumer<String> completion) {
-        if (!isCurrent(stillCurrent)) {
-            notifyAutomaticTbtCompletionAsync(
-                    completion, "automatic TBT cancelled: route ended");
-            return;
-        }
-        PendingAutomaticTbt previous;
-        PendingAutomaticTbt request;
-        boolean startNow;
-        synchronized (lock) {
-            request = new PendingAutomaticTbt(
-                    ++automaticTbtToken, stillCurrent, completion);
-            previous = pendingAutomaticTbt;
-            if (moveInProgress) {
-                pendingAutomaticTbt = request;
-                startNow = false;
-            } else {
-                moveInProgress = true;
-                startNow = true;
-            }
-        }
-        if (previous != null) {
-            notifyAutomaticTbtCompletionAsync(
-                    previous.completion, "automatic TBT superseded by newer route");
-        }
-        if (startNow) {
-            remember(new NavAppDisplayState(
-                    "", -1, NavAppDisplayState.DISPLAY_UNKNOWN, false,
-                    "automatic TBT running token=" + request.token));
-            startAutomaticTbt(request);
-        } else {
-            log("", "automatic_tbt_queued token=" + request.token);
-        }
-    }
-
-    private void startAutomaticTbt(PendingAutomaticTbt request) {
-        Thread worker = new Thread(() -> runAutomaticTbt(request), "BydHudAutomaticTbt");
-        worker.setDaemon(true);
-        try {
-            worker.start();
-        } catch (RuntimeException error) {
-            endMove("");
-            notifyAutomaticTbtCompletion(
-                    request.completion,
-                    "automatic TBT worker failed: " + failureDetail("", "automatic-tbt-worker", error));
-        }
-    }
-
-    private void runAutomaticTbt(PendingAutomaticTbt request) {
-        String error = "";
-        try {
-            if (!isCurrent(request.stillCurrent)) {
-                error = "automatic TBT cancelled: route ended";
-            } else {
-                int ownership = autoContainerOwnership();
-                if (ownership != DashboardLayoutPolicy.OWNERSHIP_NONE) {
-                    error = releasePersistedAutoContainerOwnership(
-                            request.stillCurrent, "automatic-tbt-release");
-                    if (error.isEmpty()) {
-                        error = dispatchAutomaticTbt(
-                                DashboardLayoutPolicy.PROTOCOL_NATIVE,
-                                request.stillCurrent);
-                    }
-                }
-                if (error.isEmpty()) {
-                    error = dispatchAutomaticTbt(
-                            DashboardLayoutPolicy.PROTOCOL_TBT,
-                            request.stillCurrent);
-                }
-            }
-        } catch (RuntimeException failure) {
-            error = "automatic TBT failed: " + failureDetail("", "automatic-tbt", failure);
-        } finally {
-            endMove("");
-            notifyAutomaticTbtCompletion(request.completion, error);
-        }
-    }
-
-    private String dispatchAutomaticTbt(int operation, BooleanSupplier stillCurrent) {
-        String failure = StockNavigationLayout.dispatch(context, operation, stillCurrent);
-        return failure.isEmpty()
-                ? ""
-                : "automatic TBT type " + operation + " failed: " + failure;
-    }
-
-    private void invalidatePendingAutomaticTbt(String reason) {
-        PendingAutomaticTbt cancelled;
-        synchronized (lock) {
-            cancelled = pendingAutomaticTbt;
-            pendingAutomaticTbt = null;
-        }
-        if (cancelled != null) {
-            log("", "automatic_tbt_cancelled token=" + cancelled.token
-                    + " reason=" + safe(reason));
-            notifyAutomaticTbtCompletionAsync(
-                    cancelled.completion,
-                    "automatic TBT cancelled: " + safe(reason));
-        }
-    }
-
-    private void notifyAutomaticTbtCompletion(Consumer<String> completion, String error) {
-        notifyMoveCompletion(completion, error);
-    }
-
-    private void notifyAutomaticTbtCompletionAsync(
-            Consumer<String> completion, String error) {
-        if (completion == null) return;
-        Thread worker = new Thread(
-                () -> notifyAutomaticTbtCompletion(completion, error),
-                "BydHudAutomaticTbtCompletion");
         worker.setDaemon(true);
         worker.start();
     }
@@ -797,17 +697,8 @@ final class NavAppDisplayController {
             if (!isWidgetOperationCurrent(token)) {
                 error = widgetCancellationReason();
             } else {
-                int ownership = autoContainerOwnership();
-                int layoutCommand = DashboardLayoutPolicy.layoutCommand(
-                        dashboardMode, formatMethod);
-                final String targetOwner = owner;
-                error = DashboardLayoutPolicy.executeWidget(mode, layoutCommand, ownership,
-                        () -> releasePersistedAutoContainerOwnership(
-                                () -> isWidgetOperationCurrent(token), "widget-mode=" + mode),
-                        operation -> sendWidgetProtocolOperation(token, operation,
-                                mode == WIDGET_MODE_TBT ? "TBT protocol type " + operation : "IPC OFF"),
-                        () -> sendWidgetDashboardLayout(targetOwner, token, mode, dashboardMode,
-                                formatMethod, layoutCommand));
+                error = modes.request(widgetNeed(mode, dashboardMode, formatMethod, owner),
+                        () -> isWidgetOperationCurrent(token), "widget-mode=" + mode);
                 if (error.isEmpty()
                         && applyProfile
                         && (mode == WIDGET_MODE_MINI || mode == WIDGET_MODE_FULL)
@@ -841,81 +732,14 @@ final class NavAppDisplayController {
         }
     }
 
-    private String sendWidgetProtocolOperation(long token, int operation, String label) {
-        String failure = StockNavigationLayout.dispatch(
-                context, operation, () -> isWidgetOperationCurrent(token));
-        return failure.isEmpty() ? "" : label + " failed: " + failure;
-    }
-
-    private int persistedWidgetAutoContainerValue() {
-        SharedPreferences prefs = dashboardPrefs();
-        if (!RuntimeStateEpoch.isCurrent(context, prefs, "widget_")) return 0;
-        int value = prefs.getInt(KEY_WIDGET_AUTOCONTAINER_VALUE, 0);
-        return value == DashboardLayoutPolicy.AUTOCONTAINER_MINI
-                || value == DashboardLayoutPolicy.AUTOCONTAINER_FULL
-                ? value
-                : 0;
-    }
-
-    private void recordWidgetAutoContainerValue(int value) {
-        SharedPreferences.Editor editor = RuntimeStateEpoch.stamp(context, dashboardPrefs().edit(), "widget_");
-        if (value == DashboardLayoutPolicy.AUTOCONTAINER_MINI
-                || value == DashboardLayoutPolicy.AUTOCONTAINER_FULL) {
-            editor.putInt(KEY_WIDGET_AUTOCONTAINER_VALUE, value);
-        } else if (value == DashboardLayoutPolicy.AUTOCONTAINER_RELEASE) {
-            editor.remove(KEY_WIDGET_AUTOCONTAINER_VALUE);
-        } else {
-            return;
+    private static DashboardModeState.Need widgetNeed(
+            int mode, int dashboardMode, int formatMethod, String owner) {
+        if (mode == WIDGET_MODE_MINI || mode == WIDGET_MODE_FULL) {
+            return DashboardLayoutPolicy.layoutNeed(dashboardMode, formatMethod, owner);
         }
-        editor.apply();
-    }
-
-    private String sendWidgetDashboardLayout(
-            String owner, long token, int mode, int dashboardMode,
-            int formatMethod, int command) {
-        if (command == DashboardLayoutPolicy.NO_LAYOUT_COMMAND) {
-            return isWidgetOperationCurrent(token) ? "" : widgetCancellationReason();
-        }
-        if (!DashboardLayoutPolicy.isAutoContainerCommand(command)) {
-            return sendWidgetProtocolOperation(token, command,
-                    "dashboard mode=" + dashboardMode + " method=" + formatMethod);
-        }
-        if (!isWidgetOperationCurrent(token)) {
-            return widgetCancellationReason();
-        }
-        String normalizedOwner = normalizePackage(owner);
-        long leaseGeneration = projectionGenerationForPackage(normalizedOwner);
-        if (!normalizedOwner.isEmpty()) {
-            String leaseOwner = persistedAutoContainerLeasePackage();
-            if (!leaseOwner.isEmpty() && !leaseOwner.equals(normalizedOwner)) {
-                return "existing AutoContainer lease retained";
-            }
-        }
-        try {
-            LocalAdbBridge.ShellResult result = LocalAdbBridge.runAutoContainer(
-                    context, command);
-            if (!result.success()) {
-                return "widget AutoContainer " + command + " failed: " + result.shortDetail();
-            }
-            recordWidgetAutoContainerValue(command);
-            log(normalizedOwner, "widget_autocontainer_sent mode=" + mode
-                    + " dashboardMode=" + dashboardMode + " method=" + formatMethod
-                    + " value=" + command);
-            // A completed side effect still needs ownership bookkeeping if Shutdown
-            // cancelled the following steps while the shell command was in flight.
-            if (leaseGeneration > 0L
-                    && projectionGenerationForPackage(normalizedOwner) == leaseGeneration) {
-                acquireAutoContainerLeaseIfSucceeded(
-                        normalizedOwner,
-                        command,
-                        "",
-                        "widget-mode");
-            }
-            return "";
-        } catch (IOException | SecurityException e) {
-            return "widget AutoContainer " + command + " failed: "
-                    + failureDetail("", "widget-autocontainer:" + command, e);
-        }
+        return new DashboardModeState.Need(
+                mode == WIDGET_MODE_TBT ? DashboardModeState.TBT : DashboardModeState.OFF,
+                DashboardModeState.METHOD_LAUNCHER, "");
     }
 
     private boolean isWidgetOperationCurrent(long token) {
@@ -1004,10 +828,8 @@ final class NavAppDisplayController {
             active = persistedDashboardPackage();
         }
         if (active.isEmpty()) {
-            active = persistedAutoContainerLeasePackage();
-        }
-        if (active.isEmpty()) {
             if (isShutdownReturnReason(reason)) {
+                modes.releaseForExitAsync(reason);
                 releaseRetainedProjectionAfterShutdown(reason);
                 return;
             }
@@ -1059,8 +881,6 @@ final class NavAppDisplayController {
             NavAppDisplayState admittedState) {
         DenzaTransferDiagnostics.Request diagnostic = null;
         try {
-        final int layoutCommand = DashboardLayoutPolicy.layoutCommand(
-                dashboardMode, formatMethod);
         if (!HudPrefs.isUserShutdownActive(context) && !isShutdownReturnReason(reason)) {
             try {
                 DenzaTransferDiagnostics.CaptureTarget target =
@@ -1120,8 +940,7 @@ final class NavAppDisplayController {
                     }
                     if (cleanupFailure.isEmpty()) {
                         clearReturnedProjectionIntent(packageName, returnIntentGeneration, "task-already-closed:" + safe(reason));
-                        cleanupFailure = releaseAutoContainerLeaseIfRequested(
-                                packageName, returnIntentGeneration, true, reason);
+                        cleanupFailure = modes.endOwnerNeed(packageName, "app-closed");
                     }
                     remember(new NavAppDisplayState(packageName, -1, NavAppDisplayState.DISPLAY_UNKNOWN,
                             false, cleanupFailure.isEmpty() ? "independent dashboard already closed"
@@ -1144,7 +963,6 @@ final class NavAppDisplayController {
             }
             if (!toDashboard) {
                 if (!isShutdownReturnCurrent(shutdownToken)) return;
-                long returnGeneration = projectionGenerationForPackage(packageName);
                 if (current.displayId != MAIN_DISPLAY_ID
                         && !isConfirmedProjectedDashboardDisplay(packageName, current)) {
                     NavAppDisplayState returned = moveTaskToDisplayBlocking(
@@ -1181,8 +999,7 @@ final class NavAppDisplayController {
                         }
                     }
                     clearDashboardProjection("independent-dashboard-already-main:" + safe(reason));
-                    String releaseFailure = releaseAutoContainerLeaseIfRequested(
-                            packageName, returnGeneration, true, reason);
+                    String releaseFailure = modes.endOwnerNeed(packageName, "already-on-main");
                     remember(new NavAppDisplayState(
                             packageName,
                             current.taskId,
@@ -1248,8 +1065,8 @@ final class NavAppDisplayController {
                             + " reason=" + safe(reason));
                 }
                 if (!isShutdownReturnCurrent(shutdownToken)) return;
-                String releaseFailure = releaseAutoContainerLeaseIfRequested(
-                        packageName, returnGeneration, onMain, reason);
+                String releaseFailure = onMain
+                        ? modes.endOwnerNeed(packageName, "app-returned") : "";
                 String returnStatus = onMain
                         ? surfaceReady
                                 ? projectionReleased
@@ -1268,7 +1085,7 @@ final class NavAppDisplayController {
             boolean alreadyProjected = isConfirmedProjectedDashboardDisplay(packageName, current);
             String returnedPrevious = alreadyProjected ? ""
                     : returnPreviousDashboardApp(
-                            packageName, layoutCommand, reason, requestCurrent);
+                            packageName, reason, requestCurrent);
             if (returnedPrevious == null) {
                 remember(new NavAppDisplayState(
                         packageName,
@@ -1283,7 +1100,7 @@ final class NavAppDisplayController {
                     String cancelledReason = "steering-successor-cancelled:" + safe(reason);
                     ClusterProjectionService.returnToMain(context, returnedPrevious, cancelledReason);
                     if (waitForProjectionRelease(returnedPrevious, cancelledReason)) {
-                        releaseAutoContainerLeaseAfterFailedSuccessor(packageName, cancelledReason);
+                        modes.endOwnerNeed(returnedPrevious, "replacement-cancelled");
                     }
                 }
                 remember(new NavAppDisplayState(packageName, current.taskId, current.displayId,
@@ -1304,7 +1121,7 @@ final class NavAppDisplayController {
                         dashboardMode,
                         "independent-dashboard-already-projected:" + safe(reason));
                 String layoutFailure = applyDashboardLayout(
-                        packageName, dashboardMode, formatMethod, layoutCommand,
+                        packageName, dashboardMode, formatMethod,
                         requestCurrent, "existing-dashboard");
                 remember(new NavAppDisplayState(
                         packageName,
@@ -1349,8 +1166,10 @@ final class NavAppDisplayController {
                         "dashboard-confirmation-failed:" + safe(reason));
                 clearDashboardProjection(
                         "dashboard-confirmation-failed:" + safe(reason));
-                releaseAutoContainerLeaseAfterFailedSuccessor(
-                        packageName, "dashboard-confirmation-failed:" + safe(reason));
+                if (waitForProjectionRelease(packageName, "dashboard-confirmation-failed")) {
+                    modes.endOwnerNeed(returnedPrevious.isEmpty() ? packageName : returnedPrevious,
+                            "replacement-failed");
+                }
                 remember(new NavAppDisplayState(
                         packageName,
                         confirmed.taskId,
@@ -1371,7 +1190,7 @@ final class NavAppDisplayController {
             boolean surfaceReady = ensureWazeSurfaceOnDisplay(
                     packageName, confirmed.displayId, "dashboard-confirmed:" + safe(reason));
             String layoutFailure = applyDashboardLayout(
-                    packageName, dashboardMode, formatMethod, layoutCommand,
+                    packageName, dashboardMode, formatMethod,
                     requestCurrent, "dashboard-confirmed");
             remember(new NavAppDisplayState(
                     packageName,
@@ -1430,6 +1249,17 @@ final class NavAppDisplayController {
                 Toast.LENGTH_LONG).show());
     }
 
+    //A cold LauncherMap answers after the move has ended, so its failure arrives separately.
+    void recordLateLayoutFailure(String packageName, String failure) {
+        NavAppDisplayState current = lastState(packageName);
+        remember(new NavAppDisplayState(
+                current.packageName,
+                current.taskId,
+                current.displayId,
+                current.visible,
+                safe(failure)));
+    }
+
     //Publishes a service-side output failure through the existing cached status listener.
     void recordProjectionOutputFailure(String packageName, String detail) {
         NavAppDisplayState current = lastState(packageName);
@@ -1449,105 +1279,17 @@ final class NavAppDisplayController {
                 Toast.LENGTH_LONG).show());
     }
 
-    //sends only explicit compositor transitions; ordinary task moves stay layout-neutral.
-    private String sendAutoContainerIfRequested(
-            String packageName, int value, boolean requested, String reason) {
-        if (!requested || value == 0) {
-            return "";
-        }
-        if (DashboardLayoutPolicy.isAutoContainerCommand(value)) {
-            String existingLease = persistedAutoContainerLeasePackage();
-            String normalized = normalizePackage(packageName);
-            if (!existingLease.isEmpty() && !existingLease.equals(normalized)) {
-                log(normalized, "dashboard_autocontainer_skipped_existing_lease="
-                        + existingLease + " reason=" + safe(reason));
-                return "existing AutoContainer lease retained";
-            }
-        }
-        try {
-            LocalAdbBridge.ShellResult result = LocalAdbBridge.runAutoContainer(context, value);
-            if (result.success()) {
-                if (DashboardLayoutPolicy.isAutoContainerCommand(value)
-                        || value == DashboardLayoutPolicy.AUTOCONTAINER_RELEASE) {
-                    recordWidgetAutoContainerValue(value);
-                }
-                log(packageName, "dashboard_autocontainer_sent value=" + value
-                        + " reason=" + safe(reason));
-                return "";
-            }
-            String detail = result.shortDetail();
-            log(packageName, "dashboard_autocontainer_failed value=" + value
-                    + " reason=" + safe(reason) + " detail=" + detail);
-            return "layout command failed: " + safe(detail);
-        } catch (IOException | SecurityException e) {
-            String detail = failureDetail(packageName, "dashboard-layout:" + value, e);
-            log(packageName, "dashboard_autocontainer_rejected value=" + value
-                    + " reason=" + safe(reason) + " detail=" + detail);
-            return "layout command failed: " + detail;
-        }
-    }
-
     private String applyDashboardLayout(
             String packageName,
             int dashboardMode,
             int formatMethod,
-            int command,
             BooleanSupplier requestCurrent,
             String reason) {
+        modes.onAppShown();
         if (!DashboardLayoutPolicy.supportsDashboardMode(dashboardMode)) return "";
-        BooleanSupplier current = requestCurrent == null ? () -> true : requestCurrent;
-        int ownership = autoContainerOwnership();
-        log(packageName, "dashboard_layout_apply mode=" + dashboardMode
-                + " method=" + formatMethod + " command=" + command
-                + " reason=" + safe(reason));
-        if (DashboardLayoutPolicy.shouldReleaseBeforeDashboard(command, ownership)) {
-            String releaseFailure = releasePersistedAutoContainerOwnership(
-                    current, reason + "-before-dashboard");
-            if (!releaseFailure.isEmpty()) return releaseFailure;
-        }
-        if (command == DashboardLayoutPolicy.NO_LAYOUT_COMMAND) {
-            return isCurrent(current) ? "" : "layout command cancelled: stale request";
-        }
-        if (!DashboardLayoutPolicy.isAutoContainerCommand(command)) {
-            String failure = StockNavigationLayout.dispatch(
-                    context, command, current);
-            return failure.isEmpty() ? "" : "layout command failed: " + failure;
-        }
-        if (!isCurrent(current)) return "layout command cancelled: stale request";
-        String failure = sendAutoContainerIfRequested(
-                packageName,
-                command,
-                true,
-                reason);
-        acquireAutoContainerLeaseIfSucceeded(
-                packageName, command, failure, reason);
-        return failure;
-    }
-
-    private int autoContainerOwnership() {
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        return DashboardLayoutPolicy.ownershipKind(
-                persistedWidgetAutoContainerValue(),
-                !leasePackage.isEmpty() && leaseGeneration > 0L);
-    }
-
-    private String releasePersistedAutoContainerOwnership(
-            BooleanSupplier stillCurrent, String reason) {
-        if (autoContainerOwnership() == DashboardLayoutPolicy.OWNERSHIP_NONE) return "";
-        if (!isCurrent(stillCurrent)) return "layout command cancelled: stale request";
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        String failure = sendAutoContainerIfRequested(
-                leasePackage,
-                DashboardLayoutPolicy.AUTOCONTAINER_RELEASE,
-                true,
-                reason);
-        if (!failure.isEmpty()) return failure;
-        if (!leasePackage.isEmpty() && leaseGeneration > 0L) {
-            clearAutoContainerLeaseIfExact(leasePackage, leaseGeneration, reason);
-        }
-        return "";
+        return modes.requestForMove(
+                DashboardLayoutPolicy.layoutNeed(dashboardMode, formatMethod, packageName),
+                requestCurrent, reason);
     }
 
     private static String autoContainerStatus(String base, String failure) {
@@ -1557,152 +1299,9 @@ final class NavAppDisplayController {
                 : safeBase + "; " + failure;
     }
 
-    private void acquireAutoContainerLeaseIfSucceeded(
-            String packageName, int command, String layoutFailure, String reason) {
-        if (!DashboardLayoutPolicy.isAutoContainerCommand(command)
-                || (layoutFailure != null && !layoutFailure.isEmpty())) return;
-        long generation = projectionGenerationForPackage(packageName);
-        if (generation <= 0L) return;
-        String normalized = normalizePackage(packageName);
-        String existingLease = persistedAutoContainerLeasePackage();
-        if (!existingLease.isEmpty() && !existingLease.equals(normalized)) {
-            log(normalized, "dashboard_autocontainer_lease_acquire_skipped_existing="
-                    + existingLease + " generation=" + generation
-                    + " reason=" + safe(reason));
-            return;
-        }
-        RuntimeStateEpoch.stamp(context, dashboardPrefs().edit(), "lease_")
-                .putString(KEY_AUTOCONTAINER_LEASE_PACKAGE, normalized)
-                .putLong(KEY_AUTOCONTAINER_LEASE_GENERATION, generation)
-                .apply();
-        log(packageName, "dashboard_autocontainer_lease_acquired generation="
-                + generation + " reason=" + safe(reason));
-    }
-
-    private String releaseAutoContainerLeaseIfRequested(
-            String packageName, long generation, boolean projectionReleased, String reason) {
-        if (!projectionReleased || !isUserRequestedReturnForTest(reason)) return "";
-        return releaseAutoContainerLease(packageName, generation, "return-release", reason);
-    }
-
-    private String releaseAutoContainerLease(
-            String packageName, long generation, String operation, String reason) {
-        String normalized = normalizePackage(packageName);
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        if (!normalized.equals(leasePackage) || generation <= 0L || leaseGeneration != generation) {
-            log(normalized, "dashboard_autocontainer_release_skipped leasePackage="
-                    + leasePackage + " leaseGeneration=" + leaseGeneration
-                    + " generation=" + generation + " reason=" + safe(reason));
-            return "";
-        }
-        String failure = sendAutoContainerIfRequested(
-                normalized, DashboardLayoutPolicy.AUTOCONTAINER_RELEASE, true, operation);
-        if (failure == null || failure.isEmpty()) {
-            if (clearAutoContainerLeaseIfExact(
-                    normalized, generation, operation + ":" + safe(reason))) {
-                log(normalized, "dashboard_autocontainer_lease_released operation="
-                        + operation + " generation=" + generation + " reason=" + safe(reason));
-            }
-        } else {
-            log(normalized, "dashboard_autocontainer_lease_retained operation="
-                    + operation + " generation=" + generation + " reason=" + safe(reason));
-        }
-        return failure == null ? "" : failure;
-    }
-
-    private void releaseAutoContainerLeaseAfterFailedSuccessor(
-            String successorPackage, String reason) {
-        String previousPackage = normalizePackage(pendingAutoContainerLeaseTransferFrom);
-        String successor = normalizePackage(successorPackage);
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        long pendingGeneration = pendingAutoContainerLeaseTransferGeneration;
-        if (previousPackage.isEmpty() || successor.isEmpty()
-                || pendingGeneration <= 0L
-                || !previousPackage.equals(leasePackage)
-                || leaseGeneration != pendingGeneration
-                || !isDirectNavigatorReplacement(previousPackage, successor)) {
-            return;
-        }
-        NavAppDisplayState previous = waitForMainDisplay(
-                previousPackage, "failed-successor-previous-main-confirm");
-        NavAppDisplayState successorState = waitForMainDisplay(
-                successor, "failed-successor-successor-main-confirm");
-        boolean previousOnMain = isOnMainDisplay(previous);
-        boolean successorOnMain = isOnMainDisplay(successorState);
-        boolean noProjectionOwner = waitForProjectionRelease(
-                successor,
-                "failed-successor-projection-release");
-        if (!shouldReleaseAutoContainerLeaseAfterFailedSuccessorForTest(
-                previousOnMain, successorOnMain, noProjectionOwner,
-                previousPackage, successor,
-                previousPackage, pendingGeneration,
-                leasePackage, leaseGeneration)) {
-            return;
-        }
-        releaseAutoContainerLease(
-                previousPackage, pendingGeneration, "failed-successor-release", reason);
-    }
-
-    private boolean isOnMainDisplay(NavAppDisplayState state) {
-        return state != null
-                && state.taskId >= 0
-                && state.displayId == MAIN_DISPLAY_ID;
-    }
-
-    private void clearAutoContainerLease(String reason) {
-        String previous = persistedAutoContainerLeasePackage();
-        dashboardPrefs().edit()
-                .remove(KEY_AUTOCONTAINER_LEASE_PACKAGE)
-                .remove(KEY_AUTOCONTAINER_LEASE_GENERATION)
-                .apply();
-        if (!previous.isEmpty()) {
-            log(previous, "dashboard_autocontainer_lease_clear reason=" + safe(reason));
-        }
-    }
-
-    private boolean clearAutoContainerLeaseIfExact(
-            String packageName, long generation, String reason) {
-        String normalized = normalizePackage(packageName);
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        if (!normalized.equals(leasePackage)
-                || generation <= 0L
-                || leaseGeneration != generation) {
-            log(normalized, "dashboard_autocontainer_lease_clear_skipped"
-                    + " leasePackage=" + leasePackage
-                    + " leaseGeneration=" + leaseGeneration
-                    + " package=" + normalized
-                    + " generation=" + generation
-                    + " reason=" + safe(reason));
-            return false;
-        }
-        prefs.edit()
-                .remove(KEY_AUTOCONTAINER_LEASE_PACKAGE)
-                .remove(KEY_AUTOCONTAINER_LEASE_GENERATION)
-                .apply();
-        log(normalized, "dashboard_autocontainer_lease_clear reason=" + safe(reason));
-        return true;
-    }
-
-    private String persistedAutoContainerLeasePackage() {
-        SharedPreferences prefs = dashboardPrefs();
-        return RuntimeStateEpoch.isCurrent(context, prefs, "lease_")
-                ? normalizePackage(prefs.getString(KEY_AUTOCONTAINER_LEASE_PACKAGE, "")) : "";
-    }
-
-    private long persistedAutoContainerLeaseGeneration() {
-        SharedPreferences prefs = dashboardPrefs();
-        return RuntimeStateEpoch.isCurrent(context, prefs, "lease_")
-                ? prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L) : 0L;
-    }
-
     //Returns the retired package, empty when none was returned, or null if return failed.
     private String returnPreviousDashboardApp(
             String nextPackageName,
-            int nextLayoutCommand,
             String reason,
             BooleanSupplier requestCurrent) {
         String previous = confirmedDashboardPackage();
@@ -1729,10 +1328,6 @@ final class NavAppDisplayController {
         boolean onMain = confirmed.taskId >= 0
                 && confirmed.displayId == MAIN_DISPLAY_ID;
         if (onMain) {
-            prepareAutoContainerLeaseTransfer(
-                    previous,
-                    nextPackageName,
-                    nextLayoutCommand);
             if (!ensureWazeSurfaceOnDisplay(
                     previous, MAIN_DISPLAY_ID,
                     "return-previous-dashboard:" + safe(reason))) {
@@ -2247,7 +1842,6 @@ final class NavAppDisplayController {
         String normalized = normalizePackage(packageName);
         String previousPersistedPackage = persistedDashboardPackage();
         long generation = confirmProjectionGeneration(normalized, previousPersistedPackage);
-        transferAutoContainerLeaseIfReplaced(normalized, generation);
         boolean ownershipChanged;
         synchronized (lock) {
             ownershipChanged = !normalized.equals(activeDashboardPackage);
@@ -2283,86 +1877,7 @@ final class NavAppDisplayController {
         String persisted = persistedDashboardPackage();
         if (normalized.isEmpty()) return 0L;
         SharedPreferences prefs = dashboardPrefs();
-        if (normalized.equals(persisted)) {
-            return prefs.getLong(KEY_PROJECTION_GENERATION, 0L);
-        }
-        String leasePackage = persistedAutoContainerLeasePackage();
-        return normalized.equals(leasePackage)
-                ? prefs.getLong(KEY_PROJECTION_GENERATION,
-                        prefs.getLong(KEY_AUTOCONTAINER_LEASE_GENERATION, 0L))
-                : 0L;
-    }
-
-    private void transferAutoContainerLeaseIfReplaced(String packageName, long generation) {
-        SharedPreferences prefs = dashboardPrefs();
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        if (leasePackage.isEmpty() || leaseGeneration <= 0L
-                || !leasePackage.equals(pendingAutoContainerLeaseTransferFrom)
-                || leaseGeneration != pendingAutoContainerLeaseTransferGeneration
-                || !isDirectNavigatorReplacement(leasePackage, packageName)) {
-            return;
-        }
-        RuntimeStateEpoch.stamp(context, prefs.edit(), "lease_")
-                .putString(KEY_AUTOCONTAINER_LEASE_PACKAGE, packageName)
-                .putLong(KEY_AUTOCONTAINER_LEASE_GENERATION, generation)
-                .apply();
-        pendingAutoContainerLeaseTransferFrom = "";
-        pendingAutoContainerLeaseTransferGeneration = 0L;
-        log(packageName, "dashboard_autocontainer_lease_transferred from="
-                + leasePackage + " to=" + packageName
-                + " generation=" + generation);
-    }
-
-    private void prepareAutoContainerLeaseTransfer(
-            String previousPackage,
-            String nextPackage,
-            int nextLayoutCommand) {
-        String leasePackage = persistedAutoContainerLeasePackage();
-        long leaseGeneration = persistedAutoContainerLeaseGeneration();
-        if (DashboardLayoutPolicy.shouldRetainLeaseForReplacement(
-                        nextLayoutCommand, autoContainerOwnership())
-                && shouldPrepareAutoContainerLeaseTransfer(
-                        previousPackage, nextPackage, leasePackage, leaseGeneration)) {
-            pendingAutoContainerLeaseTransferFrom = leasePackage;
-            pendingAutoContainerLeaseTransferGeneration = leaseGeneration;
-        }
-    }
-
-    static boolean shouldPrepareAutoContainerLeaseTransfer(
-            String previousPackage, String nextPackage,
-            String leasePackage, long leaseGeneration) {
-        return leaseGeneration > 0L
-                && previousPackage.equals(leasePackage)
-                && isDirectNavigatorReplacement(previousPackage, nextPackage);
-    }
-
-    static boolean shouldReleaseAutoContainerLeaseAfterFailedSuccessorForTest(
-            boolean previousOnMain, boolean successorOnMain, boolean noProjectionOwner,
-            String previousPackage, String successorPackage,
-            String pendingPackage, long pendingGeneration,
-            String leasePackage, long leaseGeneration) {
-        String previous = normalizePackage(previousPackage);
-        String successor = normalizePackage(successorPackage);
-        String pending = normalizePackage(pendingPackage);
-        String lease = normalizePackage(leasePackage);
-        return previousOnMain
-                && successorOnMain
-                && noProjectionOwner
-                && pendingGeneration > 0L
-                && pending.equals(previous)
-                && lease.equals(pending)
-                && leaseGeneration == pendingGeneration
-                && isDirectNavigatorReplacement(previous, successor);
-    }
-
-    static boolean isDirectNavigatorReplacement(String previousPackage, String nextPackage) {
-        if (previousPackage.equals(nextPackage)) return false;
-        boolean previousSupported = "com.waze".equals(previousPackage)
-                || GMapsDirectChannel.PACKAGE_NAME.equals(previousPackage);
-        boolean nextSupported = "com.waze".equals(nextPackage)
-                || GMapsDirectChannel.PACKAGE_NAME.equals(nextPackage);
-        return previousSupported && nextSupported;
+        return normalized.equals(persisted) ? prefs.getLong(KEY_PROJECTION_GENERATION, 0L) : 0L;
     }
 
     //keeps this step explicit so callers can rely on one documented behavior boundary.
@@ -2532,44 +2047,11 @@ final class NavAppDisplayController {
     //keeps this step explicit so callers can rely on one documented behavior boundary.
     private void endMove(String packageName) {
         String deferredReturnReason;
-        PendingAutomaticTbt automaticToStart = null;
-        PendingAutomaticTbt cancelledAutomatic = null;
-        pendingAutoContainerLeaseTransferFrom = "";
-        pendingAutoContainerLeaseTransferGeneration = 0L;
         synchronized (lock) {
             deferredReturnReason = pendingShutdownReturnReason;
             pendingShutdownReturnPackage = "";
             pendingShutdownReturnReason = "";
-            if (!deferredReturnReason.isEmpty()) {
-                cancelledAutomatic = pendingAutomaticTbt;
-                pendingAutomaticTbt = null;
-                moveInProgress = false;
-            } else if (pendingAutomaticTbt != null
-                    && !HudPrefs.isUserShutdownActive(context)
-                    && isCurrent(pendingAutomaticTbt.stillCurrent)) {
-                automaticToStart = pendingAutomaticTbt;
-                pendingAutomaticTbt = null;
-                moveInProgress = true;
-            } else {
-                cancelledAutomatic = pendingAutomaticTbt;
-                pendingAutomaticTbt = null;
-                moveInProgress = false;
-            }
-        }
-        if (cancelledAutomatic != null) {
-            notifyAutomaticTbtCompletionAsync(
-                    cancelledAutomatic.completion,
-                    !deferredReturnReason.isEmpty()
-                            ? "automatic TBT cancelled: shutdown return"
-                            : "automatic TBT cancelled: route ended");
-        }
-        if (automaticToStart != null) {
-            log(packageName, "automatic_tbt_draining token=" + automaticToStart.token);
-            remember(new NavAppDisplayState(
-                    "", -1, NavAppDisplayState.DISPLAY_UNKNOWN, false,
-                    "automatic TBT running token=" + automaticToStart.token));
-            startAutomaticTbt(automaticToStart);
-            return;
+            moveInProgress = false;
         }
         log(packageName, "move idle");
         notifyStatusChanged();
@@ -2896,14 +2378,6 @@ final class NavAppDisplayController {
     //normalizes values here so malformed app text cannot leak into HUD payloads.
     private static String normalizePackage(String packageName) {
         return packageName == null ? "" : packageName.trim().toLowerCase(Locale.ROOT);
-    }
-
-    private static boolean isCurrent(BooleanSupplier current) {
-        try {
-            return current != null && current.getAsBoolean();
-        } catch (RuntimeException ignored) {
-            return false;
-        }
     }
 
     //normalizes values here so malformed app text cannot leak into HUD payloads.

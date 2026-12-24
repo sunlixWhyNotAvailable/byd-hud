@@ -260,6 +260,12 @@ final class NavHudLiveSender {
         });
     }
 
+    /** The navigator whose running route would switch the dashboard to TBT now, or empty. */
+    static String automaticTbtOwner() {
+        NavHudLiveSender current = instance;
+        return current == null ? "" : current.tbtPublisher.automaticTbtOwner();
+    }
+
     static void onStatusChecksAllowed(boolean allowed) {
         NavHudLiveSender current = instance;
         if (current != null) {

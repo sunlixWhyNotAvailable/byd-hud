@@ -53,6 +53,7 @@ public final class MainActivity extends ComponentActivity {
     private static final String TAG = "BydHudTest";
     private static final long NAV_RUNTIME_RECHECK_DELAY_MS = 1500L;
     private static final long NAV_PERMISSION_SELF_CHECK_DELAY_MS = 600L;
+    private static final long DASHBOARD_EXIT_LIMIT_MS = 3000L;
     private static final long STORAGE_SCAN_CACHE_TTL_MS = 30000L;
     private static final long RUNTIME_UI_REFRESH_INTERVAL_MS = 5L * 60L * 1000L;
     private static final long RUNTIME_STATUS_REFRESH_INTERVAL_MS = 5L * 60L * 1000L;
@@ -4161,13 +4162,15 @@ public final class MainActivity extends ComponentActivity {
         sender.stop(hudPackage, safeReason, true, () -> handler.post(() -> {
             sender.refreshTbtObservers();
             stopRecorderAsync("shutdown", () -> {
-                stopImmediately(safeReason, true, true, () -> {
+                // Services keep the process alive, so the last dashboard command goes out first.
+                stopImmediately(safeReason, true, true, () -> DashboardModeController.get(this)
+                        .afterCommands(DASHBOARD_EXIT_LIMIT_MS, () -> handler.post(() -> {
                     HudRuntimeWatchdog.cancel(this);
                     HudRuntimeService.stopPersistent(this, safeReason);
                     HudPrefs.setRuntimeServiceRunning(this, false);
                     HudRuntimeState.markStopped(this, safeReason);
                     ShellRuntimeSession.afterPersistence(() -> handler.post(this::finishAfterStop));
-                });
+                })));
             });
         }));
     }

@@ -13,7 +13,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
-/** Cached OEM service discovery shared by automatic TBT, widget and native layout. */
+/** Cached OEM service discovery and one connection per dashboard command series. */
 final class StockNavigationLayout {
     private static final String LAUNCHER = "com.byd.launchermap";
     private static final String NAVIAUTO = "com.byd.naviauto";
@@ -36,47 +36,87 @@ final class StockNavigationLayout {
         initialize(context);
     }
 
-    static String dispatch(Context context, int operation, BooleanSupplier current) {
-        if (!StockMapProtocol30011.isSupportedOperation(operation)) {
-            return "unsupported operation=" + operation;
+    /** One provider for a whole command series. Worker threads only. */
+    static Session open(Context context) {
+        return new Session(context);
+    }
+
+    static final class Session implements AutoCloseable {
+        private final Context context;
+        private FutureTask<Selection> task;
+        private Selection selection;
+        private StockMapProtocol30011.Connection launcher;
+
+        private Session(Context context) {
+            this.context = context;
         }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            return "stock layout requires background dispatch";
-        }
-        FutureTask<Selection> task;
-        synchronized (StockNavigationLayout.class) {
-            initialize(context);
-            task = pending;
-        }
-        try {
-            Selection selection = task.get(NaviautoLayout.TIMEOUT_MS, TimeUnit.MILLISECONDS);
-            BooleanSupplier valid = () -> pending == task && current != null
-                    && current.getAsBoolean();
-            if (!valid.getAsBoolean()) return "stock layout cancelled: stale selection or request";
-            if (!selection.error.isEmpty()) return selection.error;
-            if (LAUNCHER.equals(selection.packageName)) {
-                return StockMapProtocol30011.dispatch(context, operation, valid);
+
+        /** Starts a cold LauncherMap and waits until it accepts commands. */
+        String connect(BooleanSupplier current) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                return "stock layout requires background dispatch";
             }
-            InstrumentProxyManager.Result result = InstrumentProxyManager.get(context)
-                    .setNaviautoLayout(operation, valid);
-            String detail = "provider=" + selection.packageName + " operation=" + operation
-                    + " " + result.navigationDetail + " error=" + result.error;
-            AppEventLogger.event(context, "stock_layout " + detail);
-            if (!result.available || result.intentionallySkipped) {
-                return result.error.isEmpty() ? "naviauto layout unavailable: " + result.skipReason
-                        : result.error;
+            String failure = select();
+            if (!failure.isEmpty()) return failure;
+            if (!isValid(current)) return "stock layout cancelled: stale selection or request";
+            if (!LAUNCHER.equals(selection.packageName)) return "";
+            if (launcher == null) launcher = new StockMapProtocol30011.Connection(context);
+            return launcher.connect(() -> isValid(current));
+        }
+
+        String send(int operation, BooleanSupplier current) {
+            if (!StockMapProtocol30011.isSupportedOperation(operation)) {
+                return "unsupported operation=" + operation;
             }
-            return result.error;
-        } catch (ExecutionException failure) {
+            if (selection == null || !selection.error.isEmpty()) return "stock layout not connected";
+            if (!isValid(current)) return "stock layout cancelled: stale selection or request";
+            if (launcher != null) return launcher.send(operation, () -> isValid(current));
+            try {
+                InstrumentProxyManager.Result result = InstrumentProxyManager.get(context)
+                        .setNaviautoLayout(operation, () -> isValid(current));
+                AppEventLogger.event(context, "stock_layout provider=" + selection.packageName
+                        + " operation=" + operation + " " + result.navigationDetail
+                        + " error=" + result.error);
+                if ((!result.available || result.intentionallySkipped) && result.error.isEmpty()) {
+                    return "naviauto layout unavailable: " + result.skipReason;
+                }
+                return result.error;
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                return FailureDiagnostics.format(failure, "stock-layout", "wait");
+            } catch (RuntimeException failure) {
+                return FailureDiagnostics.format(failure, "stock-layout", "dispatch");
+            }
+        }
+
+        @Override public void close() {
+            if (launcher != null) launcher.close();
+        }
+
+        private boolean isValid(BooleanSupplier current) {
+            return pending == task && current != null && current.getAsBoolean();
+        }
+
+        private String select() {
+            if (selection != null) return selection.error;
             synchronized (StockNavigationLayout.class) {
-                if (pending == task) pending = null;
+                initialize(context);
+                task = pending;
             }
-            return FailureDiagnostics.format(failure, "stock-layout", "discovery");
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            return FailureDiagnostics.format(failure, "stock-layout", "wait");
-        } catch (Exception failure) {
-            return FailureDiagnostics.format(failure, "stock-layout", "dispatch");
+            try {
+                selection = task.get(NaviautoLayout.TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                return selection.error;
+            } catch (ExecutionException failure) {
+                synchronized (StockNavigationLayout.class) {
+                    if (pending == task) pending = null;
+                }
+                return FailureDiagnostics.format(failure, "stock-layout", "discovery");
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                return FailureDiagnostics.format(failure, "stock-layout", "wait");
+            } catch (Exception failure) {
+                return FailureDiagnostics.format(failure, "stock-layout", "discovery-wait");
+            }
         }
     }
 

@@ -76,8 +76,8 @@ final class VehicleTbtPublisher {
     private boolean hudCheckProfileActive;
     private String lastManeuverMappingLogKey = "";
     private boolean teardownEligible;
-    private boolean ownerHasHudPriority;
-    private HudPromotion pendingPromotion;
+    private volatile boolean ownerHasHudPriority;
+    private volatile HudPromotion pendingPromotion;
     private long activeStatusProxy = -1L;
     private volatile String activeStatusTx;
     private volatile long routeToken;
@@ -728,6 +728,7 @@ final class VehicleTbtPublisher {
         ownerPackage = "";
         ownerGeneration = Long.MIN_VALUE;
         ownerHasHudPriority = false;
+        DashboardModeController.get(context).endRouteNeed("route-end:" + safe(reason));
         teardownEligible = true;
         teardownOwner = endedOwner;
         teardownGeneration = endedGeneration;
@@ -757,8 +758,16 @@ final class VehicleTbtPublisher {
     }
 
     private boolean awaitingHudClaim(String owner, long generation) {
-        return pendingPromotion != null && pendingPromotion.generation == generation
-                && pendingPromotion.owner.equals(owner);
+        HudPromotion pending = pendingPromotion;
+        return pending != null && pending.generation == generation
+                && pending.owner.equals(owner);
+    }
+
+    /** The navigator whose running route would switch the dashboard to TBT now, or empty. */
+    String automaticTbtOwner() {
+        String owner = ownerPackage;
+        return routeActive && ownerHasHudPriority && !awaitingHudClaim(owner, ownerGeneration)
+                && HudPrefs.isSwitchToTbtOnHudStartEnabled(context) ? owner : "";
     }
 
     boolean confirmHudClaim(HudPromotion claim) {
@@ -772,6 +781,7 @@ final class VehicleTbtPublisher {
         if (awaitingHudClaim(owner, generation)) pendingPromotion = null;
         if (!routeActive || !matches(owner, generation) || !ownerHasHudPriority) return;
         ownerHasHudPriority = false;
+        DashboardModeController.get(context).endRouteNeed("hud-released:" + safe(reason));
         resetStreetGate();
         stopStatusWatch(reason);
         if (!retainTbt) hasInstrumentStatus = false;
@@ -796,7 +806,10 @@ final class VehicleTbtPublisher {
 
     private boolean changeHudPriority(boolean priority, boolean newGeneration) {
         boolean gained = priority && !ownerHasHudPriority;
-        if (ownerHasHudPriority && !priority) resetStreetGate();
+        if (ownerHasHudPriority && !priority) {
+            resetStreetGate();
+            DashboardModeController.get(context).endRouteNeed("hud-priority-lost");
+        }
         ownerHasHudPriority = priority;
         if (newGeneration || !priority) {
             stopStatusWatch(newGeneration ? "generation-changed" : "hud-off");
@@ -983,7 +996,7 @@ final class VehicleTbtPublisher {
         record(trace, "dashboard_layout", "request", "type=2",
                 ints(2), 0, 0L, "");
         long startedAt = System.nanoTime();
-        NavAppDisplayController.get(context).requestAutomaticTbt(
+        DashboardModeController.get(context).requestAutomaticTbt(owner,
                 () -> isCurrentRoute(owner, generation, currentRouteToken),
                 result -> {
                     try {

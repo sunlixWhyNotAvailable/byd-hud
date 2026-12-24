@@ -528,6 +528,7 @@ public final class ClusterProjectionService extends Service
         synchronized (lock) {
             if (overlaySurfaceView == null || overlaySurfaceView.getHolder() != holder) return;
         }
+        DashboardModeController.get(this).onProjectionLost("surfaceview-destroyed");
         releaseProjection("surfaceview-destroyed");
     }
 
