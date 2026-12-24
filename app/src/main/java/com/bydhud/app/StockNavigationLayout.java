@@ -89,6 +89,11 @@ final class StockNavigationLayout {
             }
         }
 
+        /** The stock navigator was replaced, updated or lost since this session chose it. */
+        boolean isStale() {
+            return pending != task || launcher != null && launcher.hasFailed();
+        }
+
         @Override public void close() {
             if (launcher != null) launcher.close();
         }

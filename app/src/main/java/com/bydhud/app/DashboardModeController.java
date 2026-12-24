@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.hardware.display.DisplayManager;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Display;
@@ -15,6 +16,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
@@ -25,6 +27,7 @@ import java.util.function.LongSupplier;
 /**
  * The only place that sends dashboard mode commands: AutoContainer 16-18 and 30011.
  * One thread runs them, and a newer request stops the series of an older one.
+ * With BYD Extend attached, every new need is announced first and waits while Extend shows a camera.
  */
 final class DashboardModeController {
     private static final String PREFS = "bydhud_dashboard_projection";
@@ -41,6 +44,12 @@ final class DashboardModeController {
     // Covers the ADB read timeout of an AutoContainer command.
     private static final long MOVE_WAIT_MS = 6_000L;
     private static final String CANCELLED = "layout command cancelled: stale request";
+    private static final long DECISION_LIMIT_MS = 1_000L;
+    private static final long RELEASE_LIMIT_MS = 4_000L;
+    // Extend repeats a show that is already on as soon as it accepts the link.
+    private static final long FRESH_LINK_MS = 1_000L;
+    private static final long WARM_LIMIT_MS = 20_000L;
+    private static final long EXIT_RELEASE_MS = 1_500L;
 
     private static volatile DashboardModeController instance;
 
@@ -63,10 +72,31 @@ final class DashboardModeController {
     private int clusterDisplayId = Display.DEFAULT_DISPLAY;
     private boolean clusterOff;
 
+    private final Handler events;
+    private final ExtendDashboardLink link;
+    /** Guards the fields below and the order of NEED messages. */
+    private final Object exchange = new Object();
+    private long awaitedSeq;
+    private int[] decided;
+    private DashboardModeState.Need toldNeed;
+    private boolean toldApp;
+    private long shownSession;
+    private final Runnable releaseLimit = this::onReleaseLimit;
+    private final Runnable freshLimit;
+    private final Runnable coolDown = () -> inBackground("cool-down", this::closeWarm);
+    /** LauncherMap opened during a show. Command thread only. */
+    private StockNavigationLayout.Session warm;
+    private volatile boolean released;
+
     private DashboardModeController(Context context) {
         this.context = context;
         state = load();
+        freshLimit = () -> state.linkFresh(false);
         save();
+        HandlerThread thread = new HandlerThread("BydHudExtendLink");
+        thread.start();
+        events = new Handler(thread.getLooper());
+        link = new ExtendDashboardLink(context, events, new ExtendEvents());
         watchClusterDisplay();
     }
 
@@ -95,21 +125,65 @@ final class DashboardModeController {
         submit(this::releaseEverything, true, null, reason);
     }
 
+    /** The HUD runtime is up. Extend connects only if it is running too. */
+    void startLink() {
+        released = false;
+        events.post(link::start);
+    }
+
+    /** The screen is on again. Extend has forgotten what the HUD held before the sleep. */
+    void onWake() {
+        save();
+        tell(true);
+    }
+
     /** Runs {@code next} once the commands queued so far are done, at the latest after the limit. */
     void afterCommands(long limitMs, Runnable next) {
-        Future<?> queued = commands.submit(() -> { });
         Thread waiter = new Thread(() -> {
-            try {
-                queued.get(limitMs, TimeUnit.MILLISECONDS);
-            } catch (TimeoutException late) {
-                log("exit_wait_timeout ms=" + limitMs);
-            } catch (InterruptedException | ExecutionException failure) {
-                log(FailureDiagnostics.format(failure, "dashboard-mode", "exit-wait"));
+            long deadline = SystemClock.elapsedRealtime() + limitMs;
+            drain(deadline);
+            if (link.isAttached()) {
+                // Extend may still be returning its mode before the HUD may release its own.
+                while (link.isAttached() && (!released || state.waitsForExtend())
+                        && SystemClock.elapsedRealtime() < deadline) SystemClock.sleep(50L);
+                drain(deadline);
+                stopLink();
+                drain(SystemClock.elapsedRealtime() + EXIT_RELEASE_MS);
+            } else {
+                stopLink();
             }
             next.run();
         }, "BydHudDashboardExit");
         waiter.setDaemon(true);
         waiter.start();
+    }
+
+    private void drain(long deadline) {
+        try {
+            commands.submit(() -> { }).get(
+                    Math.max(0L, deadline - SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException late) {
+            log("exit_wait_timeout");
+        } catch (InterruptedException | ExecutionException failure) {
+            log(FailureDiagnostics.format(failure, "dashboard-mode", "exit-wait"));
+        }
+    }
+
+    /** Extend is told that nothing is needed any more, and a need that waited for it runs now. */
+    private void stopLink() {
+        FutureTask<Void> stop = new FutureTask<>(() -> {
+            synchronized (exchange) {
+                link.sendNeed(state.snapshot().seq, DashboardModeState.EMPTY, 0, 0, false, false);
+            }
+            link.stop();
+            return null;
+        });
+        events.post(stop);
+        try {
+            stop.get(EXIT_RELEASE_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException | ExecutionException | TimeoutException failure) {
+            log(FailureDiagnostics.format(failure, "dashboard-mode", "link-stop"));
+        }
     }
 
     /** A route wants the TBT card. An app the driver can see on the dashboard keeps its place. */
@@ -144,10 +218,11 @@ final class DashboardModeController {
     void endRouteNeed(String reason) {
         if (!state.endRoute()) return;
         save();
+        tell(false);
         log("route_need_ended reason=" + safe(reason));
     }
 
-    /** The driver moved the app here; {@link #request} with its layout follows. */
+    /** The driver moved the app here; {@link #request} with its layout follows and tells Extend both. */
     void onAppShown() {
         state.onAppWindow(true, false);
         save();
@@ -163,6 +238,8 @@ final class DashboardModeController {
     void loseState(String reason) {
         state.onStateLost();
         save();
+        tell(true);
+        events.post(coolDown);
         log("state_doubtful reason=" + safe(reason));
     }
 
@@ -186,6 +263,7 @@ final class DashboardModeController {
                 save();
                 // A button pressed meanwhile, or before the restart, outranks the saved layout.
                 if (untouched && state.appVisible()) failure = request(need, current, reason);
+                else tell(false);
             }
         } finally {
             endRestore();
@@ -201,9 +279,14 @@ final class DashboardModeController {
         }
     }
 
-    /** The stock navigator owned the dashboard during the Shanghai test. */
+    /** The stock navigator owns the dashboard now, so the HUD needs nothing there until the end. */
+    void suspendForShanghai() {
+        tell(false);
+    }
+
     void resumeAfterShanghai() {
-        commands.execute(() -> {
+        inBackground("shanghai-finished", () -> {
+            tell(false);
             String failure = execute(state.repeatNeed(), () -> true, "shanghai-finished");
             if (!failure.isEmpty()) log("shanghai_resume " + failure);
         });
@@ -211,11 +294,21 @@ final class DashboardModeController {
 
     private String runAutomaticTbt(String navigator, BooleanSupplier current) {
         if (HudPrefs.isUserShutdownActive(context)) return "automatic TBT cancelled: shutdown active";
-        if (state.appVisible() && !NavAppDisplayController.get(context).isDashboardAppGone()) {
-            log("automatic_tbt skipped=app-visible");
-            return "skipped: app visible on the dashboard";
+        if (state.appVisible()) {
+            if (!NavAppDisplayController.get(context).isDashboardAppGone()) {
+                log("automatic_tbt skipped=app-visible");
+                return "skipped: app visible on the dashboard";
+            }
+            state.onAppWindow(false, false);
         }
-        return apply(() -> state.setNeed(card(navigator)), false, current, "automatic-tbt");
+        DashboardModeState.Need need = state.need();
+        if (need.kind == DashboardModeState.TBT && need.owner.equals(navigator)) {
+            // Not a new need, so a mirror the driver has turned on since then keeps its place.
+            save();
+            return execute(state.repeatNeed(), current, "automatic-tbt");
+        }
+        return apply(() -> state.setNeed(card(navigator)), false,
+                current, current, "automatic-tbt");
     }
 
     private static DashboardModeState.Need card(String navigator) {
@@ -233,6 +326,7 @@ final class DashboardModeController {
     }
 
     private long releaseEverything() {
+        released = true;
         state.onAppWindow(false, false);
         return state.setNeed(new DashboardModeState.Need(
                 DashboardModeState.NONE, DashboardModeState.METHOD_NONE, ""));
@@ -242,10 +336,10 @@ final class DashboardModeController {
     private Future<String> submit(
             LongSupplier change, boolean always, BooleanSupplier current, String reason) {
         long token = requests.incrementAndGet();
-        BooleanSupplier newest = () -> token == requests.get()
-                && (current == null || isCurrent(current));
+        BooleanSupplier newest = () -> token == requests.get();
         return commands.submit(() -> {
-            String failure = apply(change, always, newest, reason);
+            String failure = apply(change, always, newest,
+                    () -> newest.getAsBoolean() && (current == null || isCurrent(current)), reason);
             if (!failure.isEmpty()) log("request reason=" + safe(reason) + " result=" + failure);
             // The app itself did leave. A TBT card that failed to follow must not look like a failed return.
             return always && state.held().container == 0 ? "" : failure;
@@ -284,47 +378,271 @@ final class DashboardModeController {
         return await(result, reason);
     }
 
-    private String apply(
-            LongSupplier change, boolean always, BooleanSupplier current, String reason) {
-        if (!always && !isCurrent(current)) return CANCELLED;
-        state.noticeSleep(sleptMs());
+    private String apply(LongSupplier change, boolean always,
+            BooleanSupplier newest, BooleanSupplier current, String reason) {
+        save();
+        if (!always && !isCurrent(current)) {
+            // This request stopped an older series and then changed nothing itself.
+            if (isCurrent(newest)) execute(state.unfinished(), newest, reason);
+            return CANCELLED;
+        }
         long seq = change.getAsLong();
         save();
-        return seq == 0L ? "" : execute(state.onNoDecision(seq), current, reason);
+        return execute(seq == 0L ? state.unfinished() : decide(seq), current, reason);
+    }
+
+    /** Announces the new need. Extend answers within milliseconds; without it the HUD acts alone. */
+    private int[] decide(long seq) {
+        synchronized (exchange) {
+            awaitedSeq = seq;
+            decided = null;
+            try {
+                // A route may have ended since the need was set; then there is nothing to announce.
+                if (!ShanghaiOutputGate.isSuspended() && state.snapshot().awaitingDecision
+                        && sendNeed(true)) {
+                    long deadline = SystemClock.elapsedRealtime() + DECISION_LIMIT_MS;
+                    long left;
+                    while (decided == null && (left = deadline - SystemClock.elapsedRealtime()) > 0L) {
+                        exchange.wait(left);
+                    }
+                    if (decided != null) return decided;
+                    log("seq=" + seq + " decision=missing");
+                }
+            } catch (InterruptedException failure) {
+                Thread.currentThread().interrupt();
+                log(FailureDiagnostics.format(failure, "dashboard-mode", "decision-wait"));
+            } finally {
+                awaitedSeq = 0L;
+            }
+            return state.onNoDecision(seq);
+        }
+    }
+
+    /** Tells Extend about a need or an app that changed without a new need of its own. */
+    private void tell(boolean always) {
+        synchronized (exchange) {
+            DashboardModeState.Snapshot now = state.snapshot();
+            // A need on its way to Extend carries everything, and the end of its series checks again.
+            if (now.awaitingDecision) return;
+            if (always || announced(now) != toldNeed || now.app != toldApp) sendNeed(false);
+        }
+    }
+
+    private boolean sendNeed(boolean isNew) {
+        DashboardModeState.Snapshot now = state.snapshot();
+        DashboardModeState.Need need = announced(now);
+        if (!link.sendNeed(now.seq, need, now.container, now.nativeMode, now.app, isNew)) return false;
+        toldNeed = need;
+        toldApp = now.app;
+        log("seq=" + now.seq + " need=" + need.kind + " method=" + need.method
+                + " container=" + now.container + " native=" + now.nativeMode
+                + " app=" + now.app + " event=" + (isNew ? 1 : 2));
+        return true;
+    }
+
+    private static DashboardModeState.Need announced(DashboardModeState.Snapshot now) {
+        return ShanghaiOutputGate.isSuspended() ? DashboardModeState.EMPTY : now.need;
+    }
+
+    private boolean sendCommands(boolean begin) {
+        DashboardModeState.Snapshot now = state.snapshot();
+        return link.sendCommands(now.seq, now.container, now.nativeMode, begin);
     }
 
     private String execute(int[] operations, BooleanSupplier current, String reason) {
-        if (operations.length == 0) return "";
+        try {
+            return operations.length == 0 ? "" : send(current, reason);
+        } finally {
+            tell(false);
+        }
+    }
+
+    /** Runs the current series of the state, whichever task it was started for. */
+    private String send(BooleanSupplier current, String reason) {
         if (ShanghaiOutputGate.isSuspended()) {
             // The need stays pending and runs from resumeAfterShanghai.
             log("deferred=shanghai need=" + state.need().kind + " reason=" + safe(reason));
             return "";
         }
+        int[] pending = state.pending();
+        if (pending.length == 0) return "";
         String failure = "";
-        try (StockNavigationLayout.Session stock = StockNavigationLayout.open(context)) {
+        boolean framed = false;
+        try (StockNavigationLayout.Session stock = openStock()) {
             // A cold service is started first, so nothing separates the commands from each other.
-            if (operations[operations.length - 1] <= DashboardModeState.FULL) {
+            if (pending[pending.length - 1] <= DashboardModeState.FULL) {
                 failure = stock.connect(current);
             }
-            int[] series = operations;
-            for (int index = 0; index < series.length; ) {
-                int operation = series[index++];
-                if (!isCurrent(current)) return CANCELLED;
-                if (!state.mayContinue(operation)) break;
-                String error = operation >= DashboardLayoutPolicy.AUTOCONTAINER_FULL
-                        ? sendContainer(operation)
-                        : failure.isEmpty() ? stock.send(operation, current) : failure;
-                int[] followUp = state.onOperation(operation, error.isEmpty());
-                save();
-                log("operation=" + operation + " need=" + state.need().kind
-                        + " result=" + (error.isEmpty() ? "ok" : error) + " reason=" + safe(reason));
-                if (error.isEmpty()) continue;
-                if (failure.isEmpty()) failure = error;
-                series = followUp;
-                index = 0;
+            try {
+                while (state.pending().length != 0) {
+                    if (!isCurrent(current)) return CANCELLED;
+                    int operation = state.nextOperation();
+                    if (operation == 0) break;
+                    boolean container = operation >= DashboardLayoutPolicy.AUTOCONTAINER_FULL;
+                    if (!framed && (container || failure.isEmpty())) framed = sendCommands(true);
+                    String error = container ? sendContainer(operation)
+                            : failure.isEmpty() ? stock.send(operation, current) : failure;
+                    // A failure replaces the rest of the series, at most with a single release.
+                    state.onOperation(operation, error.isEmpty());
+                    save();
+                    log("seq=" + state.snapshot().seq + " operation=" + operation
+                            + " need=" + state.need().kind
+                            + " result=" + (error.isEmpty() ? "ok" : error) + " reason=" + safe(reason));
+                    if (failure.isEmpty()) failure = error;
+                }
+            } finally {
+                if (framed) sendCommands(false);
             }
         }
         return failure.isEmpty() ? "" : "layout command failed: " + failure;
+    }
+
+    /** Runs what Extend has made way for. A newer request takes over from here. */
+    private void resume(int[] operations, String reason) {
+        if (operations.length == 0) return;
+        long seen = requests.get();
+        inBackground(reason, () -> {
+            DashboardModeState.Need need = state.need();
+            String failure = execute(operations, () -> seen == requests.get(), reason);
+            if (failure.isEmpty()) return;
+            log("resume reason=" + reason + " result=" + failure);
+            boolean layout = need.kind == DashboardModeState.PARTIAL || need.kind == DashboardModeState.FULL;
+            if (layout && !need.owner.isEmpty() && !CANCELLED.equals(failure)) {
+                NavAppDisplayController.get(context).recordLateLayoutFailure(need.owner, failure);
+            }
+        });
+    }
+
+    private void inBackground(String stage, Runnable task) {
+        commands.execute(() -> {
+            try {
+                task.run();
+            } catch (RuntimeException failure) {
+                log(FailureDiagnostics.format(failure, "dashboard-mode", stage));
+            }
+        });
+    }
+
+    /** Starts a cold LauncherMap during a show, so the return after it does not wait up to 15 s. */
+    private void warmUp() {
+        if (!state.returnsThroughLauncher()) return;
+        long seen = requests.get();
+        inBackground("warm-up", () -> {
+            if (warm != null || ShanghaiOutputGate.isSuspended()) return;
+            StockNavigationLayout.Session next = StockNavigationLayout.open(context);
+            String failure = next.connect(() -> seen == requests.get());
+            if (failure.isEmpty()) {
+                warm = next;
+                return;
+            }
+            next.close();
+            log("warm_up result=" + failure);
+        });
+    }
+
+    private StockNavigationLayout.Session openStock() {
+        if (warm != null && warm.isStale()) closeWarm();
+        StockNavigationLayout.Session ready = warm;
+        warm = null;
+        return ready == null ? StockNavigationLayout.open(context) : ready;
+    }
+
+    private void closeWarm() {
+        if (warm != null) warm.close();
+        warm = null;
+    }
+
+    private void onReleaseLimit() {
+        int[] operations = state.onReleaseTimeout(shownSession);
+        save();
+        log("session=" + shownSession + " result=4 reason=release-missing");
+        afterShow(false);
+        resume(operations, "extend-release-missing");
+    }
+
+    /** RELEASED is due only while no show is visible, counted from the last event before it. */
+    private void limitRelease(boolean restart) {
+        if (restart || !state.awaitsRelease()) events.removeCallbacks(releaseLimit);
+        if (restart && state.awaitsRelease()) events.postDelayed(releaseLimit, RELEASE_LIMIT_MS);
+    }
+
+    /** The stock navigator must not be kept or restarted once the vehicle is off. */
+    private void afterShow(boolean powerOff) {
+        events.removeCallbacks(coolDown);
+        events.postDelayed(coolDown, powerOff ? 0L : WARM_LIMIT_MS);
+    }
+
+    private final class ExtendEvents implements ExtendDashboardLink.Listener {
+        @Override public void onAttached() {
+            state.linkFresh(true);
+            events.removeCallbacks(freshLimit);
+            events.postDelayed(freshLimit, FRESH_LINK_MS);
+            tell(true);
+        }
+
+        @Override public void onDecision(long seq, int decision, int command) {
+            synchronized (exchange) {
+                int[] operations = state.onDecision(seq, decision, command);
+                if (seq == awaitedSeq) {
+                    decided = operations;
+                    exchange.notifyAll();
+                }
+            }
+            save();
+            log("seq=" + seq + " decision=" + decision + " command=" + command);
+            if (decision != DashboardModeState.WAIT) return;
+            limitRelease(true);
+            warmUp();
+        }
+
+        @Override public void onShown(long session, int kind, boolean managed, int command) {
+            int[] operations = state.onShown(session, kind, managed, command);
+            shownSession = Math.max(shownSession, session);
+            save();
+            log("session=" + session + " shown kind=" + kind + " managed=" + managed
+                    + " command=" + command);
+            limitRelease(false);
+            events.removeCallbacks(coolDown);
+            warmUp();
+            resume(operations, "extend-shown");
+        }
+
+        @Override public void onHidden(long session) {
+            state.onHidden(session);
+            log("session=" + session + " hidden");
+            limitRelease(true);
+        }
+
+        @Override public void onReleased(long session, int initialMode, int remaining, int result) {
+            int[] operations = state.onReleased(session, initialMode, remaining, result);
+            save();
+            log("session=" + session + " released initial=" + initialMode + " remaining=" + remaining
+                    + " result=" + result + " need=" + state.need().kind);
+            limitRelease(false);
+            afterShow(result == DashboardModeState.RESULT_POWER_OFF);
+            tell(false);
+            resume(operations, "extend-released");
+        }
+
+        @Override public void onLost() {
+            int[] operations;
+            synchronized (exchange) {
+                operations = state.onPeerLost();
+                toldNeed = null;
+                shownSession = 0L;
+                if (awaitedSeq != 0L) {
+                    decided = operations;
+                    operations = new int[0];
+                    exchange.notifyAll();
+                }
+            }
+            save();
+            events.removeCallbacks(freshLimit);
+            state.linkFresh(false);
+            limitRelease(false);
+            afterShow(false);
+            resume(operations, "extend-lost");
+        }
     }
 
     private String sendContainer(int operation) {
@@ -357,7 +675,7 @@ final class DashboardModeController {
         return restored;
     }
 
-    private void save() {
+    private synchronized void save() {
         // A sleep nobody noticed yet must not be saved as if the record were still certain.
         state.noticeSleep(sleptMs());
         DashboardModeState.Held held = state.held();

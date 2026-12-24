@@ -243,7 +243,10 @@ final class ShanghaiTestController {
                     current = run;
                     recoveryQueued = false;
                 }
-                if (run.job != null) ShanghaiOutputGate.suspend();
+                if (run.job != null) {
+                    ShanghaiOutputGate.suspend();
+                    DashboardModeController.get(context).suspendForShanghai();
+                }
                 publish(run, ShanghaiTestState.Phase.RECOVERING, "");
                 if (run.job != null && ShellWorkClient.terminal(shellState.optString("state")))
                     worker.execute(() -> finish(run));
@@ -536,6 +539,7 @@ final class ShanghaiTestController {
         try {
             ShanghaiOutputGate.suspend();
             run.outputSuspended = true;
+            DashboardModeController.get(context).suspendForShanghai();
             if (run.cancelled) { finish(run); return; }
             run.instrumentSuspendAttempted = true;
             try {

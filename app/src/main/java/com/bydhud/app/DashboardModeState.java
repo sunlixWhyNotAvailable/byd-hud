@@ -12,7 +12,8 @@ final class DashboardModeState {
     static final int ACT = 1, WAIT = 2, ALREADY_FULL = 3, TAKEN = 4;
 
     private static final int PERMANENT = 2;
-    private static final int RESULT_OK = 1, RESULT_UNTOUCHED = 2, RESULT_UNKNOWN = 4, RESULT_POWER_OFF = 5;
+    private static final int RESULT_OK = 1, RESULT_UNTOUCHED = 2, RESULT_UNKNOWN = 4;
+    static final int RESULT_POWER_OFF = 5;
     private static final int CONTAINER_FULL = DashboardLayoutPolicy.AUTOCONTAINER_FULL;
     private static final int CONTAINER_MINI = DashboardLayoutPolicy.AUTOCONTAINER_MINI;
     private static final int CONTAINER_RELEASE = DashboardLayoutPolicy.AUTOCONTAINER_RELEASE;
@@ -43,7 +44,24 @@ final class DashboardModeState {
         }
     }
 
-    private static final Need EMPTY = new Need(NONE, METHOD_NONE, "");
+    /** What Extend is told. A projection the HUD is not sure of counts as absent. */
+    static final class Snapshot {
+        final long seq;
+        final Need need;
+        final int container, nativeMode;
+        final boolean app, awaitingDecision;
+
+        private Snapshot(DashboardModeState state) {
+            seq = state.seq;
+            need = state.need;
+            container = state.certain ? state.container : 0;
+            nativeMode = state.nativeMode;
+            app = state.appVisible();
+            awaitingDecision = state.awaitingDecision;
+        }
+    }
+
+    static final Need EMPTY = new Need(NONE, METHOD_NONE, "");
 
     private long seq;
     private Need need = EMPTY;
@@ -56,6 +74,8 @@ final class DashboardModeState {
     private int[] series = NOTHING;
     private int position;
     private boolean followUp;
+    /** The series whose command is on its way to the vehicle. A show may replace the series meanwhile. */
+    private int[] sent;
 
     private int container, nativeMode;
     private boolean certain = true;
@@ -70,6 +90,9 @@ final class DashboardModeState {
     private int showKind, showCommand;
     /** The need was fully applied before this show and has not changed during it. */
     private boolean comparable;
+    /** An own command ran during this show, so what Extend left may lie under it. */
+    private boolean crossed;
+    private boolean linkFresh;
 
     /** Rebuilds the record of an earlier process. Another boot means nothing is left of it. */
     static DashboardModeState restore(boolean sameBoot, int container, int nativeMode,
@@ -104,6 +127,16 @@ final class DashboardModeState {
         return runOrWait();
     }
 
+    /** The rest of a series that a newer request has stopped without changing the need. */
+    synchronized int[] unfinished() {
+        return series.length == 0 || blocked() ? NOTHING : followUp ? pending() : start();
+    }
+
+    /** True for the first moment of a link, when Extend repeats a show that began before it. */
+    synchronized void linkFresh(boolean fresh) {
+        linkFresh = fresh;
+    }
+
     synchronized int[] onDecision(long decisionSeq, int decision, int command) {
         if (decisionSeq != seq || !awaitingDecision) return NOTHING;
         awaitingDecision = false;
@@ -133,7 +166,9 @@ final class DashboardModeState {
     synchronized int[] onShown(long shownSession, int kind, boolean managed, int command) {
         if (shownSession <= releasedSession || shownSession < session) return NOTHING;
         if (!showing || shownSession != session) {
-            comparable = applied && need.method == METHOD_LAUNCHER;
+            // Under a full taken over from Extend the stock mode was never the HUD's.
+            comparable = applied && need.method == METHOD_LAUNCHER && container == 0 && !linkFresh;
+            crossed = false;
         }
         session = shownSession;
         showing = true;
@@ -143,7 +178,7 @@ final class DashboardModeState {
         showCommand = command;
         if (isProjection(command) && (container == CONTAINER_MINI || !certain)) hold(0, true);
         if (blocked()) {
-            if (series.length != 0) waiting = true;
+            if (series.length != 0 && !followUp) waiting = true;
             series = NOTHING;
             return NOTHING;
         }
@@ -183,24 +218,40 @@ final class DashboardModeState {
 
     /** Asked before every command. False once a show blocks it or a newer need replaced the series. */
     synchronized boolean mayContinue(int operation) {
-        return !blocked() && position < series.length && series[position] == operation;
+        if (blocked() || position >= series.length || series[position] != operation) return false;
+        sent = series;
+        return true;
+    }
+
+    /** The command to send now, or 0. Asked before every command, so a queued task never runs an old one. */
+    synchronized int nextOperation() {
+        int[] left = pending();
+        return left.length != 0 && mayContinue(left[0]) ? left[0] : 0;
+    }
+
+    /** What is left of the current series. */
+    synchronized int[] pending() {
+        return blocked() ? NOTHING : Arrays.copyOfRange(series, position, series.length);
     }
 
     /** Records the outcome. A returned command replaces the rest of the series. */
     synchronized int[] onOperation(int operation, boolean accepted) {
-        boolean mine = position < series.length && series[position] == operation;
+        boolean mine = (sent == null || sent == series)
+                && position < series.length && series[position] == operation;
+        sent = null;
         if (!accepted) {
             boolean releaseOnce = mine && adopted && operation == CONTAINER_MINI;
             adopted = false;
             return begin(releaseOnce ? new int[]{CONTAINER_RELEASE} : NOTHING);
         }
+        crossed |= showing;
         if (isProjection(operation)) hold(operation, true);
         else if (operation == CONTAINER_RELEASE) {
             hold(0, true);
             cardNeedsBoth = true;
         } else {
             nativeMode = operation;
-            if (operation == TBT) cardNeedsBoth = false;
+            if (operation == TBT && mine) cardNeedsBoth = false;
         }
         if (mine && ++position == series.length) {
             if (followUp) begin(NOTHING);
@@ -271,6 +322,25 @@ final class DashboardModeState {
         return true;
     }
 
+    synchronized Snapshot snapshot() {
+        return new Snapshot(this);
+    }
+
+    /** RELEASED must arrive soon: the show is over, but Extend is still returning the mode. */
+    synchronized boolean awaitsRelease() {
+        return showing ? showHidden : waiting;
+    }
+
+    /** The current need runs only after Extend has finished. */
+    synchronized boolean waitsForExtend() {
+        return waiting;
+    }
+
+    /** A short show is on, and 30011 commands follow it. */
+    synchronized boolean returnsThroughLauncher() {
+        return blocked() && showKind != PERMANENT && need.method == METHOD_LAUNCHER;
+    }
+
     synchronized Need need() {
         return need;
     }
@@ -281,6 +351,7 @@ final class DashboardModeState {
 
     private int[] release(long doneSession, int initialMode, int remaining, int result) {
         int command = showing ? showCommand : 0;
+        boolean trusted = !crossed && sent == null;
         boolean driverChose = comparable && initialMode != 0 && initialMode != need.kind;
         showing = false;
         comparable = false;
@@ -292,7 +363,7 @@ final class DashboardModeState {
         boolean known = result == RESULT_OK || result == RESULT_UNTOUCHED;
         if (!known && isProjection(command)) hold(command, false);
         else if (remaining == CONTAINER_FULL) {
-            hold(CONTAINER_FULL, true);
+            hold(CONTAINER_FULL, trusted);
             adopted = true;
         } else if (remaining == 0 && result == RESULT_OK) hold(0, true);
 
@@ -307,7 +378,7 @@ final class DashboardModeState {
         cardNeedsBoth = true;
         // The decision for a newer need is still on its way and starts the series itself.
         if (awaitingDecision) return NOTHING;
-        if (need.kind == FULL && (remaining == FULL || container == CONTAINER_FULL && certain)) {
+        if (need.kind == FULL && trusted && (remaining == FULL || container == CONTAINER_FULL && certain)) {
             if (remaining == FULL) nativeMode = FULL;
             waiting = false;
             return finish();

@@ -108,6 +108,7 @@ public final class HudRuntimeService extends Service {
                 return;
             }
             if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                DashboardModeController.get(context).onWake();
                 reconcileVehiclePosition();
                 notifyVehiclePositionListener();
                 return;
@@ -517,6 +518,7 @@ public final class HudRuntimeService extends Service {
         if (runtimeDestroyed || !UserRuntimeSession.allowsRuntime(this)
                 || HudRuntimeUpgradeGuard.hasPendingHardReset(this)) return;
         NavigatorRouteReceiver.start(this);
+        DashboardModeController.get(this).startLink();
         ShellRuntimeSession.armAsync(this);
         AppUpdateManager.onSessionEntry(this);
         HudRuntimeState.publishServicePresent(this, "onStartCommand");

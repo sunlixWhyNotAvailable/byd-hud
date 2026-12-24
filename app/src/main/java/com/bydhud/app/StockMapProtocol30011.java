@@ -121,6 +121,11 @@ final class StockMapProtocol30011 {
             }
         }
 
+        /** A failed binding never recovers; a new one is needed. */
+        boolean hasFailed() {
+            return !failureText().isEmpty();
+        }
+
         private String failureText() {
             synchronized (lock) {
                 return failure;

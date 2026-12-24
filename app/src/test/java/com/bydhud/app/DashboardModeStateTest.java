@@ -546,4 +546,205 @@ public final class DashboardModeStateTest {
         // A record from an earlier process is not a pending release.
         ops(DashboardModeState.restore(true, 17, 0, true, false, 0L).repeatNeed());
     }
+
+    @Test public void restartsWaitingAfterTheHudProcessRestarts() {
+        DashboardModeState state = DashboardModeState.restore(true, 17, 0, true, false, 0L);
+        state.linkFresh(true);
+        ops(state.onShown(5, 1, true, 16));
+        state.onAppWindow(true, true);
+        ops(state.onDecision(state.setNeed(PARTIAL_CONTAINER), WAIT, 0));
+        ops(state.repeatNeed());
+        ops(state.onReleased(5, 2, 16, 1), 17);
+    }
+
+    @Test public void returnsTheCardAfterAShowThatBeganBeforeTheLink() {
+        // The mirror was on before the route, so its initial mode says nothing about the driver.
+        DashboardModeState state = applied(ROUTE);
+        state.linkFresh(true);
+        ops(state.onShown(1, 2, true, 16));
+        state.linkFresh(false);
+        ops(state.onReleased(1, 1, 0, 1), 1, 2);
+        assertEquals(TBT, state.need().kind);
+        run(state, new int[]{1, 2});
+        state.onShown(2, 1, true, 16);
+        ops(state.onReleased(2, 1, 0, 1));
+        assertEquals(NONE, state.need().kind);
+    }
+
+    @Test public void countsTheReleaseLimitOnlyWhileNoShowIsVisible() {
+        DashboardModeState state = applied(ROUTE);
+        assertFalse(state.awaitsRelease());
+        state.onShown(1, 1, true, 16);
+        assertFalse(state.awaitsRelease());
+        state.onHidden(1);
+        assertTrue(state.awaitsRelease());
+        state.onDecision(state.setNeed(ROUTE), WAIT, 0);
+        assertTrue(state.awaitsRelease());
+        state.onShown(1, 1, true, 16);
+        assertFalse(state.awaitsRelease());
+        state.onHidden(1);
+        state.onReleased(1, 1, 0, 1);
+        assertFalse(state.awaitsRelease());
+
+        // Extend is still returning a mode from a show the HUD has never seen.
+        state = new DashboardModeState();
+        state.onDecision(state.setNeed(ROUTE), WAIT, 0);
+        assertTrue(state.awaitsRelease());
+        state.onShown(1, 2, true, 16);
+        assertFalse(state.awaitsRelease());
+    }
+
+    @Test public void repeatsBothCommandsWhenAShowPassesDuringTheFirst() {
+        DashboardModeState state = new DashboardModeState();
+        ops(state.onNoDecision(state.setNeed(need(TBT, METHOD_LAUNCHER, ""))), 1, 2);
+        assertTrue(state.mayContinue(1));
+        state.onShown(1, 1, true, 4);
+        ops(state.onReleased(1, 0, 4, 1), 1, 2);
+        // The reply to the command sent before the show arrives only now.
+        state.onOperation(1, true);
+        assertFalse(state.mayContinue(2));
+        assertTrue(state.mayContinue(1));
+        state.onOperation(1, true);
+        assertTrue(state.mayContinue(2));
+    }
+
+    @Test public void drawsTheNextCardWithBothCommandsAfterAShowCrossedTheLastOne() {
+        DashboardModeState state = new DashboardModeState();
+        ops(state.onNoDecision(state.setNeed(ROUTE)), 2);
+        assertTrue(state.mayContinue(2));
+        state.onShown(1, 1, true, 16);
+        ops(state.onReleased(1, 1, 0, 1), 1, 2);
+        state.onOperation(2, true);
+        assertTrue(state.endRoute());
+        ops(state.onNoDecision(state.setNeed(ROUTE)), 1, 2);
+    }
+
+    @Test public void finishesASeriesStoppedByARequestThatChangedNothing() {
+        DashboardModeState state = applied(PARTIAL_CONTAINER);
+        ops(state.onNoDecision(state.setNeed(ROUTE)), 18, 1, 2);
+        run(state, new int[]{18, 1});
+        assertEquals(0L, state.endApp(WAZE, ROUTE));
+        ops(state.unfinished(), 1, 2);
+        run(state, new int[]{1, 2});
+        ops(state.unfinished());
+
+        state.onShown(1, 1, true, 4);
+        ops(state.onReleased(1, 1, 4, 1), 1);
+        ops(state.unfinished(), 1);
+        run(state, new int[]{1});
+
+        state.onNoDecision(state.setNeed(ROUTE));
+        state.onOperation(2, false);
+        ops(state.unfinished());
+        state.repeatNeed();
+        state.onShown(2, 1, true, 16);
+        ops(state.unfinished());
+    }
+
+    @Test public void tellsExtendOnlyWhatTheHudIsSureOf() {
+        DashboardModeState state = applied(PARTIAL_CONTAINER);
+        state.onAppWindow(true, false);
+        assertEquals(17, state.snapshot().container);
+        assertTrue(state.snapshot().app);
+        state.noticeSleep(60_000L);
+        assertEquals(0, state.snapshot().container);
+        assertEquals(PARTIAL, state.snapshot().need.kind);
+        assertFalse(state.snapshot().awaitingDecision);
+        long seq = state.setNeed(ROUTE);
+        assertEquals(seq, state.snapshot().seq);
+        assertTrue(state.snapshot().awaitingDecision);
+        assertFalse(state.snapshot().app);
+    }
+
+    @Test public void opensLauncherMapAheadOnlyForAReturnThroughIt() {
+        DashboardModeState state = applied(ROUTE);
+        assertFalse(state.returnsThroughLauncher());
+        state.onShown(1, 1, false, 0);
+        assertFalse(state.returnsThroughLauncher());
+        state.onShown(1, 1, true, 16);
+        assertTrue(state.returnsThroughLauncher());
+        state.onShown(1, 2, true, 16);
+        assertFalse(state.returnsThroughLauncher());
+
+        state = applied(PARTIAL_CONTAINER);
+        state.onShown(1, 1, true, 16);
+        assertFalse(state.returnsThroughLauncher());
+        state.onDecision(state.setNeed(ROUTE), WAIT, 0);
+        assertTrue(state.returnsThroughLauncher());
+    }
+
+    @Test public void keepsAFullTakenOverFromACameraAfterTheNextOne() {
+        // The app is full through 16, so the stock mode under it is not the driver's choice.
+        DashboardModeState state = new DashboardModeState();
+        state.onShown(1, 1, true, 16);
+        ops(state.onDecision(state.setNeed(need(FULL, METHOD_LAUNCHER, WAZE)), ALREADY_FULL, 16));
+        ops(state.onReleased(1, 1, 16, 1));
+        state.onShown(2, 1, true, 0);
+        ops(state.onReleased(2, 1, 0, 2));
+        assertEquals(FULL, state.need().kind);
+        assertEquals(16, state.held().container);
+    }
+
+    @Test public void doesNotTrustAFullThatItsOwnCommandMayHaveCovered() {
+        for (int remaining : new int[]{16, 4}) {
+            DashboardModeState state = new DashboardModeState();
+            ops(state.onNoDecision(state.setNeed(PARTIAL_CONTAINER)), 17);
+            assertTrue(state.mayContinue(17));
+            state.onShown(1, 1, true, remaining);
+            state.onOperation(17, true);
+            state.onDecision(state.setNeed(FULL_CONTAINER), WAIT, 0);
+            ops(state.onReleased(1, 1, remaining, 1), 16);
+
+            // The same while the command is still on its way.
+            state = new DashboardModeState();
+            state.onNoDecision(state.setNeed(FULL_CONTAINER));
+            assertTrue(state.mayContinue(16));
+            state.onShown(1, 1, true, remaining);
+            ops(state.onReleased(1, 1, remaining, 1), 16);
+        }
+    }
+
+    @Test public void doesNotWaitForeverAfterAnInterruptedFollowUp() {
+        DashboardModeState state = applied(need(FULL, METHOD_LAUNCHER, WAZE));
+        state.onShown(1, 1, true, 4);
+        ops(state.onReleased(1, 1, 4, 1), 1);
+        state.onShown(2, 1, true, 0);
+        ops(state.onReleased(2, 4, 0, 2));
+        assertFalse(state.waitsForExtend());
+    }
+
+    @Test public void doubtsAFullThatItsOwnCommandMayHaveCovered() {
+        DashboardModeState state = new DashboardModeState();
+        state.onNoDecision(state.setNeed(PARTIAL_CONTAINER));
+        assertTrue(state.mayContinue(17));
+        state.onShown(1, 1, true, 16);
+        state.onOperation(17, true);
+        long seq = state.setNeed(FULL_CONTAINER);
+        ops(state.onReleased(1, 1, 16, 1));
+        assertEquals(0, state.snapshot().container);
+        state.onShown(2, 1, true, 0);
+        state.onDecision(seq, WAIT, 0);
+        ops(state.onReleased(2, 0, 0, 2), 16);
+    }
+
+    @Test public void runsOnlyTheSeriesThatIsCurrentNow() {
+        DashboardModeState state = applied(FULL_CONTAINER);
+        // This release is still queued when the next need gets a series of its own.
+        ops(state.onNoDecision(state.setNeed(NOTHING)), 18);
+        ops(state.onNoDecision(state.setNeed(ROUTE)), 18, 1, 2);
+        for (int expected : new int[]{18, 1, 2}) {
+            assertEquals(expected, state.nextOperation());
+            state.onOperation(expected, true);
+        }
+        assertEquals(0, state.nextOperation());
+
+        state = applied(PARTIAL_CONTAINER);
+        ops(state.onNoDecision(state.setNeed(ROUTE)), 18, 1, 2);
+        assertEquals(18, state.nextOperation());
+        state.onOperation(18, true);
+        ops(state.pending(), 1, 2);
+        state.onShown(1, 1, true, 16);
+        assertEquals(0, state.nextOperation());
+        ops(state.pending());
+    }
 }
