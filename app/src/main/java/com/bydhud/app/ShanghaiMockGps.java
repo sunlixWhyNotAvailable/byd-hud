@@ -71,7 +71,8 @@ final class ShanghaiMockGps {
         }
     }
 
-    enum ProviderKind { REAL, OWNED_MOCK, FOREIGN_MOCK, UNKNOWN }
+    // Android 10 reports an active mock without its owner.
+    enum ProviderKind { REAL, OWNED_MOCK, UNNAMED_MOCK, FOREIGN_MOCK, UNKNOWN }
 
     static final class ProviderState {
         final ProviderKind kind;
@@ -91,6 +92,11 @@ final class ShanghaiMockGps {
             this.packageName = packageName == null ? "" : packageName;
             this.lastMockLocation = lastMockLocation == null ? "" : lastMockLocation;
             this.active = active;
+        }
+
+        /** Valid only after this session created the mock itself. */
+        boolean sessionMock() {
+            return kind == ProviderKind.OWNED_MOCK || kind == ProviderKind.UNNAMED_MOCK;
         }
     }
 
@@ -147,7 +153,7 @@ final class ShanghaiMockGps {
                 return Result.of(Code.UNTRACKED_OWN_MOCK,
                         "An untracked mock GPS provider already belongs to this app.");
             }
-            if (before.kind == ProviderKind.FOREIGN_MOCK) {
+            if (before.kind == ProviderKind.FOREIGN_MOCK || before.kind == ProviderKind.UNNAMED_MOCK) {
                 return Result.of(Code.FOREIGN_MOCK,
                         "Another app owns the active GPS mock: " + before.packageName, before.packageName);
             }
@@ -179,7 +185,7 @@ final class ShanghaiMockGps {
             }
             addProvider();
             ProviderState after = inspectProvider();
-            if (after.kind != ProviderKind.OWNED_MOCK || !after.active) {
+            if (!after.sessionMock() || !after.active) {
                 Result cleanup = cleanupOwned();
                 return Result.of(Code.PROVIDER_ERROR,
                         "Mock provider creation was not verified (" + after.kind
@@ -208,7 +214,7 @@ final class ShanghaiMockGps {
                     || now - lastOwnershipCheckMs >= OWNERSHIP_CHECK_INTERVAL_MS;
             if (verifyReadback && !firstInjectionPending) {
                 ProviderState state = inspectProvider();
-                if (state.kind != ProviderKind.OWNED_MOCK || !state.active) {
+                if (!state.sessionMock() || !state.active) {
                     return Result.of(state.kind == ProviderKind.UNKNOWN
                                     ? Code.UNKNOWN_PROVIDER : Code.OWNERSHIP_LOST,
                             "GPS mock ownership/active state changed: "
@@ -230,7 +236,7 @@ final class ShanghaiMockGps {
             locations.setTestProviderLocation(GPS, location);
             if (verifyReadback) {
                 ProviderState after = inspectProvider();
-                if (after.kind != ProviderKind.OWNED_MOCK || !after.active) {
+                if (!after.sessionMock() || !after.active) {
                     return Result.of(after.kind == ProviderKind.UNKNOWN
                                     ? Code.UNKNOWN_PROVIDER : Code.OWNERSHIP_LOST,
                             "GPS mock ownership/active state changed after injection: "
@@ -242,8 +248,8 @@ final class ShanghaiMockGps {
                             "Mock-location app-op changed during route injection: effectiveMode="
                                     + effective + ".");
                 }
-                if (after.lastMockLocation.isEmpty()
-                        || after.lastMockLocation.equals(lastVerifiedMockLocation)) {
+                if (after.kind == ProviderKind.OWNED_MOCK && (after.lastMockLocation.isEmpty()
+                        || after.lastMockLocation.equals(lastVerifiedMockLocation))) {
                     return Result.of(Code.PROVIDER_ERROR,
                             "Mock location readback did not advance.");
                 }
@@ -305,11 +311,11 @@ final class ShanghaiMockGps {
                 return Result.of(Code.UNKNOWN_PROVIDER,
                         "Immediate GPS ownership check failed; recovery remains pending.");
             }
-            if (current.kind == ProviderKind.OWNED_MOCK
+            if (current.sessionMock()
                     || (anyOwner && current.kind == ProviderKind.FOREIGN_MOCK)) {
                 locations.removeTestProvider(GPS);
                 ProviderState after = inspectProvider();
-                if (after.kind == ProviderKind.UNKNOWN || after.kind == ProviderKind.OWNED_MOCK
+                if (after.kind == ProviderKind.UNKNOWN || after.sessionMock()
                         || (anyOwner && after.kind == ProviderKind.FOREIGN_MOCK)) {
                     return Result.of(after.kind == ProviderKind.UNKNOWN
                                     ? Code.UNKNOWN_PROVIDER : Code.PROVIDER_ERROR,
@@ -352,7 +358,8 @@ final class ShanghaiMockGps {
 
     static RecoveryAction recoveryAction(String recordKind, ProviderKind providerKind) {
         if (providerKind == ProviderKind.UNKNOWN) return RecoveryAction.WAIT_FOR_EVIDENCE;
-        if ("owned".equals(recordKind) && providerKind == ProviderKind.OWNED_MOCK) {
+        if ("owned".equals(recordKind) && (providerKind == ProviderKind.OWNED_MOCK
+                || providerKind == ProviderKind.UNNAMED_MOCK)) {
             return RecoveryAction.REMOVE_OWNED;
         }
         return RecoveryAction.RESTORE_PERMISSION_ONLY;
@@ -412,6 +419,7 @@ final class ShanghaiMockGps {
             String lastMockLocation = "";
             boolean enabled = false;
             boolean allowed = false;
+            boolean useable = false;
             for (int j = i + 1; j < lines.length; j++) {
                 String line = lines[j];
                 if (!line.trim().isEmpty() && leadingSpaces(line) <= headerIndent) break;
@@ -421,6 +429,7 @@ final class ShanghaiMockGps {
                 }
                 if ("enabled=true".equalsIgnoreCase(trimmed)) enabled = true;
                 if ("allowed=true".equalsIgnoreCase(trimmed)) allowed = true;
+                if ("useable=true".equalsIgnoreCase(trimmed)) useable = true;
                 Matcher identity = IDENTITY.matcher(line);
                 if (!identity.matches()) continue;
                 providerUid = Integer.parseInt(identity.group(1));
@@ -432,7 +441,8 @@ final class ShanghaiMockGps {
                 return new ProviderState(kind, providerUid, providerPackage,
                         lastMockLocation, enabled && allowed);
             }
-            return new ProviderState(ProviderKind.UNKNOWN, -1, "");
+            return new ProviderState(ProviderKind.UNNAMED_MOCK, -1, "",
+                    lastMockLocation, useable || (enabled && allowed));
         }
         return new ProviderState(ProviderKind.UNKNOWN, -1, "");
     }

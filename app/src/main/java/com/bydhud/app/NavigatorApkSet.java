@@ -615,20 +615,25 @@ final class NavigatorApkSet {
 
     private static Candidate readCandidate(Context context, File file) throws Exception {
         rejectSize(file.length());
-        PackageInfo info = context.getPackageManager().getPackageArchiveInfo(
-                file.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
-        if (info == null) throw new IOException("PackageManager could not read signed APK metadata: " + file.getName());
         ManifestInfo manifest;
         try {
             manifest = readManifest(file);
         } catch (IOException error) {
             throw new IOException("Cannot read signed APK manifest: " + file.getName(), error);
         }
-        if (!info.packageName.equals(manifest.packageName)) {
-            throw new IOException("APK manifest package mismatch");
+        if (manifest.splitName.isEmpty()) {
+            PackageInfo info = context.getPackageManager().getPackageArchiveInfo(
+                    file.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+            if (info == null) throw new IOException("PackageManager could not read signed APK metadata: " + file.getName());
+            if (!info.packageName.equals(manifest.packageName)) {
+                throw new IOException("APK manifest package mismatch");
+            }
+            manifest.versionName = info.versionName == null ? "" : info.versionName;
+            manifest.versionCode = info.getLongVersionCode();
+        } else if (manifest.versionCode < 0) {
+            // PackageManager parses base APKs only, so a split relies on its own manifest.
+            throw new IOException("APK split version is missing: " + file.getName());
         }
-        manifest.versionName = info.versionName == null ? "" : info.versionName;
-        manifest.versionCode = info.getLongVersionCode();
         ApkVerifier.Result verified;
         try {
             verified = new ApkVerifier.Builder(file).build().verify();
@@ -659,6 +664,8 @@ final class NavigatorApkSet {
             throw new StorageException("Cannot read APK manifest", error);
         }
         ManifestInfo result = new ManifestInfo();
+        long versionCode = -1L;
+        long versionCodeMajor = 0L;
         try {
             AndroidBinXmlParser parser = new AndroidBinXmlParser(
                     ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN));
@@ -687,6 +694,11 @@ final class NavigatorApkSet {
                                         }
                                     }
                                 }
+                            } else if (type == AndroidBinXmlParser.VALUE_TYPE_INT) {
+                                if ("versionCode".equals(attr)) versionCode =
+                                        parser.getAttributeIntValue(i) & 0xffffffffL;
+                                else if ("versionCodeMajor".equals(attr)) versionCodeMajor =
+                                        parser.getAttributeIntValue(i);
                             } else if (type == AndroidBinXmlParser.VALUE_TYPE_BOOLEAN) {
                                 if ("isFeatureSplit".equals(attr)) result.featureSplit =
                                         parser.getAttributeBooleanValue(i);
@@ -702,6 +714,7 @@ final class NavigatorApkSet {
             throw new IOException("Binary AndroidManifest could not be parsed", error);
         }
         if (result.packageName.isEmpty()) throw new IOException("APK package is missing");
+        if (versionCode >= 0) result.versionCode = versionCodeMajor << 32 | versionCode;
         if (result.usesSplit || result.featureSplit) {
             throw new IOException("APK feature split topology is unsupported");
         }
