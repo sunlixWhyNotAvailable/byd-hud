@@ -747,4 +747,18 @@ public final class DashboardModeStateTest {
         assertEquals(0, state.nextOperation());
         ops(state.pending());
     }
+
+    @Test public void acceptsALateReleaseForANeedThatWaits() {
+        DashboardModeState state = applied(ROUTE);
+        state.onShown(1, 1, true, 16);
+        assertTrue(state.endRoute());
+        state.onHidden(1);
+        ops(state.onReleaseTimeout(1));
+        // Extend is still returning the mode when the next route starts.
+        ops(state.onDecision(state.setNeed(ROUTE), WAIT, 0));
+        ops(state.onReleased(1, 2, 0, 1), 1, 2);
+        assertEquals(0, state.held().container);
+        run(state, new int[]{1, 2});
+        ops(state.onReleased(1, 2, 0, 1));
+    }
 }

@@ -192,7 +192,9 @@ final class DashboardModeState {
     }
 
     synchronized int[] onReleased(long doneSession, int initialMode, int remaining, int result) {
-        if (doneSession <= releasedSession || doneSession < session) return NOTHING;
+        // A need that waits without a show waits for exactly this, even after the time limit.
+        boolean late = doneSession == releasedSession && waiting && !showing;
+        if (doneSession < session || doneSession <= releasedSession && !late) return NOTHING;
         return release(doneSession, initialMode, remaining, result);
     }
 

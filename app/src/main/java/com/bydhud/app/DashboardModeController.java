@@ -48,7 +48,6 @@ final class DashboardModeController {
     private static final long RELEASE_LIMIT_MS = 4_000L;
     // Extend repeats a show that is already on as soon as it accepts the link.
     private static final long FRESH_LINK_MS = 1_000L;
-    private static final long WARM_LIMIT_MS = 20_000L;
     private static final long EXIT_RELEASE_MS = 1_500L;
 
     private static volatile DashboardModeController instance;
@@ -83,7 +82,6 @@ final class DashboardModeController {
     private long shownSession;
     private final Runnable releaseLimit = this::onReleaseLimit;
     private final Runnable freshLimit;
-    private final Runnable coolDown = () -> inBackground("cool-down", this::closeWarm);
     /** LauncherMap opened during a show. Command thread only. */
     private StockNavigationLayout.Session warm;
     private volatile boolean released;
@@ -239,7 +237,7 @@ final class DashboardModeController {
         state.onStateLost();
         save();
         tell(true);
-        events.post(coolDown);
+        closeAfterShow();
         log("state_doubtful reason=" + safe(reason));
     }
 
@@ -556,8 +554,8 @@ final class DashboardModeController {
         int[] operations = state.onReleaseTimeout(shownSession);
         save();
         log("session=" + shownSession + " result=4 reason=release-missing");
-        afterShow(false);
         resume(operations, "extend-release-missing");
+        closeAfterShow();
     }
 
     /** RELEASED is due only while no show is visible, counted from the last event before it. */
@@ -566,10 +564,9 @@ final class DashboardModeController {
         if (restart && state.awaitsRelease()) events.postDelayed(releaseLimit, RELEASE_LIMIT_MS);
     }
 
-    /** The stock navigator must not be kept or restarted once the vehicle is off. */
-    private void afterShow(boolean powerOff) {
-        events.removeCallbacks(coolDown);
-        events.postDelayed(coolDown, powerOff ? 0L : WARM_LIMIT_MS);
+    /** A binding kept longer would start LauncherMap again when the driver parks and turns the vehicle off. */
+    private void closeAfterShow() {
+        inBackground("show-over", this::closeWarm);
     }
 
     private final class ExtendEvents implements ExtendDashboardLink.Listener {
@@ -602,7 +599,6 @@ final class DashboardModeController {
             log("session=" + session + " shown kind=" + kind + " managed=" + managed
                     + " command=" + command);
             limitRelease(false);
-            events.removeCallbacks(coolDown);
             warmUp();
             resume(operations, "extend-shown");
         }
@@ -619,9 +615,11 @@ final class DashboardModeController {
             log("session=" + session + " released initial=" + initialMode + " remaining=" + remaining
                     + " result=" + result + " need=" + state.need().kind);
             limitRelease(false);
-            afterShow(result == DashboardModeState.RESULT_POWER_OFF);
+            // The vehicle is off, so a connection still being opened stops as well.
+            if (result == DashboardModeState.RESULT_POWER_OFF) requests.incrementAndGet();
             tell(false);
             resume(operations, "extend-released");
+            closeAfterShow();
         }
 
         @Override public void onLost() {
@@ -640,8 +638,8 @@ final class DashboardModeController {
             events.removeCallbacks(freshLimit);
             state.linkFresh(false);
             limitRelease(false);
-            afterShow(false);
             resume(operations, "extend-lost");
+            closeAfterShow();
         }
     }
 
