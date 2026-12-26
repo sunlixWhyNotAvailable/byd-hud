@@ -74,6 +74,8 @@ final class DashboardModeState {
     private int[] series = NOTHING;
     private int position;
     private boolean followUp;
+    /** The series for which the single command worker opened its connection. */
+    private int[] dispatch;
     /** The series whose command is on its way to the vehicle. A show may replace the series meanwhile. */
     private int[] sent;
 
@@ -116,7 +118,7 @@ final class DashboardModeState {
         waiting = false;
         applied = false;
         comparable = false;
-        series = NOTHING;
+        clearSeries();
         return ++seq;
     }
 
@@ -179,7 +181,7 @@ final class DashboardModeState {
         if (isProjection(command) && (container == CONTAINER_MINI || !certain)) hold(0, true);
         if (blocked()) {
             if (series.length != 0 && !followUp) waiting = true;
-            series = NOTHING;
+            clearSeries();
             return NOTHING;
         }
         if (!waiting || kind != PERMANENT || managed) return NOTHING;
@@ -207,7 +209,8 @@ final class DashboardModeState {
     /** The link broke or Extend stopped. A new connection starts its numbers again. */
     synchronized int[] onPeerLost() {
         boolean leftBehind = showing && showCommand != 0;
-        if (showing && isProjection(showCommand)) hold(showCommand, false);
+        boolean lostProjection = showing && isProjection(showCommand);
+        if (lostProjection) hold(showCommand, false);
         boolean resume = leftBehind || waiting || awaitingDecision;
         if (showing) cardNeedsBoth = true;
         showing = false;
@@ -215,7 +218,12 @@ final class DashboardModeState {
         awaitingDecision = false;
         if (!resume) return NOTHING;
         if (!leftBehind) cardNeedsBoth = true;
-        return start();
+        return start(lostProjection);
+    }
+
+    synchronized int[] beginDispatch() {
+        dispatch = series;
+        return pending();
     }
 
     /** Asked before every command. False once a show blocks it or a newer need replaced the series. */
@@ -227,8 +235,8 @@ final class DashboardModeState {
 
     /** The command to send now, or 0. Asked before every command, so a queued task never runs an old one. */
     synchronized int nextOperation() {
-        int[] left = pending();
-        return left.length != 0 && mayContinue(left[0]) ? left[0] : 0;
+        if (dispatch != series || position >= series.length) return 0;
+        return mayContinue(series[position]) ? series[position] : 0;
     }
 
     /** What is left of the current series. */
@@ -242,9 +250,11 @@ final class DashboardModeState {
                 && position < series.length && series[position] == operation;
         sent = null;
         if (!accepted) {
-            boolean releaseOnce = mine && adopted && operation == CONTAINER_MINI;
+            if (!mine) return NOTHING;
+            boolean releaseOnce = adopted && operation == CONTAINER_MINI;
             adopted = false;
-            return begin(releaseOnce ? new int[]{CONTAINER_RELEASE} : NOTHING);
+            dispatch = begin(releaseOnce ? new int[]{CONTAINER_RELEASE} : NOTHING);
+            return dispatch;
         }
         crossed |= showing;
         if (isProjection(operation)) hold(operation, true);
@@ -313,12 +323,16 @@ final class DashboardModeState {
         if (need.kind != TBT || need.owner.isEmpty()) return false;
         need = EMPTY;
         comparable = false;
-        if (container == 0) {
+        if (container == 0 || (series.length != 0 && series[position] != CONTAINER_RELEASE)) {
             awaitingDecision = false;
             waiting = false;
             finish();
         } else if (series.length != 0) {
-            series = new int[]{CONTAINER_RELEASE};
+            // Only the card is cancelled. Keep the existing release and its outstanding reply.
+            int[] release = new int[]{CONTAINER_RELEASE};
+            if (dispatch == series) dispatch = release;
+            if (sent == series) sent = release;
+            series = release;
             position = 0;
         }
         return true;
@@ -360,6 +374,8 @@ final class DashboardModeState {
         session = releasedSession = doneSession;
         if (result == RESULT_POWER_OFF) {
             waiting = false;
+            awaitingDecision = false;
+            clearSeries();
             return NOTHING;
         }
         boolean known = result == RESULT_OK || result == RESULT_UNTOUCHED;
@@ -413,34 +429,43 @@ final class DashboardModeState {
     }
 
     private int[] start() {
+        return start(false);
+    }
+
+    private int[] start(boolean lostProjection) {
         waiting = false;
         applied = false;
         followUp = false;
         position = 0;
-        series = commands();
+        series = commands(lostProjection);
         return series.length == 0 ? finish() : series.clone();
+    }
+
+    private void clearSeries() {
+        series = NOTHING;
+        position = 0;
     }
 
     /** The current need holds. "Navigation off" is done once and then no longer needed. */
     private int[] finish() {
         applied = true;
-        series = NOTHING;
-        position = 0;
+        clearSeries();
         if (need.kind == OFF) need = EMPTY;
         return NOTHING;
     }
 
-    private int[] commands() {
+    private int[] commands(boolean lostProjection) {
         switch (need.kind) {
             case OFF:
-                return new int[]{OFF};
+                return lostProjection ? new int[]{CONTAINER_RELEASE, OFF} : new int[]{OFF};
             case TBT:
                 if (container != 0) return new int[]{CONTAINER_RELEASE, OFF, TBT};
                 return cardNeedsBoth || need.owner.isEmpty() ? new int[]{OFF, TBT} : new int[]{TBT};
             case PARTIAL:
             case FULL:
                 if (need.method == METHOD_CONTAINER) {
-                    return new int[]{need.kind == FULL ? CONTAINER_FULL : CONTAINER_MINI};
+                    int target = need.kind == FULL ? CONTAINER_FULL : CONTAINER_MINI;
+                    return lostProjection ? new int[]{CONTAINER_RELEASE, target} : new int[]{target};
                 }
                 return container != 0
                         ? new int[]{CONTAINER_RELEASE, need.kind} : new int[]{need.kind};

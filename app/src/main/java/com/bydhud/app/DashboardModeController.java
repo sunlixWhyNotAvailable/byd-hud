@@ -462,7 +462,7 @@ final class DashboardModeController {
             log("deferred=shanghai need=" + state.need().kind + " reason=" + safe(reason));
             return "";
         }
-        int[] pending = state.pending();
+        int[] pending = state.beginDispatch();
         if (pending.length == 0) return "";
         String failure = "";
         boolean framed = false;

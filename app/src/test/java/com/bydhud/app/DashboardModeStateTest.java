@@ -334,8 +334,12 @@ public final class DashboardModeStateTest {
         DashboardModeState state = applied(PARTIAL_CONTAINER);
         state.onShown(1, 1, true, 16);
         ops(state.onReleased(1, 2, 16, 1), 17);
+        state.beginDispatch();
+        assertEquals(17, state.nextOperation());
         ops(state.onOperation(17, false), 18);
+        assertEquals(18, state.nextOperation());
         ops(state.onOperation(18, false));
+        assertEquals(0, state.nextOperation());
         assertEquals(16, state.held().container);
     }
 
@@ -345,6 +349,10 @@ public final class DashboardModeStateTest {
             state.onShown(1, 1, true, 16);
             ops(state.onReleased(1, 2, 0, result), 1, 2);
             ops(state.onReleased(1, 2, 0, result));
+            // Ending the route must not reinstate the release already attempted by Extend.
+            assertTrue(state.endRoute());
+            ops(state.pending());
+            assertEquals(16, state.held().container);
         }
         DashboardModeState state = applied(ROUTE);
         state.onShown(1, 1, true, 16);
@@ -360,12 +368,38 @@ public final class DashboardModeStateTest {
         DashboardModeState state = applied(ROUTE);
         state.onShown(1, 1, true, 16);
         ops(state.onReleased(1, 2, 0, 5));
+
+        state = new DashboardModeState();
+        state.onNoDecision(state.setNeed(need(TBT, METHOD_LAUNCHER, "")));
+        state.onOperation(1, true);
+        state.onShown(1, 1, true, 4);
+        state.onHidden(1);
+        ops(state.onReleased(1, 0, 0, 5));
+        ops(state.pending());
+        ops(state.onPeerLost());
     }
 
     @Test public void clearsExtendProjectionWhenItsHelperDies() {
         DashboardModeState state = applied(ROUTE);
         state.onShown(1, 1, true, 16);
         ops(state.onPeerLost(), 18, 1, 2);
+    }
+
+    @Test public void releasesTheLostHelpersProjectionBeforeRestoringAnApp() {
+        for (DashboardModeState.Need app : new DashboardModeState.Need[]{PARTIAL_CONTAINER, FULL_CONTAINER}) {
+            DashboardModeState state = applied(PARTIAL_CONTAINER);
+            state.onShown(1, 1, true, 16);
+            state.onDecision(state.setNeed(app), WAIT, 0);
+            int restore = app == PARTIAL_CONTAINER ? 17 : 16;
+            state.onPeerLost();
+            ops(state.beginDispatch(), 18, restore);
+            assertEquals(18, state.nextOperation());
+            state.onOperation(18, true);
+            assertEquals(0, state.held().container);
+            assertEquals(restore, state.nextOperation());
+            ops(state.onOperation(restore, false));
+            ops(state.pending());
+        }
     }
 
     @Test public void returnsTheCardWhenTheHelperDiesUnderItsFull() {
@@ -537,6 +571,20 @@ public final class DashboardModeStateTest {
         ops(state.onDecision(seq, ACT, 0), 18);
     }
 
+    @Test public void routeEndDoesNotReplayAnInFlightRelease() {
+        for (boolean accepted : new boolean[]{true, false}) {
+            DashboardModeState state = applied(PARTIAL_CONTAINER);
+            state.onAppWindow(true, false);
+            state.onNoDecision(state.endApp(WAZE, ROUTE));
+            ops(state.beginDispatch(), 18, 1, 2);
+            assertEquals(18, state.nextOperation());
+            assertTrue(state.endRoute());
+            state.onOperation(18, accepted);
+            ops(state.pending());
+            assertEquals(accepted ? 0 : 17, state.held().container);
+        }
+    }
+
     @Test public void repeatsAReleaseThatCouldNotRunDuringTheShanghaiTest() {
         DashboardModeState state = applied(PARTIAL_CONTAINER);
         ops(state.onNoDecision(state.setNeed(NOTHING)), 18);
@@ -606,6 +654,22 @@ public final class DashboardModeStateTest {
         assertTrue(state.mayContinue(1));
         state.onOperation(1, true);
         assertTrue(state.mayContinue(2));
+    }
+
+    @Test public void lateFailureDoesNotCancelTheCardAfterTheCamera() {
+        DashboardModeState state = new DashboardModeState();
+        state.onNoDecision(state.setNeed(need(TBT, METHOD_LAUNCHER, "")));
+        ops(state.beginDispatch(), 1, 2);
+        assertEquals(1, state.nextOperation());
+        state.onShown(1, 1, true, 4);
+        state.onHidden(1);
+        ops(state.onReleased(1, 0, 4, 1), 1, 2);
+        ops(state.onOperation(1, false));
+        assertEquals(0, state.nextOperation());
+        ops(state.beginDispatch(), 1, 2);
+        assertEquals(1, state.nextOperation());
+        state.onOperation(1, true);
+        assertEquals(2, state.nextOperation());
     }
 
     @Test public void drawsTheNextCardWithBothCommandsAfterAShowCrossedTheLastOne() {
@@ -732,6 +796,7 @@ public final class DashboardModeStateTest {
         // This release is still queued when the next need gets a series of its own.
         ops(state.onNoDecision(state.setNeed(NOTHING)), 18);
         ops(state.onNoDecision(state.setNeed(ROUTE)), 18, 1, 2);
+        state.beginDispatch();
         for (int expected : new int[]{18, 1, 2}) {
             assertEquals(expected, state.nextOperation());
             state.onOperation(expected, true);
@@ -740,6 +805,7 @@ public final class DashboardModeStateTest {
 
         state = applied(PARTIAL_CONTAINER);
         ops(state.onNoDecision(state.setNeed(ROUTE)), 18, 1, 2);
+        state.beginDispatch();
         assertEquals(18, state.nextOperation());
         state.onOperation(18, true);
         ops(state.pending(), 1, 2);
